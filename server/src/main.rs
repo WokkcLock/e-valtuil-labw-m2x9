@@ -1,10 +1,4 @@
-pub mod app;
-pub mod config;
-pub mod db;
-pub mod error;
-pub mod state;
-
-use state::AppState;
+use elab_server::state::AppState;
 
 #[tokio::main]
 async fn main() {
@@ -19,7 +13,7 @@ async fn main() {
         .init();
 
     // Load config
-    let cfg = config::Config::from_env();
+    let cfg = elab_server::config::Config::from_env();
     tracing::info!("config loaded");
 
     // Ensure data directories exist
@@ -27,14 +21,14 @@ async fn main() {
     std::fs::create_dir_all(&cfg.cover_dir).expect("failed to create cover dir");
 
     // Init database
-    let pool = db::init_pool(&cfg.database_url)
+    let pool = elab_server::db::init_pool(&cfg.database_url)
         .await
         .expect("failed to initialize database");
 
     let state = AppState::new(pool, cfg.clone());
 
     // Build router
-    let router = app::build_router(state);
+    let router = elab_server::app::build_router(state);
 
     // Start server
     let addr = format!("{}:{}", cfg.app_host, cfg.app_port);
