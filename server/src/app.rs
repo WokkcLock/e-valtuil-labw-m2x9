@@ -1,6 +1,7 @@
 use axum::Router;
 use axum::routing::get;
 use crate::state::AppState;
+use crate::modules::auth::routes::auth_routes;
 
 mod health {
     use axum::extract::State;
@@ -20,6 +21,7 @@ mod health {
 pub fn build_router(state: AppState) -> Router {
     let api_v1 = Router::new()
         .route("/health", get(health::health_check))
+        .merge(auth_routes())
         .with_state(state.clone());
 
     Router::new()
