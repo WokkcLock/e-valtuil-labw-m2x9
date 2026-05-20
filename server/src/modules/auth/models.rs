@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::error::AppError;
+
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
 pub struct User {
     pub id: String,
@@ -73,4 +75,61 @@ pub struct LoginResponse {
 #[derive(Debug, Serialize)]
 pub struct SessionResponse {
     pub user: UserInfo,
+}
+
+// ── Password hashing utilities ──────────────────────────────────────
+
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use rand::Rng;
+use sha2::{Digest, Sha256};
+
+pub fn hash_password(password: &str) -> Result<String, AppError> {
+    let salt_bytes: [u8; 32] = rand::rng().random();
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("salt generation failed: {}", e)))?;
+    let argon2 = Argon2::default();
+    let hash = argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("password hash failed: {}", e)))?;
+    Ok(hash.to_string())
+}
+
+pub fn verify_password(password: &str, hash: &str) -> Result<bool, AppError> {
+    let parsed = PasswordHash::new(hash)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("invalid hash format: {}", e)))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok())
+}
+
+// ── Verification code utilities ─────────────────────────────────────
+
+pub fn generate_verification_code() -> String {
+    let code: u32 = rand::rng().random_range(100000..999999);
+    code.to_string()
+}
+
+pub fn hash_verification_code(code: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(code.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn verify_code_hash(code: &str, hash: &str) -> bool {
+    let computed = hash_verification_code(code);
+    timing_safe_eq(&computed, hash)
+}
+
+fn timing_safe_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut result = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        result |= x ^ y;
+    }
+    result == 0
 }
