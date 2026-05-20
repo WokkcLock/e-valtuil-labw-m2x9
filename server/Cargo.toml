@@ -46,6 +46,9 @@ pdf-extract = "0.7"
 reqwest = { version = "0.12", features = ["json"] }
 async-trait = "0.1"
 
+# Caching
+moka = { version = "0.12", features = ["future"] }
+
 # Email (for verification codes)
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 
