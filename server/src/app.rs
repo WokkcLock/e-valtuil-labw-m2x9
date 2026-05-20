@@ -4,6 +4,7 @@ use crate::state::AppState;
 use crate::modules::auth::routes::auth_routes;
 use crate::modules::novel::routes::novel_routes;
 use crate::modules::reader::routes::reader_routes;
+use crate::modules::translation::routes::translation_routes;
 
 mod health {
     use axum::extract::State;
@@ -26,6 +27,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth_routes())
         .merge(novel_routes())
         .merge(reader_routes())
+        .merge(translation_routes())
         .with_state(state.clone());
 
     Router::new()
