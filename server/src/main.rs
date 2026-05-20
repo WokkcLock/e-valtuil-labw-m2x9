@@ -1,3 +1,7 @@
+mod config;
+
 fn main() {
-    println!("elab-server starting...");
+    dotenvy::dotenv().ok();
+    let cfg = config::Config::from_env();
+    println!("Config loaded: {:?}:{}", cfg.app_host, cfg.app_port);
 }
