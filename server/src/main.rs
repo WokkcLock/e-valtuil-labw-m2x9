@@ -1,5 +1,8 @@
 use elab_server::state::AppState;
 
+#[allow(unused_imports)]
+use elab_server::modules;
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
