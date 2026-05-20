@@ -28,7 +28,7 @@ pub struct ProgressResponse {
     pub novel_id: String,
     pub chapter_or_page_idx: i64,
     pub offset_in_segment: i64,
-    pub updated_at: i64,
+    pub updated_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
