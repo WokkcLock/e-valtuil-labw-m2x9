@@ -6,7 +6,6 @@ use crate::error::AppError;
 pub struct User {
     pub id: String,
     pub email: String,
-    #[sqlx(skip)]
     #[serde(skip)]
     pub password_hash: String,
     pub email_verified_at: Option<i64>,

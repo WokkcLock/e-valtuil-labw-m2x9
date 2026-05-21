@@ -1,0 +1,23 @@
+[Unit]
+Description=Elab Novel Reader Server
+After=network.target
+
+[Service]
+Type=simple
+User=novel
+Group=novel
+WorkingDirectory=/opt/novel/app
+ExecStart=/opt/novel/app/elab-server
+Restart=on-failure
+RestartSec=5
+EnvironmentFile=/opt/novel/app/.env
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/novel/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
