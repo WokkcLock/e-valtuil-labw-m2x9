@@ -1,0 +1,13 @@
+services:
+  app:
+    build: .
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    volumes:
+      - app-data:/app/data
+    env_file:
+      - .env
+    restart: unless-stopped
+
+volumes:
+  app-data:
