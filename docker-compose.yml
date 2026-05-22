@@ -9,6 +9,8 @@ services:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org/}
     ports:
       - "${APP_PORT:-8080}:8080"
+    dns:
+      - 8.8.8.8
     volumes:
       - app-data:/app/data
     env_file:
