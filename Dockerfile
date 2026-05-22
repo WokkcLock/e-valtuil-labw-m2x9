@@ -1,5 +1,9 @@
 # ---- Stage 1: Build backend ----
-FROM rust:1.88-bookworm AS backend-builder
+ARG RUST_IMAGE=docker.io/library/rust:1.88-bookworm
+ARG NODE_IMAGE=docker.io/library/node:22-alpine
+ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS backend-builder
 
 WORKDIR /app
 
@@ -16,11 +20,12 @@ COPY server/migrations server/migrations
 RUN touch server/src/main.rs && cargo build --release -p elab-server
 
 # ---- Stage 2: Build frontend ----
-FROM node:22-alpine AS frontend-builder
+FROM ${NODE_IMAGE} AS frontend-builder
 
 WORKDIR /app/web
+ARG NPM_REGISTRY=https://registry.npmjs.org/
 COPY web/package.json web/package-lock.json ./
-RUN npm config set registry https://registry.npmjs.org/ \
+RUN npm config set registry ${NPM_REGISTRY} \
     && npm config set replace-registry-host always \
     && npm config set fetch-retries 5 \
     && npm config set fetch-retry-mintimeout 20000 \
@@ -30,11 +35,21 @@ COPY web/ .
 RUN npm run build
 
 # ---- Stage 3: Runtime ----
-FROM debian:bookworm-slim
-
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+FROM ${RUNTIME_IMAGE}
 
 WORKDIR /app
+
+RUN set -eux; \
+    rm -f /etc/apt/sources.list.d/debian.sources; \
+    cat > /etc/apt/sources.list <<'EOF'
+deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm main contrib non-free non-free-firmware
+deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-updates main contrib non-free non-free-firmware
+deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-backports main contrib non-free non-free-firmware
+deb https://security.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware
+EOF
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=backend-builder /app/target/release/elab-server .
 COPY --from=frontend-builder /app/web/dist ./web/dist
