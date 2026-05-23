@@ -5,14 +5,30 @@ import { authApi, type UserInfo } from '../api/auth'
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<UserInfo | null>(null)
   const loading = ref(false)
+  const initialized = ref(false)
+  let initPromise: Promise<void> | null = null
 
   async function init() {
-    try {
-      const res = await authApi.getSession()
-      user.value = res.data.user
-    } catch {
-      user.value = null
+    if (initialized.value) {
+      return
     }
+    if (initPromise) {
+      return initPromise
+    }
+
+    initPromise = (async () => {
+      try {
+        const res = await authApi.getSession()
+        user.value = res.data.user
+      } catch {
+        user.value = null
+      } finally {
+        initialized.value = true
+        initPromise = null
+      }
+    })()
+
+    return initPromise
   }
 
   async function login(email: string, password: string) {
@@ -20,6 +36,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const res = await authApi.login(email, password)
       user.value = res.data.user
+      initialized.value = true
     } finally {
       loading.value = false
     }
@@ -28,9 +45,10 @@ export const useAuthStore = defineStore('auth', () => {
   async function logout() {
     await authApi.logout()
     user.value = null
+    initialized.value = true
   }
 
   const isLoggedIn = () => !!user.value
 
-  return { user, loading, init, login, logout, isLoggedIn }
+  return { user, loading, initialized, init, login, logout, isLoggedIn }
 })

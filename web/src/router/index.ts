@@ -41,7 +41,7 @@ router.beforeEach(async (to, _from, next) => {
   const { useAuthStore } = await import('../stores/auth')
   const auth = useAuthStore()
 
-  if (!auth.user) {
+  if (!auth.initialized) {
     await auth.init()
   }
 

@@ -17,7 +17,13 @@ apiClient.interceptors.response.use(
   },
   (error) => {
     if (error.response?.status === 401) {
-      window.location.href = '/login'
+      const requestUrl = String(error.config?.url || '')
+      const isSessionProbe = requestUrl.includes('/auth/session')
+      const onAuthPage = window.location.pathname === '/login' || window.location.pathname === '/register'
+
+      if (!isSessionProbe && !onAuthPage) {
+        window.location.replace('/login')
+      }
     }
     return Promise.reject(error)
   }

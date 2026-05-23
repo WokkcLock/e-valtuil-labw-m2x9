@@ -1,7 +1,9 @@
 services:
   app:
+    image: elab-rs/app:${IMAGE_TAG:-latest}
     build:
       context: .
+      network: host
       args:
         RUST_IMAGE: ${RUST_IMAGE:-docker.io/library/rust:1.88-bookworm}
         NODE_IMAGE: ${NODE_IMAGE:-docker.io/library/node:22-alpine}
@@ -11,6 +13,9 @@ services:
       - "${APP_PORT:-8080}:8080"
     dns:
       - 8.8.8.8
+    environment:
+      BOOTSTRAP_DEFAULT_EMAIL: ${BOOTSTRAP_DEFAULT_EMAIL:-}
+      BOOTSTRAP_DEFAULT_PASSWORD: ${BOOTSTRAP_DEFAULT_PASSWORD:-}
     volumes:
       - app-data:/app/data
     env_file:

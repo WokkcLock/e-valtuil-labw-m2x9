@@ -26,8 +26,10 @@ cd web && npm run build                # 构建生产版本
 # Database migrations (auto-run on startup via sqlx::migrate!)
 # Migrations are in server/migrations/
 
-# Deploy
-bash deploy/deploy.sh <user@host>     # 构建并部署到远程服务器
+# Deploy (Container)
+docker compose build                    # 构建镜像
+docker compose up -d                    # 后台启动
+docker compose logs -f app              # 查看日志
 ```
 
 ## Architecture

@@ -5,6 +5,15 @@ ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-slim
 
 FROM ${RUST_IMAGE} AS backend-builder
 
+RUN mkdir -p $CARGO_HOME && printf '[source.crates-io]\n\
+replace-with = "mirror"\n\
+\n\
+[source.mirror]\n\
+registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"\n\
+\n\
+[registries.mirror]\n\
+index = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"\n' > $CARGO_HOME/config.toml
+
 WORKDIR /app
 
 # Cache dependencies
@@ -42,10 +51,10 @@ WORKDIR /app
 RUN set -eux; \
     rm -f /etc/apt/sources.list.d/debian.sources; \
     cat > /etc/apt/sources.list <<'EOF'
-deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm main contrib non-free non-free-firmware
-deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-updates main contrib non-free non-free-firmware
-deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-backports main contrib non-free non-free-firmware
-deb https://security.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware
+deb http://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm main contrib non-free non-free-firmware
+deb http://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-updates main contrib non-free non-free-firmware
+deb http://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-backports main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware
 EOF
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
@@ -53,8 +62,10 @@ RUN apt-get update \
 
 COPY --from=backend-builder /app/target/release/elab-server .
 COPY --from=frontend-builder /app/web/dist ./web/dist
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN mkdir -p /app/data
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENV APP_HOST=0.0.0.0
 ENV APP_PORT=8080
@@ -66,4 +77,5 @@ EXPOSE 8080
 
 VOLUME ["/app/data"]
 
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["./elab-server"]
