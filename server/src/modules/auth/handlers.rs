@@ -213,7 +213,11 @@ pub async fn login(
     )
     .await?;
 
-    let cookie = session::build_session_cookie(&sess.id, state.config.session_ttl_seconds);
+    let cookie = session::build_session_cookie(
+        &sess.id,
+        state.config.session_ttl_seconds,
+        state.config.session_cookie_secure,
+    );
 
     log_audit(
         &state.pool,
@@ -243,7 +247,7 @@ pub async fn logout(
         session::delete_session(&state.pool, &session_id).await.ok();
     }
 
-    let cookie = session::build_logout_cookie();
+    let cookie = session::build_logout_cookie(state.config.session_cookie_secure);
     let mut response = ApiResponse::success();
     session::set_session_cookie(&mut response, &cookie);
     Ok(response)

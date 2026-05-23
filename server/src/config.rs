@@ -10,6 +10,7 @@ pub struct Config {
     pub cover_dir: String,
     pub session_secret: String,
     pub session_ttl_seconds: i64,
+    pub session_cookie_secure: bool,
     pub auth_registration_enabled: bool,
     pub auth_verify_code_ttl_seconds: i64,
     pub auth_verify_code_resend_cooldown_seconds: i64,
@@ -49,6 +50,7 @@ impl Config {
             cover_dir: env_or("COVER_DIR", "./data/covers".into()),
             session_secret: env_required("SESSION_SECRET"),
             session_ttl_seconds: env_or_parse("SESSION_TTL_SECONDS", 2_592_000),
+            session_cookie_secure: env_or_parse("SESSION_COOKIE_SECURE", true),
             auth_registration_enabled: env_or_parse("AUTH_REGISTRATION_ENABLED", false),
             auth_verify_code_ttl_seconds: env_or_parse(
                 "AUTH_VERIFY_CODE_TTL_SECONDS",

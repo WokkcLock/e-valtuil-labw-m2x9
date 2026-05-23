@@ -69,17 +69,19 @@ pub fn extract_session_id(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-pub fn build_session_cookie(session_id: &str, ttl_seconds: i64) -> String {
+pub fn build_session_cookie(session_id: &str, ttl_seconds: i64, secure: bool) -> String {
+    let secure_attr = if secure { " Secure;" } else { "" };
     format!(
-        "{}={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
-        SESSION_COOKIE_NAME, session_id, ttl_seconds
+        "{}={}; HttpOnly;{} SameSite=Lax; Path=/; Max-Age={}",
+        SESSION_COOKIE_NAME, session_id, secure_attr, ttl_seconds
     )
 }
 
-pub fn build_logout_cookie() -> String {
+pub fn build_logout_cookie(secure: bool) -> String {
+    let secure_attr = if secure { " Secure;" } else { "" };
     format!(
-        "{}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
-        SESSION_COOKIE_NAME
+        "{}=; HttpOnly;{} SameSite=Lax; Path=/; Max-Age=0",
+        SESSION_COOKIE_NAME, secure_attr
     )
 }
 
