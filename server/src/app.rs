@@ -1,6 +1,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode, header};
+use axum::http::header::HeaderName;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tower::ServiceBuilder;
@@ -51,19 +52,38 @@ pub fn build_router(state: AppState) -> Router {
         .merge(translation_routes())
         .with_state(state.clone());
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-        ])
-        .allow_headers([
-            header::CONTENT_TYPE,
-            header::HeaderName::from_static("x-requested-with"),
-        ]);
+    let cors = if state.config.app_cors_allow_any {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ])
+            .allow_headers([
+                header::CONTENT_TYPE,
+                HeaderName::from_static("x-requested-with"),
+            ])
+    } else {
+        let origin: axum::http::HeaderValue =
+            state.config.app_base_url.parse()
+                .expect("APP_BASE_URL must be a valid URL for CORS");
+        CorsLayer::new()
+            .allow_origin(origin)
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ])
+            .allow_headers([
+                header::CONTENT_TYPE,
+                HeaderName::from_static("x-requested-with"),
+            ])
+    };
 
     let mut router = Router::new().nest("/api/v1", api_v1);
 

@@ -34,6 +34,7 @@ pub struct Config {
     pub rate_limit_login_per_min: u32,
     pub rate_limit_upload_per_min: u32,
     pub rate_limit_translate_per_min: u32,
+    pub app_cors_allow_any: bool,
 }
 
 impl Config {
@@ -89,6 +90,7 @@ impl Config {
                 "RATE_LIMIT_TRANSLATE_PER_MIN",
                 60,
             ),
+            app_cors_allow_any: env_or_parse("APP_CORS_ALLOW_ANY", false),
         }
     }
 }
