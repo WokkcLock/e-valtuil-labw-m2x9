@@ -58,7 +58,7 @@ async function handleSendCode() {
     await authApi.sendCode(email.value)
     step.value = 2
   } catch (e: any) {
-    error.value = e.response?.data?.message || 'Failed to send code'
+    error.value = e.message || 'Failed to send code'
   } finally {
     sending.value = false
   }
@@ -71,7 +71,7 @@ async function handleRegister() {
     await authApi.register(email.value, password.value, code.value)
     router.push('/login')
   } catch (e: any) {
-    error.value = e.response?.data?.message || 'Registration failed'
+    error.value = e.message || 'Registration failed'
   } finally {
     loading.value = false
   }
