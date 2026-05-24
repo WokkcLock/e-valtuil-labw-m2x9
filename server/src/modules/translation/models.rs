@@ -148,6 +148,8 @@ pub struct TranslationJob {
     pub novel_id: String,
     pub start_idx: i64,
     pub end_idx: i64,
+    pub batch_chars: i64,
+    pub concurrency: i64,
     pub status: String,
     pub progress: f64,
     pub error_message: Option<String>,

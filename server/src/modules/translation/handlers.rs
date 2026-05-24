@@ -172,8 +172,48 @@ pub async fn prefetch_translate(
     auth_user: AuthUser,
     axum::Json(req): axum::Json<PrefetchRequest>,
 ) -> AppResult<Response> {
-    let _ = (&state, &auth_user, &req);
-    Err(crate::error::AppError::BadRequest("not_implemented".into()))
+    let start_idx = req.start_idx.unwrap_or(0);
+    let end_idx = req.end_idx.unwrap_or(-1);
+
+    // Check for existing queued/running job (dedup)
+    let existing: Option<TranslationJob> = sqlx::query_as(
+        "SELECT * FROM translation_jobs WHERE user_id = ? AND novel_id = ? AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&auth_user.user.id)
+    .bind(&req.novel_id)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    if let Some(job) = existing {
+        return Ok(crate::error::ApiResponse::success_with(PrefetchResponse {
+            job_id: job.id,
+            status: job.status,
+        }));
+    }
+
+    let id = format!("tj_{}", uuid::Uuid::now_v7());
+    let now = chrono::Utc::now().timestamp();
+
+    sqlx::query(
+        "INSERT INTO translation_jobs (id, user_id, novel_id, start_idx, end_idx, batch_chars, concurrency, status, progress, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0.0, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&auth_user.user.id)
+    .bind(&req.novel_id)
+    .bind(start_idx)
+    .bind(end_idx)
+    .bind(state.config.prefetch_batch_chars)
+    .bind(state.config.prefetch_concurrency)
+    .bind(now)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+
+    Ok(crate::error::ApiResponse::success_with(PrefetchResponse {
+        job_id: id,
+        status: "queued".to_string(),
+    }))
 }
 
 pub async fn retranslate(
