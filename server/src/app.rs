@@ -104,6 +104,7 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     router
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::middleware::rate_limit::rate_limit_middleware))
         .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()).layer(cors))
         .with_state(state)
 }
