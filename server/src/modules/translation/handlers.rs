@@ -46,3 +46,155 @@ pub async fn instant_translate(
 
     Ok(crate::error::ApiResponse::success_with(result))
 }
+
+// --- Glossary CRUD ---
+
+pub async fn list_glossary(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> AppResult<Response> {
+    let novel_id = params.get("novel_id");
+
+    let entries: Vec<GlossaryEntry> = if let Some(nid) = novel_id {
+        sqlx::query_as(
+            "SELECT * FROM translation_glossary WHERE user_id = ? AND (novel_id = ? OR novel_id IS NULL) ORDER BY updated_at DESC",
+        )
+        .bind(&auth_user.user.id)
+        .bind(nid)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT * FROM translation_glossary WHERE user_id = ? ORDER BY updated_at DESC",
+        )
+        .bind(&auth_user.user.id)
+        .fetch_all(&state.pool)
+        .await?
+    };
+
+    Ok(crate::error::ApiResponse::success_with(entries))
+}
+
+pub async fn create_glossary(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::Json(req): axum::Json<CreateGlossaryRequest>,
+) -> AppResult<Response> {
+    let id = format!("tg_{}", uuid::Uuid::now_v7());
+    let now = chrono::Utc::now().timestamp();
+    let term_type = req.term_type.unwrap_or_else(|| "term".to_string());
+
+    sqlx::query(
+        "INSERT INTO translation_glossary (id, user_id, novel_id, source_term, target_term, term_type, note, version, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+    )
+    .bind(&id)
+    .bind(&auth_user.user.id)
+    .bind(&req.novel_id)
+    .bind(&req.source_term)
+    .bind(&req.target_term)
+    .bind(&term_type)
+    .bind(&req.note)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+
+    let entry: GlossaryEntry = sqlx::query_as("SELECT * FROM translation_glossary WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&state.pool)
+        .await?;
+
+    Ok(crate::error::ApiResponse::success_with(entry))
+}
+
+pub async fn update_glossary(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::extract::Path(entry_id): axum::extract::Path<String>,
+    axum::Json(req): axum::Json<UpdateGlossaryRequest>,
+) -> AppResult<Response> {
+    let existing: GlossaryEntry = sqlx::query_as("SELECT * FROM translation_glossary WHERE id = ? AND user_id = ?")
+        .bind(&entry_id)
+        .bind(&auth_user.user.id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("glossary_entry_not_found".into()))?;
+
+    let now = chrono::Utc::now().timestamp();
+    let source = req.source_term.unwrap_or(existing.source_term);
+    let target = req.target_term.unwrap_or(existing.target_term);
+    let tt = req.term_type.unwrap_or(existing.term_type);
+    let note = req.note.or(existing.note);
+
+    sqlx::query(
+        "UPDATE translation_glossary SET source_term = ?, target_term = ?, term_type = ?, note = ?, version = version + 1, updated_at = ? WHERE id = ?",
+    )
+    .bind(&source)
+    .bind(&target)
+    .bind(&tt)
+    .bind(&note)
+    .bind(now)
+    .bind(&entry_id)
+    .execute(&state.pool)
+    .await?;
+
+    let entry: GlossaryEntry = sqlx::query_as("SELECT * FROM translation_glossary WHERE id = ?")
+        .bind(&entry_id)
+        .fetch_one(&state.pool)
+        .await?;
+
+    Ok(crate::error::ApiResponse::success_with(entry))
+}
+
+pub async fn delete_glossary(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::extract::Path(entry_id): axum::extract::Path<String>,
+) -> AppResult<Response> {
+    let result = sqlx::query("DELETE FROM translation_glossary WHERE id = ? AND user_id = ?")
+        .bind(&entry_id)
+        .bind(&auth_user.user.id)
+        .execute(&state.pool)
+        .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(crate::error::AppError::NotFound("glossary_entry_not_found".into()));
+    }
+
+    Ok(crate::error::ApiResponse::success())
+}
+
+// --- Prefetch / Retranslate / Job Status (stubs) ---
+
+pub async fn prefetch_translate(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::Json(req): axum::Json<PrefetchRequest>,
+) -> AppResult<Response> {
+    let _ = (&state, &auth_user, &req);
+    Err(crate::error::AppError::BadRequest("not_implemented".into()))
+}
+
+pub async fn retranslate(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::Json(req): axum::Json<RetranslateRequest>,
+) -> AppResult<Response> {
+    let _ = (&state, &auth_user, &req);
+    Err(crate::error::AppError::BadRequest("not_implemented".into()))
+}
+
+pub async fn get_job_status(
+    State(state): State<AppState>,
+    _auth_user: AuthUser,
+    axum::extract::Path(job_id): axum::extract::Path<String>,
+) -> AppResult<Response> {
+    let job: TranslationJob = sqlx::query_as("SELECT * FROM translation_jobs WHERE id = ?")
+        .bind(&job_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("job_not_found".into()))?;
+
+    Ok(crate::error::ApiResponse::success_with(JobStatusResponse::from(job)))
+}
