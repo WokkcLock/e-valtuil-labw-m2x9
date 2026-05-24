@@ -241,8 +241,75 @@ pub async fn retranslate(
     auth_user: AuthUser,
     axum::Json(req): axum::Json<RetranslateRequest>,
 ) -> AppResult<Response> {
-    let _ = (&state, &auth_user, &req);
-    Err(crate::error::AppError::BadRequest("not_implemented".into()))
+    if req.segment_keys.len() > 50 {
+        return Err(crate::error::AppError::BadRequest(
+            "too_many_segments_max_50".into(),
+        ));
+    }
+
+    let timeout = state.config.openai_timeout_seconds;
+    let provider = OpenAIChatProvider::new(
+        &state.config.openai_api_key,
+        &state.config.openai_base_url,
+        timeout,
+    );
+    let service = TranslationService::new(&state.pool, &state.translation_cache, &provider);
+
+    let mut results = Vec::with_capacity(req.segment_keys.len());
+
+    for key in &req.segment_keys {
+        // Invalidate specific segment cache
+        state
+            .translation_cache
+            .invalidate_segment(
+                &req.novel_id,
+                &key.chapter_or_page_id,
+                key.range_start,
+                key.range_end,
+            )
+            .await?;
+
+        // Fetch source text from chapter
+        let chapter: Option<(String,)> = sqlx::query_as(
+            "SELECT source_text FROM chapters_or_pages WHERE id = ?",
+        )
+        .bind(&key.chapter_or_page_id)
+        .fetch_optional(&state.pool)
+        .await?;
+
+        let source_text = chapter
+            .map(|(t,)| {
+                let start = (key.range_start as usize).min(t.len());
+                let end = (key.range_end as usize).min(t.len());
+                t[start..end].to_string()
+            })
+            .unwrap_or_default();
+
+        let instant_req = InstantTranslationRequest {
+            novel_id: req.novel_id.clone(),
+            chapter_or_page_id: key.chapter_or_page_id.clone(),
+            range_start: key.range_start,
+            range_end: key.range_end,
+            source_text,
+            direction: None,
+            provider: None,
+            api_mode: None,
+            model: req.model.clone(),
+        };
+
+        let result = service.translate(&instant_req, &auth_user.user.id).await?;
+
+        results.push(RetranslateItem {
+            chapter_or_page_id: key.chapter_or_page_id.clone(),
+            range_start: key.range_start,
+            range_end: key.range_end,
+            translated_text: result.translated_text,
+        });
+    }
+
+    Ok(crate::error::ApiResponse::success_with(RetranslateResponse {
+        results,
+    }))
 }
 
 pub async fn get_job_status(
