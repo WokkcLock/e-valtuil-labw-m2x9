@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::models::{CacheKey, TranslationSegment};
 
+#[derive(Clone)]
 pub struct TranslationCache {
     l1: Cache<String, String>,
     pool: SqlitePool,
@@ -87,6 +88,40 @@ impl TranslationCache {
             .bind(&hash)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    pub async fn invalidate_by_novel(&self, novel_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE translation_segments SET status = 'invalidated' WHERE novel_id = ? AND status = 'ready'",
+        )
+        .bind(novel_id)
+        .execute(&self.pool)
+        .await?;
+
+        self.l1.invalidate_all();
+        Ok(())
+    }
+
+    pub async fn invalidate_segment(
+        &self,
+        novel_id: &str,
+        chapter_or_page_id: &str,
+        range_start: i64,
+        range_end: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE translation_segments SET status = 'invalidated'
+             WHERE novel_id = ? AND chapter_or_page_id = ? AND range_start = ? AND range_end = ? AND status = 'ready'",
+        )
+        .bind(novel_id)
+        .bind(chapter_or_page_id)
+        .bind(range_start)
+        .bind(range_end)
+        .execute(&self.pool)
+        .await?;
+
+        self.l1.invalidate_all();
         Ok(())
     }
 }

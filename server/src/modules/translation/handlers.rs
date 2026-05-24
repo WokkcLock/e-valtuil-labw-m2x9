@@ -100,6 +100,12 @@ pub async fn create_glossary(
     .execute(&state.pool)
     .await?;
 
+    if let Some(ref nid) = req.novel_id {
+        state.translation_cache.invalidate_by_novel(nid).await?;
+    } else {
+        state.translation_cache.invalidate_by_novel("%").await.ok();
+    }
+
     let entry: GlossaryEntry = sqlx::query_as("SELECT * FROM translation_glossary WHERE id = ?")
         .bind(&id)
         .fetch_one(&state.pool)
@@ -139,6 +145,12 @@ pub async fn update_glossary(
     .execute(&state.pool)
     .await?;
 
+    if let Some(ref nid) = existing.novel_id {
+        state.translation_cache.invalidate_by_novel(nid).await?;
+    } else {
+        state.translation_cache.invalidate_by_novel("%").await.ok();
+    }
+
     let entry: GlossaryEntry = sqlx::query_as("SELECT * FROM translation_glossary WHERE id = ?")
         .bind(&entry_id)
         .fetch_one(&state.pool)
@@ -152,14 +164,22 @@ pub async fn delete_glossary(
     auth_user: AuthUser,
     axum::extract::Path(entry_id): axum::extract::Path<String>,
 ) -> AppResult<Response> {
-    let result = sqlx::query("DELETE FROM translation_glossary WHERE id = ? AND user_id = ?")
+    let existing: GlossaryEntry = sqlx::query_as("SELECT * FROM translation_glossary WHERE id = ? AND user_id = ?")
         .bind(&entry_id)
         .bind(&auth_user.user.id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("glossary_entry_not_found".into()))?;
+
+    sqlx::query("DELETE FROM translation_glossary WHERE id = ?")
+        .bind(&entry_id)
         .execute(&state.pool)
         .await?;
 
-    if result.rows_affected() == 0 {
-        return Err(crate::error::AppError::NotFound("glossary_entry_not_found".into()));
+    if let Some(ref nid) = existing.novel_id {
+        state.translation_cache.invalidate_by_novel(nid).await?;
+    } else {
+        state.translation_cache.invalidate_by_novel("%").await.ok();
     }
 
     Ok(crate::error::ApiResponse::success())
