@@ -16,7 +16,7 @@
           {{ loading ? 'Logging in...' : 'Login' }}
         </button>
       </form>
-      <p class="hint">
+      <p v-if="auth.registrationEnabled" class="hint">
         Don't have an account? <router-link to="/register">Register</router-link>
       </p>
     </div>
@@ -45,7 +45,7 @@ async function handleLogin() {
     const redirect = (route.query.redirect as string) || '/'
     router.push(redirect)
   } catch (e: any) {
-    error.value = e.response?.data?.message || 'Login failed'
+    error.value = e.message || 'Login failed'
   } finally {
     loading.value = false
   }

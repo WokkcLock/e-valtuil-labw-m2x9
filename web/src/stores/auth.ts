@@ -6,6 +6,7 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<UserInfo | null>(null)
   const loading = ref(false)
   const initialized = ref(false)
+  const registrationEnabled = ref(true)
   let initPromise: Promise<void> | null = null
 
   async function init() {
@@ -18,8 +19,16 @@ export const useAuthStore = defineStore('auth', () => {
 
     initPromise = (async () => {
       try {
-        const res = await authApi.getSession()
-        user.value = res.data.user
+        const [sessionRes, configRes] = await Promise.all([
+          authApi.getSession().catch(() => null),
+          authApi.getPublicConfig().catch(() => null),
+        ])
+        if (sessionRes) {
+          user.value = sessionRes.data.user
+        }
+        if (configRes) {
+          registrationEnabled.value = configRes.data.registration_enabled
+        }
       } catch {
         user.value = null
       } finally {
@@ -50,5 +59,5 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isLoggedIn = () => !!user.value
 
-  return { user, loading, initialized, init, login, logout, isLoggedIn }
+  return { user, loading, initialized, registrationEnabled, init, login, logout, isLoggedIn }
 })

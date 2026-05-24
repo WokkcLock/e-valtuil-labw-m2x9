@@ -49,6 +49,8 @@ router.beforeEach(async (to, _from, next) => {
     next({ name: 'login', query: { redirect: to.fullPath } })
   } else if (!to.meta.requiresAuth && auth.user && (to.name === 'login' || to.name === 'register')) {
     next({ name: 'library' })
+  } else if (to.name === 'register' && !auth.registrationEnabled) {
+    next({ name: 'login' })
   } else {
     next()
   }

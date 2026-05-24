@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, nextTick } from 'vue'
 import { readerApi, type TocItem, type Segment, type Progress } from '../api/reader'
 
 export const useReaderStore = defineStore('reader', () => {
@@ -51,7 +51,13 @@ export const useReaderStore = defineStore('reader', () => {
     await loadToc(id, novelTitle)
     await loadProgress()
     const startIdx = progress.value?.chapter_or_page_idx ?? 0
+    const savedOffset = progress.value?.offset_in_segment ?? 0
     await loadSegment(startIdx)
+
+    if (savedOffset > 0) {
+      await nextTick()
+      window.scrollTo(0, savedOffset)
+    }
   }
 
   async function nextSegment() {

@@ -29,4 +29,8 @@ export const authApi = {
   getSession() {
     return apiClient.get<{ user: UserInfo }>('/auth/session')
   },
+
+  getPublicConfig() {
+    return apiClient.get<{ registration_enabled: boolean }>('/auth/public-config')
+  },
 }
