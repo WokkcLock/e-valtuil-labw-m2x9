@@ -38,15 +38,42 @@ async fn main() {
 
     let state = AppState::new(pool, cfg.clone());
 
+    // Spawn translation worker
+    {
+        let worker_pool = state.pool.clone();
+        let worker_cache = (*state.translation_cache).clone();
+        let worker_config = (*state.config).clone();
+        let worker_cancel = state.cancel_token.clone();
+        tokio::spawn(async move {
+            crate::modules::translation::jobs::run_worker(worker_pool, worker_cache, worker_config, worker_cancel).await;
+        });
+    }
+
     // Build router
-    let router = elab_server::app::build_router(state);
+    let router = elab_server::app::build_router(state.clone());
+
+    // Graceful shutdown on Ctrl+C
+    {
+        let ctrl_cancel = state.cancel_token.clone();
+        tokio::spawn(async move {
+            tokio::signal::ctrl_c().await.ok();
+            tracing::info!("received shutdown signal");
+            ctrl_cancel.cancel();
+        });
+    }
 
     // Start server
     let addr = format!("{}:{}", cfg.app_host, cfg.app_port);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     tracing::info!("server listening on {}", addr);
 
-    axum::serve(listener, router).await.unwrap();
+    let shutdown_token = state.cancel_token.clone();
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown_token.cancelled().await;
+        })
+        .await
+        .unwrap();
 }
 
 async fn run_admin_cli(args: &[String]) {
