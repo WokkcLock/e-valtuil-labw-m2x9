@@ -50,7 +50,7 @@ impl<'a> TranslationService<'a> {
             model_provider: provider_name.to_string(),
             model_name: model.to_string(),
             prompt_version: PROMPT_VERSION,
-            glossary_version: 1,
+            glossary_version: compute_glossary_version(self.pool, user_id, &request.novel_id).await,
             direction: direction.to_string(),
         };
 
@@ -187,4 +187,37 @@ fn compute_source_hash(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+pub async fn compute_glossary_version(
+    pool: &SqlitePool,
+    user_id: &str,
+    novel_id: &str,
+) -> i64 {
+    let entries: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT source_term, target_term, term_type, novel_id FROM translation_glossary
+         WHERE user_id = ? AND (novel_id = ? OR novel_id IS NULL)
+         ORDER BY novel_id DESC, source_term",
+    )
+    .bind(user_id)
+    .bind(novel_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    if entries.is_empty() {
+        return 1;
+    }
+
+    let raw: String = entries
+        .iter()
+        .map(|(s, t, tt, nid)| format!("{}|{}|{}|{}", s, t, tt, nid.as_deref().unwrap_or("*")))
+        .collect::<Vec<_>>()
+        .join(";");
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(raw.as_bytes());
+    let hash = hex::encode(hasher.finalize());
+
+    i64::from_str_radix(&hash[..8], 16).unwrap_or(1)
 }
