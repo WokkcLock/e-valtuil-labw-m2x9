@@ -93,6 +93,12 @@ impl Config {
             app_cors_allow_any: env_or_parse("APP_CORS_ALLOW_ANY", false),
         }
     }
+
+    pub fn smtp_configured(&self) -> bool {
+        !self.smtp_host.is_empty()
+            && !self.smtp_username.is_empty()
+            && !self.smtp_password.is_empty()
+    }
 }
 
 fn env_or(key: &str, default: String) -> String {

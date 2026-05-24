@@ -296,10 +296,16 @@ async fn send_verification_email(
     email: &str,
     code: &str,
 ) -> AppResult<()> {
-    if state.config.smtp_host.is_empty() {
+    if !state.config.smtp_configured() {
+        if state.config.auth_registration_enabled {
+            return Err(AppError::BadRequest("email_service_not_configured".into()));
+        }
         tracing::warn!("SMTP not configured, skipping email send for {}", email);
-        tracing::info!("Verification code for {}: {}", email, code);
         return Ok(());
+    }
+
+    if cfg!(debug_assertions) {
+        tracing::info!("Verification code for {}: {}", email, code);
     }
 
     use lettre::message::header::ContentType;
@@ -347,4 +353,12 @@ async fn send_verification_email(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("smtp send error: {}", e)))?;
 
     Ok(())
+}
+
+pub async fn get_public_config(
+    State(state): State<AppState>,
+) -> AppResult<Response> {
+    Ok(ApiResponse::success_with(serde_json::json!({
+        "registration_enabled": state.config.auth_registration_enabled,
+    })))
 }

@@ -11,4 +11,5 @@ pub fn auth_routes() -> Router<AppState> {
         .route("/auth/login", post(handlers::login))
         .route("/auth/logout", post(handlers::logout))
         .route("/auth/session", get(handlers::get_session_info))
+        .route("/auth/public-config", get(handlers::get_public_config))
 }
