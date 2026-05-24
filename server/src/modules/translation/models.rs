@@ -91,3 +91,121 @@ pub struct TranslationSegment {
     pub status: String,
     pub created_at: i64,
 }
+
+// --- Prefetch ---
+
+#[derive(Debug, Deserialize)]
+pub struct PrefetchRequest {
+    pub novel_id: String,
+    pub start_idx: Option<i64>,
+    pub end_idx: Option<i64>,
+    pub target_lang: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PrefetchResponse {
+    pub job_id: String,
+    pub status: String,
+}
+
+// --- Retranslate ---
+
+#[derive(Debug, Deserialize)]
+pub struct RetranslateRequest {
+    pub novel_id: String,
+    pub segment_keys: Vec<SegmentKey>,
+    pub target_lang: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SegmentKey {
+    pub chapter_or_page_id: String,
+    pub range_start: i64,
+    pub range_end: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetranslateResponse {
+    pub results: Vec<RetranslateItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetranslateItem {
+    pub chapter_or_page_id: String,
+    pub range_start: i64,
+    pub range_end: i64,
+    pub translated_text: String,
+}
+
+// --- Job Status ---
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TranslationJob {
+    pub id: String,
+    pub user_id: String,
+    pub novel_id: String,
+    pub start_idx: i64,
+    pub end_idx: i64,
+    pub status: String,
+    pub progress: f64,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JobStatusResponse {
+    pub job_id: String,
+    pub status: String,
+    pub progress: f64,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<TranslationJob> for JobStatusResponse {
+    fn from(j: TranslationJob) -> Self {
+        Self {
+            job_id: j.id,
+            status: j.status,
+            progress: j.progress,
+            error: j.error_message,
+            created_at: j.created_at,
+            updated_at: j.updated_at,
+        }
+    }
+}
+
+// --- Glossary ---
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGlossaryRequest {
+    pub novel_id: Option<String>,
+    pub source_term: String,
+    pub target_term: String,
+    pub term_type: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateGlossaryRequest {
+    pub source_term: Option<String>,
+    pub target_term: Option<String>,
+    pub term_type: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct GlossaryEntry {
+    pub id: String,
+    pub user_id: String,
+    pub novel_id: Option<String>,
+    pub source_term: String,
+    pub target_term: String,
+    pub term_type: String,
+    pub note: Option<String>,
+    pub version: i64,
+    pub updated_at: i64,
+}
