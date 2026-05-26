@@ -9,7 +9,7 @@ async fn setup() -> TestServer {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
-    let config = Config::from_env();
+    let config = Config::load().expect("failed to load backend-config.toml");
     let state = AppState::new(db, config);
     TestServer::new(build_router(state))
 }

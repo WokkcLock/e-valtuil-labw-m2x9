@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::entities;
 use crate::modules::translation::cache::TranslationCache;
-use crate::modules::translation::providers::openai_chat::OpenAIChatProvider;
+use crate::modules::translation::providers::build_provider;
 use crate::modules::translation::rate_limiter::SharedLlmRateLimiter;
 use crate::modules::translation::service::TranslationService;
 
@@ -82,6 +82,19 @@ struct ClaimedJob {
 struct UserSettings {
     target_language: String,
     extra_params: serde_json::Value,
+}
+
+fn merge_json(base: serde_json::Value, overlay: serde_json::Value) -> serde_json::Value {
+    match (base, overlay) {
+        (serde_json::Value::Object(mut b), serde_json::Value::Object(o)) => {
+            for (k, ov) in o {
+                let bv = b.remove(&k).unwrap_or(serde_json::Value::Null);
+                b.insert(k, merge_json(bv, ov));
+            }
+            serde_json::Value::Object(b)
+        }
+        (_, overlay_other) => overlay_other,
+    }
 }
 
 async fn resolve_user_settings(
@@ -175,12 +188,12 @@ async fn poll_and_execute(
     }
 
     let max_concurrent = config.prefetch_concurrency.max(1) as usize;
-    let model = config.openai_default_model.clone();
-    let api_key = config.openai_api_key.clone();
-    let base_url = config.openai_base_url.clone();
-    let timeout_secs = config.openai_timeout_seconds;
+    let provider_cfg = config.active_provider().clone();
+    let resolved_model = config.resolve_model_config(None);
+    let model = resolved_model.model;
+    let temperature = resolved_model.temperature;
     let target_lang = user_settings.target_language.clone();
-    let extra_params = user_settings.extra_params.clone();
+    let extra_params = merge_json(resolved_model.extra_params, user_settings.extra_params.clone());
 
     tracing::info!(
         job = %job.id,
@@ -224,8 +237,8 @@ async fn poll_and_execute(
             let cache_clone = cache.clone();
             let user_id = job.user_id.clone();
             let model = model.clone();
-            let api_key = api_key.clone();
-            let base_url = base_url.clone();
+            let provider_cfg = provider_cfg.clone();
+            let temperature = temperature;
             let source_lang = source_lang.clone();
             let target_lang = target_lang.clone();
             let extra_params = extra_params.clone();
@@ -233,12 +246,12 @@ async fn poll_and_execute(
 
             tasks.spawn(async move {
                 let _permit = permit;
-                let provider = OpenAIChatProvider::new(&api_key, &base_url, timeout_secs);
-                let service = TranslationService::new(&db_clone, &cache_clone, &provider)
+                let provider = build_provider(&provider_cfg);
+                let service = TranslationService::new(&db_clone, &cache_clone, provider.as_ref())
                     .with_limiter(&limiter_clone);
                 let result = service.translate_section(
                     &sec, &user_id, false, &model,
-                    &source_lang, &target_lang, &extra_params,
+                    temperature, &source_lang, &target_lang, &extra_params,
                 ).await;
                 (sec.id, result)
             });

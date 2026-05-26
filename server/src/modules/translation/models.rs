@@ -126,6 +126,7 @@ pub struct ProviderRequest {
     pub source_text: String,
     pub direction: String,
     pub model: String,
+    pub temperature: f32,
     pub system_prompt: String,
     pub glossary_text: String,
     pub context_before: String,
@@ -328,4 +329,3 @@ pub struct NovelLanguageResponse {
 pub struct UpdateNovelLanguageRequest {
     pub source_language: String,
 }
-

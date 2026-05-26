@@ -186,17 +186,19 @@ pub async fn upload_novel(
     {
         let db = state.db.clone();
         let novel_id = novel_id.clone();
-        let api_key = state.config.openai_api_key.clone();
-        let base_url = state.config.openai_base_url.clone();
-        let model = state.config.openai_default_model.clone();
-        let timeout_secs = state.config.openai_timeout_seconds;
+        let provider_cfg = state.config.active_provider().clone();
+        let model_cfg = state.config.resolve_model_config(None);
         let limiter = state.llm_rate_limiter.clone();
         tokio::spawn(async move {
-            let provider = crate::modules::translation::providers::openai_chat::OpenAIChatProvider::new(
-                &api_key, &base_url, timeout_secs,
-            );
+            let provider = crate::modules::translation::providers::build_provider(&provider_cfg);
             match crate::modules::translation::service::detect_novel_language(
-                &db, &novel_id, &provider, &model, &serde_json::json!({}), Some(&limiter),
+                &db,
+                &novel_id,
+                provider.as_ref(),
+                &model_cfg.model,
+                model_cfg.temperature,
+                &model_cfg.extra_params,
+                Some(&limiter),
             ).await {
                 Ok(lang) => tracing::info!(novel = %novel_id, source_language = %lang, "language detection completed"),
                 Err(e) => tracing::warn!(novel = %novel_id, error = ?e, "language detection failed"),

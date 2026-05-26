@@ -62,16 +62,13 @@ RUN apt-get update \
 
 COPY --from=backend-builder /app/target/release/elab-server .
 COPY --from=frontend-builder /app/web/dist ./web/dist
+COPY server/backend-config.toml ./backend-config.toml
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN mkdir -p /app/data
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
-ENV APP_HOST=0.0.0.0
-ENV APP_PORT=8080
-ENV DATABASE_URL=sqlite:/app/data/app.db?mode=rwc
-ENV UPLOAD_DIR=/app/data/uploads
-ENV COVER_DIR=/app/data/covers
+ENV BACKEND_CONFIG_PATH=/app/backend-config.toml
 
 EXPOSE 8080
 

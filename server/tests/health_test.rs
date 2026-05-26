@@ -15,7 +15,7 @@ async fn setup_test_server() -> TestServer {
         .expect("failed to run migrations");
 
     let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
-    let config = Config::from_env();
+    let config = Config::load().expect("failed to load backend-config.toml");
 
     let state = AppState::new(db, config);
     let router = build_router(state);

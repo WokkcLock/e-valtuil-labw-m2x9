@@ -5,17 +5,8 @@ use elab_server::config::Config;
 use elab_server::state::AppState;
 use sea_orm::SqlxSqliteConnector;
 use serde_json::json;
-use std::env;
 
 async fn setup_test_server() -> TestServer {
-    // Ensure SESSION_SECRET is set for Config::from_env
-    if env::var("SESSION_SECRET").is_err() {
-        // SAFETY: test-only, single-threaded setup
-        unsafe {
-            env::set_var("SESSION_SECRET", "e2e-test-secret");
-        }
-    }
-
     let pool = sqlx::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("failed to connect to in-memory db");
@@ -26,7 +17,7 @@ async fn setup_test_server() -> TestServer {
         .expect("failed to run migrations");
 
     let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
-    let config = Config::from_env();
+    let config = Config::load().expect("failed to load backend-config.toml");
     let state = AppState::new(db, config);
     let router = build_router(state);
 
@@ -51,13 +42,6 @@ async fn e2e_health_check() {
 
 #[tokio::test]
 async fn e2e_admin_create_and_login() {
-    if env::var("SESSION_SECRET").is_err() {
-        // SAFETY: test-only, single-threaded setup
-        unsafe {
-            env::set_var("SESSION_SECRET", "e2e-test-secret");
-        }
-    }
-
     let pool = sqlx::SqlitePool::connect("sqlite::memory:")
         .await
         .expect("failed to connect to in-memory db");
@@ -75,7 +59,7 @@ async fn e2e_admin_create_and_login() {
         .await
         .expect("failed to create test user");
 
-    let config = Config::from_env();
+    let config = Config::load().expect("failed to load backend-config.toml");
     let state = AppState::new(db, config);
     let server = TestServer::new(build_router(state));
 

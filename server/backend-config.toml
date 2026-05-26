@@ -1,0 +1,70 @@
+# SINGLE SOURCE OF TRUTH:
+# This file is the backend runtime config.
+# .env is only for orchestration helpers (compose UID/port/bootstrap), not backend settings.
+
+log_level = "debug"
+
+app_host = "0.0.0.0"
+app_port = 8080
+app_base_url = "http://localhost:5173"
+app_cors_allow_any = true
+
+database_url = "sqlite:../runtime-data/app.db?mode=rwc"
+upload_dir = "../runtime-data/uploads"
+cover_dir = "../runtime-data/covers"
+
+session_secret = "replace-me-with-a-secure-random-string"
+session_ttl_seconds = 2592000
+session_cookie_secure = false
+
+auth_registration_enabled = false
+auth_verify_code_ttl_seconds = 600
+auth_verify_code_resend_cooldown_seconds = 60
+auth_verify_code_max_attempts = 5
+
+smtp_host = ""
+smtp_port = 587
+smtp_username = "mailer@example.com"
+smtp_password = "replace_me"
+smtp_from = "Novel Reader <mailer@example.com>"
+smtp_use_starttls = true
+
+cache_l1_enabled = true
+cache_l1_capacity = 2000
+cache_l1_ttl_seconds = 86400
+
+section_split_chars = 1200
+prefetch_window_size = 3
+prefetch_segments_ahead = 3
+prefetch_batch_chars = 1200
+prefetch_concurrency = 2
+
+upload_max_mb = 50
+rate_limit_login_per_min = 10
+rate_limit_upload_per_min = 20
+rate_limit_translate_per_min = 60
+
+translation_target_language = "Chinese Simplified"
+
+[llm]
+active_provider = "ark"
+max_concurrency = 2
+rate_limit_per_min = 8
+rate_limit_burst = 2
+
+[providers.ark]
+type = "openai_chat"
+api_key = "replace-with-real-api-key"
+base_url = "https://windhub.cc/v1"
+timeout_seconds = 60
+default_model = "deepseek-v3-2-251201"
+default_temperature = 0.3
+
+[providers.ark.models."deepseek-v3-2-251201"]
+temperature = 0.3
+#extra_params = {}
+
+# Deep nested JSON-style params are supported. Example:
+# [providers.primary.models."gpt-4.1-mini"]
+# temperature = 0.2
+# extra_params = { response_format = { type = "json_schema", json_schema = { name = "novel_translation", schema = { type = "object", properties = { text = { type = "string" } }, required = ["text"] } } }, reasoning = { effort = "medium" } }

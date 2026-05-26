@@ -6,14 +6,16 @@ use elab_server::modules;
 
 #[tokio::main]
 async fn main() {
-    dotenvy::dotenv().ok();
-
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() > 1 && args[1] == "admin" {
         run_admin_cli(&args).await;
         return;
     }
+
+    // Load config file first (backend-config.toml)
+    let cfg = elab_server::config::Config::load()
+        .expect("failed to load backend config");
 
     // Init tracing
     // LOG_LEVEL values: trace, debug, info, warn, error
@@ -22,32 +24,32 @@ async fn main() {
     // - info:  startup/shutdown only
     // - warn:  retries only
     // - error: failures only
-    let log_level = std::env::var("LOG_LEVEL").ok();
-    let env_filter = if let Some(level) = log_level.clone() {
-        // Explicit LOG_LEVEL takes precedence over inherited RUST_LOG.
-        tracing_subscriber::EnvFilter::new(format!("elab_server={level},tower_http=warn"))
-    } else {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "elab_server=info,tower_http=warn".into())
-    };
+    // Environment LOG_LEVEL overrides file config log_level.
+    let log_level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| cfg.log_level.clone());
+    let env_filter =
+        tracing_subscriber::EnvFilter::new(format!("elab_server={log_level},tower_http=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .init();
     tracing::info!(
-        log_level = %log_level.unwrap_or_else(|| "(from RUST_LOG/default)".to_string()),
+        log_level = %log_level,
         "logging initialized"
     );
-
-    // Load config
-    let cfg = elab_server::config::Config::from_env();
     tracing::info!("config loaded");
     tracing::info!("  host={}, port={}", cfg.app_host, cfg.app_port);
     tracing::info!("  base_url={}, cors_any={}", cfg.app_base_url, cfg.app_cors_allow_any);
     tracing::info!("  db={}", cfg.database_url);
     tracing::info!("  upload_dir={}, cover_dir={}", cfg.upload_dir, cfg.cover_dir);
-    tracing::info!("  openai_base_url={}, model={}", cfg.openai_base_url, cfg.openai_default_model);
+    tracing::info!(
+        "  llm_provider={}, model={}",
+        cfg.llm_active_provider,
+        cfg.active_provider().default_model
+    );
     tracing::info!("  cache_l1_enabled={}, section_split_chars={}, prefetch_window={}",
         cfg.cache_l1_enabled, cfg.section_split_chars, cfg.prefetch_window_size);
+
+    tracing::debug!("debug log");
+    tracing::trace!("trace log");
 
     // Ensure data directories exist
     std::fs::create_dir_all(&cfg.upload_dir).expect("failed to create upload dir");
@@ -140,7 +142,8 @@ async fn run_admin_cli(args: &[String]) {
                 std::process::exit(1);
             }
 
-            let cfg = elab_server::config::Config::from_env();
+            let cfg = elab_server::config::Config::load()
+                .expect("failed to load backend config");
             let db = elab_server::db::init_db(&cfg.database_url)
                 .await
                 .expect("failed to initialize database");

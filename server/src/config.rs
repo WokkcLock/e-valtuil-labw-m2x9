@@ -1,7 +1,12 @@
-use std::env;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub log_level: String,
     pub app_host: String,
     pub app_port: u16,
     pub app_base_url: String,
@@ -21,13 +26,11 @@ pub struct Config {
     pub smtp_password: String,
     pub smtp_from: String,
     pub smtp_use_starttls: bool,
-    pub openai_api_key: String,
-    pub openai_base_url: String,
-    pub openai_default_model: String,
-    pub openai_timeout_seconds: u64,
     pub llm_rate_limit_per_min: u32,
     pub llm_rate_limit_burst: u32,
     pub llm_max_concurrency: u32,
+    pub llm_active_provider: String,
+    pub llm_providers: HashMap<String, LlmProviderConfig>,
     pub cache_l1_capacity: usize,
     pub cache_l1_ttl_seconds: u64,
     pub cache_l1_enabled: bool,
@@ -44,88 +47,353 @@ pub struct Config {
     pub app_cors_allow_any: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    OpenaiChat,
+    OpenaiResponses,
+}
+
+impl ProviderKind {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "openai_chat" => Ok(Self::OpenaiChat),
+            "openai_responses" => Ok(Self::OpenaiResponses),
+            other => Err(anyhow::anyhow!(
+                "unsupported provider type: {other} (expected openai_chat/openai_responses)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmProviderConfig {
+    pub kind: ProviderKind,
+    pub api_key: String,
+    pub base_url: String,
+    pub timeout_seconds: u64,
+    pub default_model: String,
+    pub default_temperature: f32,
+    pub models: HashMap<String, LlmModelConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmModelConfig {
+    pub temperature: Option<f32>,
+    pub extra_params: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedModelConfig {
+    pub model: String,
+    pub temperature: f32,
+    pub extra_params: serde_json::Value,
+}
+
 impl Config {
-    pub fn from_env() -> Self {
-        Self {
-            app_host: env_or("APP_HOST", "0.0.0.0".into()),
-            app_port: env_or_parse("APP_PORT", 8080),
-            app_base_url: env_or("APP_BASE_URL", "http://localhost:8080".into()),
-            database_url: env_or(
-                "DATABASE_URL",
-                "sqlite:./data/app.db?mode=rwc".into(),
-            ),
-            upload_dir: env_or("UPLOAD_DIR", "./data/uploads".into()),
-            cover_dir: env_or("COVER_DIR", "./data/covers".into()),
-            session_secret: env_required("SESSION_SECRET"),
-            session_ttl_seconds: env_or_parse("SESSION_TTL_SECONDS", 2_592_000),
-            session_cookie_secure: env_or_parse("SESSION_COOKIE_SECURE", true),
-            auth_registration_enabled: env_or_parse("AUTH_REGISTRATION_ENABLED", false),
-            auth_verify_code_ttl_seconds: env_or_parse(
-                "AUTH_VERIFY_CODE_TTL_SECONDS",
-                600,
-            ),
-            auth_verify_code_resend_cooldown_seconds: env_or_parse(
-                "AUTH_VERIFY_CODE_RESEND_COOLDOWN_SECONDS",
-                60,
-            ),
-            auth_verify_code_max_attempts: env_or_parse(
-                "AUTH_VERIFY_CODE_MAX_ATTEMPTS",
-                5,
-            ),
-            smtp_host: env_or("SMTP_HOST", String::new()),
-            smtp_port: env_or_parse("SMTP_PORT", 587),
-            smtp_username: env_or("SMTP_USERNAME", String::new()),
-            smtp_password: env_or("SMTP_PASSWORD", String::new()),
-            smtp_from: env_or("SMTP_FROM", String::new()),
-            smtp_use_starttls: env_or_parse("SMTP_USE_STARTTLS", true),
-            openai_api_key: env_or("OPENAI_API_KEY", String::new()),
-            openai_base_url: env_or(
-                "OPENAI_BASE_URL",
-                "https://api.openai.com/v1".into(),
-            ),
-            openai_default_model: env_or("OPENAI_DEFAULT_MODEL", "gpt-4.1-mini".into()),
-            openai_timeout_seconds: env_or_parse("OPENAI_TIMEOUT_SECONDS", 20),
-            llm_rate_limit_per_min: env_or_parse("LLM_RATE_LIMIT_PER_MIN", 60),
-            llm_rate_limit_burst: env_or_parse("LLM_RATE_LIMIT_BURST", 10),
-            llm_max_concurrency: env_or_parse("LLM_MAX_CONCURRENCY", 2),
-            cache_l1_capacity: env_or_parse("CACHE_L1_CAPACITY", 2000),
-            cache_l1_ttl_seconds: env_or_parse("CACHE_L1_TTL_SECONDS", 86400),
-            cache_l1_enabled: env_or_parse("CACHE_L1_ENABLED", true),
-            section_split_chars: env_or_parse("SECTION_SPLIT_CHARS", 1200),
-            prefetch_window_size: env_or_parse("PREFETCH_WINDOW_SIZE", 3),
-            prefetch_segments_ahead: env_or_parse("PREFETCH_SEGMENTS_AHEAD", 3),
-            prefetch_batch_chars: env_or_parse("PREFETCH_BATCH_CHARS", 1200),
-            prefetch_concurrency: env_or_parse("PREFETCH_CONCURRENCY", 2),
-            upload_max_mb: env_or_parse("UPLOAD_MAX_MB", 50),
-            rate_limit_login_per_min: env_or_parse("RATE_LIMIT_LOGIN_PER_MIN", 10),
-            rate_limit_upload_per_min: env_or_parse("RATE_LIMIT_UPLOAD_PER_MIN", 20),
-            rate_limit_translate_per_min: env_or_parse(
-                "RATE_LIMIT_TRANSLATE_PER_MIN",
-                60,
-            ),
-            translation_target_language: env_or("TRANSLATION_TARGET_LANGUAGE", "Chinese Simplified".into()),
-            app_cors_allow_any: env_or_parse("APP_CORS_ALLOW_ANY", false),
+    pub fn load() -> Result<Self> {
+        if let Ok(path) = std::env::var("BACKEND_CONFIG_PATH") {
+            return Self::from_path(Path::new(&path));
+        }
+
+        for path in Self::default_locations() {
+            if path.exists() {
+                return Self::from_path(&path);
+            }
+        }
+
+        Err(anyhow::anyhow!(
+            "backend config file not found (tried ./backend-config.toml and ./server/backend-config.toml)"
+        ))
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file: {}", path.display()))?;
+        let raw: RawConfig = toml::from_str(&content)
+            .with_context(|| format!("failed to parse TOML config: {}", path.display()))?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: RawConfig) -> Result<Self> {
+        if raw.providers.is_empty() {
+            return Err(anyhow::anyhow!(
+                "config.providers is empty; define at least one provider"
+            ));
+        }
+
+        let mut providers = HashMap::new();
+        for (name, p) in raw.providers {
+            let kind = ProviderKind::parse(&p.provider_type)?;
+            let mut models = HashMap::new();
+            for (model_name, m) in p.models {
+                let extra_params = m
+                    .extra_params
+                    .map(toml_value_to_json)
+                    .unwrap_or_else(|| serde_json::json!({}));
+                models.insert(
+                    model_name,
+                    LlmModelConfig {
+                        temperature: m.temperature,
+                        extra_params,
+                    },
+                );
+            }
+            providers.insert(
+                name,
+                LlmProviderConfig {
+                    kind,
+                    api_key: p.api_key,
+                    base_url: p.base_url,
+                    timeout_seconds: p.timeout_seconds,
+                    default_model: p.default_model,
+                    default_temperature: p.default_temperature,
+                    models,
+                },
+            );
+        }
+
+        if !providers.contains_key(&raw.llm.active_provider) {
+            return Err(anyhow::anyhow!(
+                "llm.active_provider '{}' not found in providers",
+                raw.llm.active_provider
+            ));
+        }
+
+        Ok(Self {
+            log_level: raw.log_level,
+            app_host: raw.app_host,
+            app_port: raw.app_port,
+            app_base_url: raw.app_base_url,
+            database_url: raw.database_url,
+            upload_dir: raw.upload_dir,
+            cover_dir: raw.cover_dir,
+            session_secret: raw.session_secret,
+            session_ttl_seconds: raw.session_ttl_seconds,
+            session_cookie_secure: raw.session_cookie_secure,
+            auth_registration_enabled: raw.auth_registration_enabled,
+            auth_verify_code_ttl_seconds: raw.auth_verify_code_ttl_seconds,
+            auth_verify_code_resend_cooldown_seconds: raw.auth_verify_code_resend_cooldown_seconds,
+            auth_verify_code_max_attempts: raw.auth_verify_code_max_attempts,
+            smtp_host: raw.smtp_host,
+            smtp_port: raw.smtp_port,
+            smtp_username: raw.smtp_username,
+            smtp_password: raw.smtp_password,
+            smtp_from: raw.smtp_from,
+            smtp_use_starttls: raw.smtp_use_starttls,
+            llm_rate_limit_per_min: raw.llm.rate_limit_per_min,
+            llm_rate_limit_burst: raw.llm.rate_limit_burst,
+            llm_max_concurrency: raw.llm.max_concurrency,
+            llm_active_provider: raw.llm.active_provider,
+            llm_providers: providers,
+            cache_l1_capacity: raw.cache_l1_capacity,
+            cache_l1_ttl_seconds: raw.cache_l1_ttl_seconds,
+            cache_l1_enabled: raw.cache_l1_enabled,
+            section_split_chars: raw.section_split_chars,
+            prefetch_window_size: raw.prefetch_window_size,
+            prefetch_segments_ahead: raw.prefetch_segments_ahead,
+            prefetch_batch_chars: raw.prefetch_batch_chars,
+            prefetch_concurrency: raw.prefetch_concurrency,
+            upload_max_mb: raw.upload_max_mb,
+            rate_limit_login_per_min: raw.rate_limit_login_per_min,
+            rate_limit_upload_per_min: raw.rate_limit_upload_per_min,
+            rate_limit_translate_per_min: raw.rate_limit_translate_per_min,
+            translation_target_language: raw.translation_target_language,
+            app_cors_allow_any: raw.app_cors_allow_any,
+        })
+    }
+
+    pub fn active_provider(&self) -> &LlmProviderConfig {
+        self.llm_providers
+            .get(&self.llm_active_provider)
+            .expect("active provider must exist")
+    }
+
+    pub fn resolve_model_config(&self, requested_model: Option<&str>) -> ResolvedModelConfig {
+        let provider = self.active_provider();
+        let model = requested_model
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(&provider.default_model)
+            .to_string();
+        let override_cfg = provider.models.get(&model);
+        let temperature = override_cfg
+            .and_then(|m| m.temperature)
+            .unwrap_or(provider.default_temperature);
+        let extra_params = override_cfg
+            .map(|m| m.extra_params.clone())
+            .unwrap_or_else(|| serde_json::json!({}));
+        ResolvedModelConfig {
+            model,
+            temperature,
+            extra_params,
         }
     }
 
     pub fn smtp_configured(&self) -> bool {
-        !self.smtp_host.is_empty()
-            && !self.smtp_username.is_empty()
-            && !self.smtp_password.is_empty()
+        !self.smtp_host.is_empty() && !self.smtp_username.is_empty() && !self.smtp_password.is_empty()
+    }
+
+    fn default_locations() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("backend-config.toml"),
+            PathBuf::from("server/backend-config.toml"),
+        ]
     }
 }
 
-fn env_or(key: &str, default: String) -> String {
-    env::var(key).unwrap_or(default)
+fn toml_value_to_json(value: toml::Value) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or_else(|_| serde_json::json!({}))
 }
 
-fn env_required(key: &str) -> String {
-    env::var(key).unwrap_or_else(|_| panic!("{} is required", key))
+#[derive(Debug, Clone, Deserialize)]
+struct RawConfig {
+    #[serde(default = "default_log_level")]
+    log_level: String,
+    #[serde(default = "default_app_host")]
+    app_host: String,
+    #[serde(default = "default_app_port")]
+    app_port: u16,
+    #[serde(default = "default_app_base_url")]
+    app_base_url: String,
+    #[serde(default = "default_database_url")]
+    database_url: String,
+    #[serde(default = "default_upload_dir")]
+    upload_dir: String,
+    #[serde(default = "default_cover_dir")]
+    cover_dir: String,
+    #[serde(default = "default_session_secret")]
+    session_secret: String,
+    #[serde(default = "default_session_ttl_seconds")]
+    session_ttl_seconds: i64,
+    #[serde(default = "default_true")]
+    session_cookie_secure: bool,
+    #[serde(default = "default_false")]
+    auth_registration_enabled: bool,
+    #[serde(default = "default_auth_verify_code_ttl_seconds")]
+    auth_verify_code_ttl_seconds: i64,
+    #[serde(default = "default_auth_verify_code_resend_cooldown_seconds")]
+    auth_verify_code_resend_cooldown_seconds: i64,
+    #[serde(default = "default_auth_verify_code_max_attempts")]
+    auth_verify_code_max_attempts: i32,
+    #[serde(default)]
+    smtp_host: String,
+    #[serde(default = "default_smtp_port")]
+    smtp_port: u16,
+    #[serde(default)]
+    smtp_username: String,
+    #[serde(default)]
+    smtp_password: String,
+    #[serde(default)]
+    smtp_from: String,
+    #[serde(default = "default_true")]
+    smtp_use_starttls: bool,
+    #[serde(default = "default_cache_l1_capacity")]
+    cache_l1_capacity: usize,
+    #[serde(default = "default_cache_l1_ttl_seconds")]
+    cache_l1_ttl_seconds: u64,
+    #[serde(default = "default_true")]
+    cache_l1_enabled: bool,
+    #[serde(default = "default_section_split_chars")]
+    section_split_chars: i32,
+    #[serde(default = "default_prefetch_window_size")]
+    prefetch_window_size: i32,
+    #[serde(default = "default_prefetch_segments_ahead")]
+    prefetch_segments_ahead: i32,
+    #[serde(default = "default_prefetch_batch_chars")]
+    prefetch_batch_chars: i32,
+    #[serde(default = "default_prefetch_concurrency")]
+    prefetch_concurrency: i32,
+    #[serde(default = "default_upload_max_mb")]
+    upload_max_mb: u64,
+    #[serde(default = "default_rate_limit_login_per_min")]
+    rate_limit_login_per_min: u32,
+    #[serde(default = "default_rate_limit_upload_per_min")]
+    rate_limit_upload_per_min: u32,
+    #[serde(default = "default_rate_limit_translate_per_min")]
+    rate_limit_translate_per_min: u32,
+    #[serde(default = "default_translation_target_language")]
+    translation_target_language: String,
+    #[serde(default = "default_false")]
+    app_cors_allow_any: bool,
+    #[serde(default)]
+    llm: RawLlmConfig,
+    #[serde(default)]
+    providers: HashMap<String, RawProviderConfig>,
 }
 
-fn env_or_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+#[derive(Debug, Clone, Deserialize)]
+struct RawLlmConfig {
+    #[serde(default = "default_llm_rate_limit_per_min")]
+    rate_limit_per_min: u32,
+    #[serde(default = "default_llm_rate_limit_burst")]
+    rate_limit_burst: u32,
+    #[serde(default = "default_llm_max_concurrency")]
+    max_concurrency: u32,
+    #[serde(default = "default_llm_active_provider")]
+    active_provider: String,
 }
+
+impl Default for RawLlmConfig {
+    fn default() -> Self {
+        Self {
+            rate_limit_per_min: default_llm_rate_limit_per_min(),
+            rate_limit_burst: default_llm_rate_limit_burst(),
+            max_concurrency: default_llm_max_concurrency(),
+            active_provider: default_llm_active_provider(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawProviderConfig {
+    #[serde(rename = "type")]
+    provider_type: String,
+    api_key: String,
+    base_url: String,
+    #[serde(default = "default_openai_timeout_seconds")]
+    timeout_seconds: u64,
+    default_model: String,
+    #[serde(default = "default_temperature")]
+    default_temperature: f32,
+    #[serde(default)]
+    models: HashMap<String, RawModelConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawModelConfig {
+    temperature: Option<f32>,
+    extra_params: Option<toml::Value>,
+}
+
+fn default_log_level() -> String { "info".into() }
+fn default_app_host() -> String { "0.0.0.0".into() }
+fn default_app_port() -> u16 { 8080 }
+fn default_app_base_url() -> String { "http://localhost:8080".into() }
+fn default_database_url() -> String { "sqlite:./data/app.db?mode=rwc".into() }
+fn default_upload_dir() -> String { "./data/uploads".into() }
+fn default_cover_dir() -> String { "./data/covers".into() }
+fn default_session_secret() -> String { "replace-me-with-a-secure-random-string".into() }
+fn default_session_ttl_seconds() -> i64 { 2_592_000 }
+fn default_auth_verify_code_ttl_seconds() -> i64 { 600 }
+fn default_auth_verify_code_resend_cooldown_seconds() -> i64 { 60 }
+fn default_auth_verify_code_max_attempts() -> i32 { 5 }
+fn default_smtp_port() -> u16 { 587 }
+fn default_cache_l1_capacity() -> usize { 2000 }
+fn default_cache_l1_ttl_seconds() -> u64 { 86400 }
+fn default_section_split_chars() -> i32 { 1200 }
+fn default_prefetch_window_size() -> i32 { 3 }
+fn default_prefetch_segments_ahead() -> i32 { 3 }
+fn default_prefetch_batch_chars() -> i32 { 1200 }
+fn default_prefetch_concurrency() -> i32 { 2 }
+fn default_upload_max_mb() -> u64 { 50 }
+fn default_rate_limit_login_per_min() -> u32 { 10 }
+fn default_rate_limit_upload_per_min() -> u32 { 20 }
+fn default_rate_limit_translate_per_min() -> u32 { 60 }
+fn default_translation_target_language() -> String { "Chinese Simplified".into() }
+fn default_llm_rate_limit_per_min() -> u32 { 60 }
+fn default_llm_rate_limit_burst() -> u32 { 10 }
+fn default_llm_max_concurrency() -> u32 { 2 }
+fn default_llm_active_provider() -> String { "default".into() }
+fn default_openai_timeout_seconds() -> u64 { 20 }
+fn default_temperature() -> f32 { 0.3 }
+fn default_true() -> bool { true }
+fn default_false() -> bool { false }

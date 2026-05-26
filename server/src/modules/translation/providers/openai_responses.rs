@@ -33,6 +33,8 @@ struct ResponsesRequest {
     input: String,
     instructions: String,
     temperature: f32,
+    #[serde(flatten)]
+    extra: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +84,8 @@ impl TranslateProvider for OpenAIResponsesProvider {
                 model: request.model,
                 input,
                 instructions,
-                temperature: 0.3,
+                temperature: request.temperature,
+                extra: request.extra_params,
             })
             .send()
             .await

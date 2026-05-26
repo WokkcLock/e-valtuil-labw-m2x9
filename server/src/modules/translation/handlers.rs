@@ -12,6 +12,19 @@ use crate::state::AppState;
 
 use super::models::*;
 
+fn merge_json(base: serde_json::Value, overlay: serde_json::Value) -> serde_json::Value {
+    match (base, overlay) {
+        (serde_json::Value::Object(mut b), serde_json::Value::Object(o)) => {
+            for (k, ov) in o {
+                let bv = b.remove(&k).unwrap_or(serde_json::Value::Null);
+                b.insert(k, merge_json(bv, ov));
+            }
+            serde_json::Value::Object(b)
+        }
+        (_, overlay_other) => overlay_other,
+    }
+}
+
 // --- Glossary CRUD ---
 
 pub async fn list_glossary(
@@ -804,18 +817,17 @@ pub async fn detect_novel_language(
         .and_then(|s| serde_json::from_str(&s.extra_params).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let provider = super::providers::openai_chat::OpenAIChatProvider::new(
-        &state.config.openai_api_key,
-        &state.config.openai_base_url,
-        state.config.openai_timeout_seconds,
-    );
+    let provider_cfg = state.config.active_provider().clone();
+    let provider = super::providers::build_provider(&provider_cfg);
+    let model_cfg = state.config.resolve_model_config(None);
 
     let detected = super::service::detect_novel_language(
         &state.db,
         &novel.id,
-        &provider,
-        &state.config.openai_default_model,
-        &extra_params,
+        provider.as_ref(),
+        &model_cfg.model,
+        model_cfg.temperature,
+        &merge_json(model_cfg.extra_params, extra_params),
         Some(&state.llm_rate_limiter),
     )
     .await?;

@@ -101,7 +101,7 @@ impl TranslateProvider for OpenAIChatProvider {
         let chat_req = ChatRequest {
             model: request.model,
             messages,
-            temperature: 0.3,
+            temperature: request.temperature,
             extra: request.extra_params,
         };
 
