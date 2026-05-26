@@ -16,11 +16,9 @@ services:
     environment:
       BOOTSTRAP_DEFAULT_EMAIL: ${BOOTSTRAP_DEFAULT_EMAIL:-}
       BOOTSTRAP_DEFAULT_PASSWORD: ${BOOTSTRAP_DEFAULT_PASSWORD:-}
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
-      - app-data:/app/data
+      - ./runtime-data:/app/data
     env_file:
       - .env
     restart: unless-stopped
-
-volumes:
-  app-data:

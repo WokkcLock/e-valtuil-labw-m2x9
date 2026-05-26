@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Novel {
     pub id: String,
     pub user_id: String,
@@ -16,7 +16,26 @@ pub struct Novel {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+impl From<crate::entities::novels::Model> for Novel {
+    fn from(m: crate::entities::novels::Model) -> Self {
+        Self {
+            id: m.id,
+            user_id: m.user_id,
+            folder_id: m.folder_id,
+            title: m.title,
+            author: m.author,
+            format: m.format,
+            source_filename: m.source_filename,
+            storage_path: m.storage_path,
+            cover_path: m.cover_path,
+            filesize_bytes: m.filesize_bytes,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Folder {
     pub id: String,
     pub user_id: String,
@@ -24,7 +43,18 @@ pub struct Folder {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+impl From<crate::entities::folders::Model> for Folder {
+    fn from(m: crate::entities::folders::Model) -> Self {
+        Self {
+            id: m.id,
+            user_id: m.user_id,
+            name: m.name,
+            created_at: m.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ChapterOrPage {
     pub id: String,
     pub novel_id: String,
@@ -33,6 +63,20 @@ pub struct ChapterOrPage {
     pub source_text: String,
     pub source_text_hash: String,
     pub char_count: i64,
+}
+
+impl From<crate::entities::chapters_or_pages::Model> for ChapterOrPage {
+    fn from(m: crate::entities::chapters_or_pages::Model) -> Self {
+        Self {
+            id: m.id,
+            novel_id: m.novel_id,
+            idx: m.idx,
+            title: m.title,
+            source_text: m.source_text,
+            source_text_hash: m.source_text_hash,
+            char_count: m.char_count,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

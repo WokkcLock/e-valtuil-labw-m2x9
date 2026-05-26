@@ -3,6 +3,7 @@ use elab_server::admin::admin_create_user;
 use elab_server::app::build_router;
 use elab_server::config::Config;
 use elab_server::state::AppState;
+use sea_orm::SqlxSqliteConnector;
 use serde_json::json;
 use std::env;
 
@@ -24,8 +25,9 @@ async fn setup_test_server() -> TestServer {
         .await
         .expect("failed to run migrations");
 
+    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
     let config = Config::from_env();
-    let state = AppState::new(pool, config);
+    let state = AppState::new(db, config);
     let router = build_router(state);
 
     TestServer::new(router)
@@ -68,12 +70,13 @@ async fn e2e_admin_create_and_login() {
     // Create user directly via admin function
     let test_email = "e2e-user@example.com";
     let test_password = "test-password-123";
-    admin_create_user(&pool, test_email, test_password)
+    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
+    admin_create_user(&db, test_email, test_password)
         .await
         .expect("failed to create test user");
 
     let config = Config::from_env();
-    let state = AppState::new(pool, config);
+    let state = AppState::new(db, config);
     let server = TestServer::new(build_router(state));
 
     // Login with the created user

@@ -1,6 +1,10 @@
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
+use sea_orm::ColumnTrait;
+use sea_orm::EntityTrait;
+use sea_orm::QueryFilter;
 
+use crate::entities;
 use crate::error::AppError;
 use crate::state::AppState;
 use super::models::User;
@@ -24,20 +28,20 @@ impl FromRequestParts<AppState> for AuthUser {
         let session_id = session::extract_session_id(&headers)
             .ok_or(AppError::Unauthorized)?;
 
-        let sess = session::get_session(&state.pool, &session_id)
+        let sess = session::get_session(&state.db, &session_id)
             .await
             .map_err(|e| AppError::Internal(e.into()))?
             .ok_or(AppError::Unauthorized)?;
 
-        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
-            .bind(&sess.user_id)
-            .fetch_optional(&state.pool)
+        let user_model = entities::users::Entity::find()
+            .filter(entities::users::Column::Id.eq(&sess.user_id))
+            .one(&state.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?
             .ok_or(AppError::Unauthorized)?;
 
         Ok(AuthUser {
-            user,
+            user: User::from(user_model),
             session_id,
         })
     }

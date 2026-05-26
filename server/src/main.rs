@@ -32,20 +32,20 @@ async fn main() {
     std::fs::create_dir_all(&cfg.cover_dir).expect("failed to create cover dir");
 
     // Init database
-    let pool = elab_server::db::init_pool(&cfg.database_url)
+    let db = elab_server::db::init_db(&cfg.database_url)
         .await
         .expect("failed to initialize database");
 
-    let state = AppState::new(pool, cfg.clone());
+    let state = AppState::new(db, cfg.clone());
 
     // Spawn translation worker
     {
-        let worker_pool = state.pool.clone();
+        let worker_db = state.db.clone();
         let worker_cache = (*state.translation_cache).clone();
         let worker_config = (*state.config).clone();
         let worker_cancel = state.cancel_token.clone();
         tokio::spawn(async move {
-            crate::modules::translation::jobs::run_worker(worker_pool, worker_cache, worker_config, worker_cancel).await;
+            crate::modules::translation::jobs::run_worker(worker_db, worker_cache, worker_config, worker_cancel).await;
         });
     }
 
@@ -118,11 +118,11 @@ async fn run_admin_cli(args: &[String]) {
             }
 
             let cfg = elab_server::config::Config::from_env();
-            let pool = elab_server::db::init_pool(&cfg.database_url)
+            let db = elab_server::db::init_db(&cfg.database_url)
                 .await
                 .expect("failed to initialize database");
 
-            if let Err(e) = admin::admin_create_user(&pool, &email, &password).await {
+            if let Err(e) = admin::admin_create_user(&db, &email, &password).await {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }

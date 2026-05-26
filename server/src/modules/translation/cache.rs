@@ -1,127 +1,152 @@
 use moka::future::Cache;
-use sqlx::SqlitePool;
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
+    QueryFilter,
+};
+use sea_orm::sea_query::{Expr, OnConflict};
 use std::time::Duration;
 
-use super::models::{CacheKey, TranslationSegment};
+use crate::entities;
+use super::models::CacheKey;
 
 #[derive(Clone)]
 pub struct TranslationCache {
-    l1: Cache<String, String>,
-    pool: SqlitePool,
+    l1: Option<Cache<String, String>>,
+    db: DatabaseConnection,
 }
 
 impl TranslationCache {
-    pub fn new(pool: SqlitePool, capacity: usize, ttl_seconds: u64) -> Self {
-        let l1 = Cache::builder()
-            .max_capacity(capacity as u64)
-            .time_to_live(Duration::from_secs(ttl_seconds))
-            .build();
-        Self { l1, pool }
+    pub fn new(db: DatabaseConnection, enabled: bool, capacity: usize, ttl_seconds: u64) -> Self {
+        let l1 = if enabled {
+            Some(
+                Cache::builder()
+                    .max_capacity(capacity as u64)
+                    .time_to_live(Duration::from_secs(ttl_seconds))
+                    .build(),
+            )
+        } else {
+            None
+        };
+        Self { l1, db }
     }
 
     pub async fn get(&self, key: &CacheKey) -> Option<String> {
         let hash = key.compute_hash();
-        if let Some(text) = self.l1.get(&hash).await {
-            return Some(text);
+        if let Some(ref l1) = self.l1 {
+            if let Some(text) = l1.get(&hash).await {
+                return Some(text);
+            }
         }
-        let segment = sqlx::query_as::<_, TranslationSegment>(
-            "SELECT * FROM translation_segments WHERE cache_key = ? AND status = 'ready'",
-        )
-        .bind(&hash)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()??;
+        let model = entities::translation_segments::Entity::find()
+            .filter(entities::translation_segments::Column::CacheKey.eq(&hash))
+            .filter(entities::translation_segments::Column::Status.eq("ready"))
+            .one(&self.db)
+            .await
+            .ok()??;
 
-        self.l1.insert(hash, segment.translated_text.clone()).await;
-        Some(segment.translated_text)
+        if let Some(ref l1) = self.l1 {
+            l1.insert(hash, model.translated_text.clone()).await;
+        }
+        Some(model.translated_text)
     }
 
     pub async fn put(
         &self,
         key: &CacheKey,
         user_id: &str,
+        novel_id: &str,
+        model_provider: &str,
+        model_name: &str,
+        glossary_version: i64,
         translated_text: String,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), sea_orm::DbErr> {
         let hash = key.compute_hash();
-        self.l1.insert(hash.clone(), translated_text.clone()).await;
+        if let Some(ref l1) = self.l1 {
+            l1.insert(hash.clone(), translated_text.clone()).await;
+        }
 
-        let id = format!("ts_{}", uuid::Uuid::now_v7());
         let now = chrono::Utc::now().timestamp();
+        let segment = entities::translation_segments::ActiveModel {
+            id: Set(format!("ts_{}", uuid::Uuid::now_v7())),
+            user_id: Set(user_id.to_string()),
+            section_id: Set(key.section_id.clone()),
+            novel_id: Set(novel_id.to_string()),
+            direction: Set(key.direction.clone()),
+            model_provider: Set(model_provider.to_string()),
+            model_name: Set(model_name.to_string()),
+            prompt_version: Set(key.prompt_version),
+            glossary_version: Set(glossary_version),
+            source_text_hash: Set(key.source_text_hash.clone()),
+            translated_text: Set(translated_text),
+            cache_key: Set(hash),
+            status: Set("ready".to_string()),
+            created_at: Set(now),
+        };
 
-        sqlx::query(
-            "INSERT INTO translation_segments
-             (id, user_id, novel_id, chapter_or_page_id, range_start, range_end,
-              direction, model_provider, model_name, prompt_version, glossary_version,
-              source_text_hash, translated_text, cache_key, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)
-             ON CONFLICT(cache_key) DO UPDATE SET
-                translated_text = excluded.translated_text,
-                status = 'ready',
-                prompt_version = excluded.prompt_version,
-                glossary_version = excluded.glossary_version",
-        )
-        .bind(&id)
-        .bind(user_id)
-        .bind(&key.novel_id)
-        .bind(&key.chapter_or_page_id)
-        .bind(key.range_start)
-        .bind(key.range_end)
-        .bind(&key.direction)
-        .bind(&key.model_provider)
-        .bind(&key.model_name)
-        .bind(key.prompt_version)
-        .bind(key.glossary_version)
-        .bind(&key.source_text_hash)
-        .bind(&translated_text)
-        .bind(&hash)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
+        entities::translation_segments::Entity::insert(segment)
+            .on_conflict(
+                OnConflict::column(entities::translation_segments::Column::CacheKey)
+                    .update_columns([
+                        entities::translation_segments::Column::TranslatedText,
+                        entities::translation_segments::Column::Status,
+                        entities::translation_segments::Column::PromptVersion,
+                        entities::translation_segments::Column::GlossaryVersion,
+                        entities::translation_segments::Column::ModelProvider,
+                        entities::translation_segments::Column::ModelName,
+                    ])
+                    .to_owned(),
+            )
+            .exec(&self.db)
+            .await?;
 
         Ok(())
     }
 
-    pub async fn invalidate(&self, key: &CacheKey) -> Result<(), sqlx::Error> {
+    pub async fn invalidate(&self, key: &CacheKey) -> Result<(), sea_orm::DbErr> {
         let hash = key.compute_hash();
-        self.l1.invalidate(&hash).await;
-        sqlx::query("UPDATE translation_segments SET status = 'invalidated' WHERE cache_key = ?")
-            .bind(&hash)
-            .execute(&self.pool)
+        if let Some(ref l1) = self.l1 {
+            l1.invalidate(&hash).await;
+        }
+        entities::translation_segments::Entity::update_many()
+            .col_expr(
+                entities::translation_segments::Column::Status,
+                Expr::value("invalidated"),
+            )
+            .filter(entities::translation_segments::Column::CacheKey.eq(&hash))
+            .exec(&self.db)
             .await?;
         Ok(())
     }
 
-    pub async fn invalidate_by_novel(&self, novel_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE translation_segments SET status = 'invalidated' WHERE novel_id = ? AND status = 'ready'",
-        )
-        .bind(novel_id)
-        .execute(&self.pool)
-        .await?;
-
-        self.l1.invalidate_all();
+    pub async fn invalidate_by_section(&self, section_id: &str) -> Result<(), sea_orm::DbErr> {
+        entities::translation_segments::Entity::update_many()
+            .col_expr(
+                entities::translation_segments::Column::Status,
+                Expr::value("invalidated"),
+            )
+            .filter(entities::translation_segments::Column::SectionId.eq(section_id))
+            .filter(entities::translation_segments::Column::Status.eq("ready"))
+            .exec(&self.db)
+            .await?;
+        if let Some(ref l1) = self.l1 {
+            l1.invalidate_all();
+        }
         Ok(())
     }
 
-    pub async fn invalidate_segment(
-        &self,
-        novel_id: &str,
-        chapter_or_page_id: &str,
-        range_start: i64,
-        range_end: i64,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE translation_segments SET status = 'invalidated'
-             WHERE novel_id = ? AND chapter_or_page_id = ? AND range_start = ? AND range_end = ? AND status = 'ready'",
-        )
-        .bind(novel_id)
-        .bind(chapter_or_page_id)
-        .bind(range_start)
-        .bind(range_end)
-        .execute(&self.pool)
-        .await?;
-
-        self.l1.invalidate_all();
+    pub async fn invalidate_by_novel(&self, novel_id: &str) -> Result<(), sea_orm::DbErr> {
+        entities::translation_segments::Entity::update_many()
+            .col_expr(
+                entities::translation_segments::Column::Status,
+                Expr::value("invalidated"),
+            )
+            .filter(entities::translation_segments::Column::NovelId.eq(novel_id))
+            .filter(entities::translation_segments::Column::Status.eq("ready"))
+            .exec(&self.db)
+            .await?;
+        if let Some(ref l1) = self.l1 {
+            l1.invalidate_all();
+        }
         Ok(())
     }
 }

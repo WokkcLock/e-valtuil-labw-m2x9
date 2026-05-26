@@ -1,54 +1,52 @@
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use sqlx::SqlitePool;
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
+use crate::entities;
 use super::models::Session;
 
 pub const SESSION_COOKIE_NAME: &str = "elab_session";
 
 pub async fn create_session(
-    pool: &SqlitePool,
+    db: &sea_orm::DatabaseConnection,
     user_id: &str,
     ttl_seconds: i64,
-) -> Result<Session, sqlx::Error> {
+) -> Result<Session, sea_orm::DbErr> {
     let id = format!("sess_{}", Uuid::now_v7());
     let now = chrono::Utc::now().timestamp();
     let expires_at = now + ttl_seconds;
 
-    sqlx::query_as::<_, Session>(
-        "INSERT INTO sessions (id, user_id, created_at, expires_at)
-         VALUES (?, ?, ?, ?)
-         RETURNING *",
-    )
-    .bind(&id)
-    .bind(user_id)
-    .bind(now)
-    .bind(expires_at)
-    .fetch_one(pool)
-    .await
+    let active = entities::sessions::ActiveModel {
+        id: Set(id),
+        user_id: Set(user_id.to_string()),
+        created_at: Set(now),
+        expires_at: Set(expires_at),
+    };
+    let model = active.insert(db).await?;
+    Ok(Session::from(model))
 }
 
 pub async fn get_session(
-    pool: &SqlitePool,
+    db: &sea_orm::DatabaseConnection,
     session_id: &str,
-) -> Result<Option<Session>, sqlx::Error> {
+) -> Result<Option<Session>, sea_orm::DbErr> {
     let now = chrono::Utc::now().timestamp();
-    let session = sqlx::query_as::<_, Session>(
-        "SELECT * FROM sessions WHERE id = ? AND expires_at > ?",
-    )
-    .bind(session_id)
-    .bind(now)
-    .fetch_optional(pool)
-    .await?;
-    Ok(session)
+    let model = entities::sessions::Entity::find()
+        .filter(entities::sessions::Column::Id.eq(session_id))
+        .filter(entities::sessions::Column::ExpiresAt.gt(now))
+        .one(db)
+        .await?;
+    Ok(model.map(Session::from))
 }
 
-pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM sessions WHERE id = ?")
-        .bind(session_id)
-        .execute(pool)
+pub async fn delete_session(
+    db: &sea_orm::DatabaseConnection,
+    session_id: &str,
+) -> Result<(), sea_orm::DbErr> {
+    entities::sessions::Entity::delete_by_id(session_id.to_string())
+        .exec(db)
         .await?;
     Ok(())
 }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct User {
     pub id: String,
     pub email: String,
@@ -13,7 +13,20 @@ pub struct User {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+impl From<crate::entities::users::Model> for User {
+    fn from(m: crate::entities::users::Model) -> Self {
+        Self {
+            id: m.id,
+            email: m.email,
+            password_hash: m.password_hash,
+            email_verified_at: m.email_verified_at,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Session {
     pub id: String,
     pub user_id: String,
@@ -21,7 +34,18 @@ pub struct Session {
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+impl From<crate::entities::sessions::Model> for Session {
+    fn from(m: crate::entities::sessions::Model) -> Self {
+        Self {
+            id: m.id,
+            user_id: m.user_id,
+            created_at: m.created_at,
+            expires_at: m.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EmailVerificationCode {
     pub id: String,
     pub email: String,
@@ -31,6 +55,21 @@ pub struct EmailVerificationCode {
     pub used_at: Option<i64>,
     pub attempt_count: i32,
     pub created_at: i64,
+}
+
+impl From<crate::entities::email_verification_codes::Model> for EmailVerificationCode {
+    fn from(m: crate::entities::email_verification_codes::Model) -> Self {
+        Self {
+            id: m.id,
+            email: m.email,
+            code_hash: m.code_hash,
+            purpose: m.purpose,
+            expires_at: m.expires_at,
+            used_at: m.used_at,
+            attempt_count: m.attempt_count,
+            created_at: m.created_at,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,7 +115,7 @@ pub struct SessionResponse {
     pub user: UserInfo,
 }
 
-// ── Password hashing utilities ──────────────────────────────────────
+// -- Password hashing utilities --
 
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -104,7 +143,7 @@ pub fn verify_password(password: &str, hash: &str) -> Result<bool, AppError> {
         .is_ok())
 }
 
-// ── Verification code utilities ─────────────────────────────────────
+// -- Verification code utilities --
 
 pub fn generate_verification_code() -> String {
     let code: u32 = rand::rng().random_range(100000..999999);

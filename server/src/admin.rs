@@ -1,17 +1,17 @@
-use crate::modules::auth::models::{hash_password, verify_password};
-use sqlx::SqlitePool;
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, ActiveValue::Set};
 use uuid::Uuid;
 
-pub async fn admin_create_user(pool: &SqlitePool, email: &str, password: &str) -> Result<(), String> {
+use crate::entities;
+use crate::modules::auth::models::{hash_password, verify_password};
+
+pub async fn admin_create_user(db: &DatabaseConnection, email: &str, password: &str) -> Result<(), String> {
     let email = email.trim().to_lowercase();
 
-    let existing = sqlx::query_as::<_, (String,)>(
-        "SELECT id FROM users WHERE email = ?",
-    )
-    .bind(&email)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("Database error: {}", e))?;
+    let existing = entities::users::Entity::find()
+        .filter(entities::users::Column::Email.eq(&email))
+        .one(db)
+        .await
+        .map_err(|e| format!("Database error: {}", e))?;
 
     if existing.is_some() {
         return Err(format!("Email '{}' already registered", email));
@@ -21,30 +21,29 @@ pub async fn admin_create_user(pool: &SqlitePool, email: &str, password: &str) -
     let user_id = format!("u_{}", Uuid::now_v7());
     let now = chrono::Utc::now().timestamp();
 
-    sqlx::query(
-        "INSERT INTO users (id, email, password_hash, email_verified_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&user_id)
-    .bind(&email)
-    .bind(&password_hash)
-    .bind(now)
-    .bind(now)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(|e| format!("Insert error: {}", e))?;
+    let user = entities::users::ActiveModel {
+        id: Set(user_id.clone()),
+        email: Set(email.clone()),
+        password_hash: Set(password_hash),
+        email_verified_at: Set(Some(now)),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    user.insert(db)
+        .await
+        .map_err(|e| format!("Insert error: {}", e))?;
 
-    sqlx::query(
-        "INSERT INTO audit_logs (user_id, action, resource_id, result, created_at)
-         VALUES (?, 'admin_create_user', ?, 'success', ?)",
-    )
-    .bind(&user_id)
-    .bind(&email)
-    .bind(now)
-    .execute(pool)
-    .await
-    .ok();
+    let audit = entities::audit_logs::ActiveModel {
+        id: Default::default(), // auto-increment
+        user_id: Set(Some(user_id.clone())),
+        action: Set("admin_create_user".to_string()),
+        resource_id: Set(Some(email.clone())),
+        ip: Set(None),
+        user_agent: Set(None),
+        result: Set("success".to_string()),
+        created_at: Set(now),
+    };
+    audit.insert(db).await.ok();
 
     println!("User created successfully:");
     println!("  ID:    {}", user_id);

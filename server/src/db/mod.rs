@@ -1,8 +1,8 @@
+use sea_orm::{DatabaseConnection, SqlxSqliteConnector};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::SqlitePool;
 use std::str::FromStr;
 
-pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+pub async fn init_db(database_url: &str) -> Result<DatabaseConnection, sqlx::Error> {
     let options = SqliteConnectOptions::from_str(database_url)?
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
@@ -13,11 +13,12 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
         .connect_with(options)
         .await?;
 
-    // Run migrations
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await?;
 
+    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+
     tracing::info!("database initialized and migrations applied");
-    Ok(pool)
+    Ok(db)
 }

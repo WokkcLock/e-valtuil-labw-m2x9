@@ -1,8 +1,10 @@
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect};
 use uuid::Uuid;
 
+use crate::entities;
 use crate::error::{AppError, AppResult, ApiResponse};
 use crate::state::AppState;
 use crate::audit::{AuditEntry, log_audit};
@@ -25,12 +27,10 @@ pub async fn register_send_code(
         return Err(AppError::BadRequest("invalid_email".into()));
     }
 
-    let existing = sqlx::query_as::<_, User>(
-        "SELECT * FROM users WHERE email = ?",
-    )
-    .bind(&email)
-    .fetch_optional(&state.pool)
-    .await?;
+    let existing = entities::users::Entity::find()
+        .filter(entities::users::Column::Email.eq(&email))
+        .one(&state.db)
+        .await?;
 
     if existing.is_some() {
         return Err(AppError::Conflict("email_already_registered".into()));
@@ -38,15 +38,14 @@ pub async fn register_send_code(
 
     let now = chrono::Utc::now().timestamp();
     let cooldown = state.config.auth_verify_code_resend_cooldown_seconds;
-    let recent = sqlx::query_as::<_, EmailVerificationCode>(
-        "SELECT * FROM email_verification_codes
-         WHERE email = ? AND purpose = 'register' AND created_at > ?
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(&email)
-    .bind(now - cooldown)
-    .fetch_optional(&state.pool)
-    .await?;
+    let recent = entities::email_verification_codes::Entity::find()
+        .filter(entities::email_verification_codes::Column::Email.eq(&email))
+        .filter(entities::email_verification_codes::Column::Purpose.eq("register"))
+        .filter(entities::email_verification_codes::Column::CreatedAt.gt(now - cooldown))
+        .order_by_desc(entities::email_verification_codes::Column::CreatedAt)
+        .limit(1)
+        .one(&state.db)
+        .await?;
 
     if recent.is_some() {
         return Err(AppError::BadRequest("code_sent_recently_please_wait".into()));
@@ -56,22 +55,22 @@ pub async fn register_send_code(
     let code_hash = hash_verification_code(&code);
     let id = format!("evc_{}", Uuid::now_v7());
 
-    sqlx::query(
-        "INSERT INTO email_verification_codes (id, email, code_hash, purpose, expires_at, created_at)
-         VALUES (?, ?, ?, 'register', ?, ?)",
-    )
-    .bind(&id)
-    .bind(&email)
-    .bind(&code_hash)
-    .bind(now + state.config.auth_verify_code_ttl_seconds)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    let active = entities::email_verification_codes::ActiveModel {
+        id: Set(id),
+        email: Set(email.clone()),
+        code_hash: Set(code_hash),
+        purpose: Set("register".to_string()),
+        expires_at: Set(now + state.config.auth_verify_code_ttl_seconds),
+        used_at: Set(None),
+        attempt_count: Set(0),
+        created_at: Set(now),
+    };
+    active.insert(&state.db).await?;
 
     send_verification_email(&state, &email, &code).await?;
 
     log_audit(
-        &state.pool,
+        &state.db,
         AuditEntry {
             user_id: None,
             action: "send_code".into(),
@@ -102,41 +101,43 @@ pub async fn register(
         return Err(AppError::BadRequest("password_too_short".into()));
     }
 
-    let code_record = sqlx::query_as::<_, EmailVerificationCode>(
-        "SELECT * FROM email_verification_codes
-         WHERE email = ? AND purpose = 'register' AND used_at IS NULL AND expires_at > ?
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(&email)
-    .bind(chrono::Utc::now().timestamp())
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::BadRequest("no_valid_verification_code".into()))?;
+    let now = chrono::Utc::now().timestamp();
 
-    if code_record.attempt_count >= state.config.auth_verify_code_max_attempts {
+    let code_record = entities::email_verification_codes::Entity::find()
+        .filter(entities::email_verification_codes::Column::Email.eq(&email))
+        .filter(entities::email_verification_codes::Column::Purpose.eq("register"))
+        .filter(entities::email_verification_codes::Column::UsedAt.is_null())
+        .filter(entities::email_verification_codes::Column::ExpiresAt.gt(now))
+        .order_by_desc(entities::email_verification_codes::Column::CreatedAt)
+        .limit(1)
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("no_valid_verification_code".into()))?;
+
+    let code_dto = EmailVerificationCode::from(code_record.clone());
+
+    if code_dto.attempt_count >= state.config.auth_verify_code_max_attempts {
         return Err(AppError::BadRequest("too_many_attempts".into()));
     }
 
-    if !verify_code_hash(&req.verification_code, &code_record.code_hash) {
-        sqlx::query(
-            "UPDATE email_verification_codes SET attempt_count = attempt_count + 1 WHERE id = ?",
-        )
-        .bind(&code_record.id)
-        .execute(&state.pool)
-        .await?;
+    if !verify_code_hash(&req.verification_code, &code_dto.code_hash) {
+        // increment attempt_count
+        let mut active = code_record.into_active_model();
+        active.attempt_count = Set(code_dto.attempt_count + 1);
+        active.update(&state.db).await?;
         return Err(AppError::BadRequest("invalid_verification_code".into()));
     }
 
-    let now = chrono::Utc::now().timestamp();
-    sqlx::query("UPDATE email_verification_codes SET used_at = ? WHERE id = ?")
-        .bind(now)
-        .bind(&code_record.id)
-        .execute(&state.pool)
-        .await?;
+    // mark code as used
+    {
+        let mut active = code_record.into_active_model();
+        active.used_at = Set(Some(now));
+        active.update(&state.db).await?;
+    }
 
-    let existing = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = ?")
-        .bind(&email)
-        .fetch_optional(&state.pool)
+    let existing = entities::users::Entity::find()
+        .filter(entities::users::Column::Email.eq(&email))
+        .one(&state.db)
         .await?;
 
     if existing.is_some() {
@@ -146,21 +147,18 @@ pub async fn register(
     let password_hash = hash_password(&req.password)?;
     let user_id = format!("u_{}", Uuid::now_v7());
 
-    sqlx::query(
-        "INSERT INTO users (id, email, password_hash, email_verified_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&user_id)
-    .bind(&email)
-    .bind(&password_hash)
-    .bind(now)
-    .bind(now)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    let user_active = entities::users::ActiveModel {
+        id: Set(user_id.clone()),
+        email: Set(email.clone()),
+        password_hash: Set(password_hash),
+        email_verified_at: Set(Some(now)),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    user_active.insert(&state.db).await?;
 
     log_audit(
-        &state.pool,
+        &state.db,
         AuditEntry {
             user_id: Some(user_id.clone()),
             action: "register".into(),
@@ -183,15 +181,17 @@ pub async fn login(
 ) -> AppResult<Response> {
     let email = req.email.trim().to_lowercase();
 
-    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = ?")
-        .bind(&email)
-        .fetch_optional(&state.pool)
+    let user_model = entities::users::Entity::find()
+        .filter(entities::users::Column::Email.eq(&email))
+        .one(&state.db)
         .await?
         .ok_or_else(|| AppError::Unauthorized)?;
 
+    let user = User::from(user_model);
+
     if !verify_password(&req.password, &user.password_hash)? {
         log_audit(
-            &state.pool,
+            &state.db,
             AuditEntry {
                 user_id: Some(user.id.clone()),
                 action: "login".into(),
@@ -207,7 +207,7 @@ pub async fn login(
     }
 
     let sess = session::create_session(
-        &state.pool,
+        &state.db,
         &user.id,
         state.config.session_ttl_seconds,
     )
@@ -220,7 +220,7 @@ pub async fn login(
     );
 
     log_audit(
-        &state.pool,
+        &state.db,
         AuditEntry {
             user_id: Some(user.id.clone()),
             action: "login".into(),
@@ -244,7 +244,7 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     if let Some(session_id) = session::extract_session_id(&headers) {
-        session::delete_session(&state.pool, &session_id).await.ok();
+        session::delete_session(&state.db, &session_id).await.ok();
     }
 
     let cookie = session::build_logout_cookie(state.config.session_cookie_secure);
@@ -260,18 +260,18 @@ pub async fn get_session_info(
     let session_id = session::extract_session_id(&headers)
         .ok_or(AppError::Unauthorized)?;
 
-    let sess = session::get_session(&state.pool, &session_id)
+    let sess = session::get_session(&state.db, &session_id)
         .await?
         .ok_or(AppError::Unauthorized)?;
 
-    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
-        .bind(&sess.user_id)
-        .fetch_optional(&state.pool)
+    let user_model = entities::users::Entity::find()
+        .filter(entities::users::Column::Id.eq(&sess.user_id))
+        .one(&state.db)
         .await?
         .ok_or(AppError::Unauthorized)?;
 
     Ok(ApiResponse::success_with(SessionResponse {
-        user: UserInfo::from(&user),
+        user: UserInfo::from(&User::from(user_model)),
     }))
 }
 

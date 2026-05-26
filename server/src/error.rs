@@ -23,7 +23,7 @@ pub enum AppError {
     Internal(#[from] anyhow::Error),
 
     #[error("database error")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
 
     #[error("io error")]
     Io(#[from] std::io::Error),

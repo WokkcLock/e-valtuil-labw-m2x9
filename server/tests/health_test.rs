@@ -2,6 +2,7 @@ use axum_test::TestServer;
 use elab_server::app::build_router;
 use elab_server::config::Config;
 use elab_server::state::AppState;
+use sea_orm::SqlxSqliteConnector;
 
 async fn setup_test_server() -> TestServer {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:")
@@ -13,9 +14,10 @@ async fn setup_test_server() -> TestServer {
         .await
         .expect("failed to run migrations");
 
+    let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
     let config = Config::from_env();
 
-    let state = AppState::new(pool, config);
+    let state = AppState::new(db, config);
     let router = build_router(state);
 
     TestServer::new(router)

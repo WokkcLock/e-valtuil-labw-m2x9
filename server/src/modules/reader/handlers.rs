@@ -1,11 +1,13 @@
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::Response;
+use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::sea_query::OnConflict;
 use uuid::Uuid;
 
+use crate::entities;
 use crate::error::{AppError, AppResult, ApiResponse};
 use crate::modules::auth::middleware::AuthUser;
 use crate::state::AppState;
-use crate::modules::novel::models::Novel;
 
 use super::models::*;
 
@@ -14,18 +16,22 @@ pub async fn get_toc(
     auth_user: AuthUser,
     AxumPath(novel_id): AxumPath<String>,
 ) -> AppResult<Response> {
-    let _novel = fetch_user_novel(&state.pool, &auth_user.user.id, &novel_id).await?;
+    let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
 
-    let items: Vec<TocItem> = sqlx::query_as::<_, (i64, Option<String>, i64)>(
-        "SELECT idx, title, char_count FROM chapters_or_pages
-         WHERE novel_id = ? ORDER BY idx",
-    )
-    .bind(&novel_id)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .map(|(idx, title, char_count)| TocItem { idx, title, char_count })
-    .collect();
+    let chapters = entities::chapters_or_pages::Entity::find()
+        .filter(entities::chapters_or_pages::Column::NovelId.eq(&novel_id))
+        .order_by_asc(entities::chapters_or_pages::Column::Idx)
+        .all(&state.db)
+        .await?;
+
+    let items: Vec<TocItem> = chapters
+        .into_iter()
+        .map(|c| TocItem {
+            idx: c.idx,
+            title: c.title,
+            char_count: c.char_count,
+        })
+        .collect();
 
     let total = items.len() as i64;
 
@@ -38,36 +44,29 @@ pub async fn get_segment(
     AxumPath(novel_id): AxumPath<String>,
     Query(query): Query<SegmentQuery>,
 ) -> AppResult<Response> {
-    let _novel = fetch_user_novel(&state.pool, &auth_user.user.id, &novel_id).await?;
+    let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
 
     let idx = query.idx.unwrap_or(0);
 
-    let row = sqlx::query_as::<_, (String, i64, Option<String>, String, i64)>(
-        "SELECT id, idx, title, source_text, char_count
-         FROM chapters_or_pages WHERE novel_id = ? AND idx = ?",
-    )
-    .bind(&novel_id)
-    .bind(idx)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("segment_not_found".into()))?;
+    let chapter = entities::chapters_or_pages::Entity::find()
+        .filter(entities::chapters_or_pages::Column::NovelId.eq(&novel_id))
+        .filter(entities::chapters_or_pages::Column::Idx.eq(idx))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("segment_not_found".into()))?;
 
-    let (id, seg_idx, title, source_text, char_count) = row;
-
-    let total: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM chapters_or_pages WHERE novel_id = ?",
-    )
-    .bind(&novel_id)
-    .fetch_one(&state.pool)
-    .await?;
+    let total = entities::chapters_or_pages::Entity::find()
+        .filter(entities::chapters_or_pages::Column::NovelId.eq(&novel_id))
+        .count(&state.db)
+        .await? as i64;
 
     Ok(ApiResponse::success_with(SegmentResponse {
-        id,
-        idx: seg_idx,
-        title,
-        source_text,
-        char_count,
-        total_segments: total.0,
+        id: chapter.id,
+        idx: chapter.idx,
+        title: chapter.title,
+        source_text: chapter.source_text,
+        char_count: chapter.char_count,
+        total_segments: total,
     }))
 }
 
@@ -76,23 +75,20 @@ pub async fn get_progress(
     auth_user: AuthUser,
     AxumPath(novel_id): AxumPath<String>,
 ) -> AppResult<Response> {
-    let _novel = fetch_user_novel(&state.pool, &auth_user.user.id, &novel_id).await?;
+    let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
 
-    let progress = sqlx::query_as::<_, (i64, i64, Option<i64>)>(
-        "SELECT chapter_or_page_idx, offset_in_segment, updated_at
-         FROM reading_progress WHERE user_id = ? AND novel_id = ?",
-    )
-    .bind(&auth_user.user.id)
-    .bind(&novel_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let progress = entities::reading_progress::Entity::find()
+        .filter(entities::reading_progress::Column::UserId.eq(&auth_user.user.id))
+        .filter(entities::reading_progress::Column::NovelId.eq(&novel_id))
+        .one(&state.db)
+        .await?;
 
     match progress {
-        Some((ch_idx, offset, updated_at)) => Ok(ApiResponse::success_with(ProgressResponse {
+        Some(p) => Ok(ApiResponse::success_with(ProgressResponse {
             novel_id,
-            chapter_or_page_idx: ch_idx,
-            offset_in_segment: offset,
-            updated_at,
+            chapter_or_page_idx: p.chapter_or_page_idx,
+            offset_in_segment: p.offset_in_segment,
+            updated_at: Some(p.updated_at),
         })),
         None => Ok(ApiResponse::success_with(ProgressResponse {
             novel_id,
@@ -109,39 +105,107 @@ pub async fn update_progress(
     AxumPath(novel_id): AxumPath<String>,
     axum::Json(req): axum::Json<UpdateProgressRequest>,
 ) -> AppResult<Response> {
-    let _novel = fetch_user_novel(&state.pool, &auth_user.user.id, &novel_id).await?;
+    let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
 
     let now = chrono::Utc::now().timestamp();
 
-    sqlx::query(
-        "INSERT INTO reading_progress (id, user_id, novel_id, chapter_or_page_idx, offset_in_segment, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(user_id, novel_id) DO UPDATE SET
-            chapter_or_page_idx = excluded.chapter_or_page_idx,
-            offset_in_segment = excluded.offset_in_segment,
-            updated_at = excluded.updated_at",
-    )
-    .bind(format!("rp_{}", Uuid::now_v7()))
-    .bind(&auth_user.user.id)
-    .bind(&novel_id)
-    .bind(req.chapter_or_page_idx)
-    .bind(req.offset_in_segment)
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    let progress = entities::reading_progress::ActiveModel {
+        id: Set(format!("rp_{}", Uuid::now_v7())),
+        user_id: Set(auth_user.user.id.clone()),
+        novel_id: Set(novel_id.clone()),
+        chapter_or_page_idx: Set(req.chapter_or_page_idx),
+        offset_in_segment: Set(req.offset_in_segment),
+        updated_at: Set(now),
+    };
+    entities::reading_progress::Entity::insert(progress)
+        .on_conflict(
+            OnConflict::columns([
+                entities::reading_progress::Column::UserId,
+                entities::reading_progress::Column::NovelId,
+            ])
+            .update_columns([
+                entities::reading_progress::Column::ChapterOrPageIdx,
+                entities::reading_progress::Column::OffsetInSegment,
+                entities::reading_progress::Column::UpdatedAt,
+            ])
+            .to_owned()
+        )
+        .exec(&state.db)
+        .await?;
+
+    // Trigger prefetch for next chapters
+    {
+        let db = state.db.clone();
+        let user_id = auth_user.user.id.clone();
+        let nid = novel_id;
+        let current_idx = req.chapter_or_page_idx;
+        let window = state.config.prefetch_window_size;
+
+        tokio::spawn(async move {
+            if let Err(e) = trigger_prefetch(&db, &user_id, &nid, current_idx, window).await {
+                tracing::warn!("prefetch trigger failed: {:?}", e);
+            }
+        });
+    }
 
     Ok(ApiResponse::success())
 }
 
 async fn fetch_user_novel(
-    pool: &sqlx::SqlitePool,
+    db: &sea_orm::DatabaseConnection,
     user_id: &str,
     novel_id: &str,
-) -> AppResult<Novel> {
-    sqlx::query_as::<_, Novel>("SELECT * FROM novels WHERE id = ? AND user_id = ?")
-        .bind(novel_id)
-        .bind(user_id)
-        .fetch_optional(pool)
+) -> AppResult<crate::modules::novel::models::Novel> {
+    entities::novels::Entity::find()
+        .filter(entities::novels::Column::Id.eq(novel_id))
+        .filter(entities::novels::Column::UserId.eq(user_id))
+        .one(db)
         .await?
+        .map(crate::modules::novel::models::Novel::from)
         .ok_or_else(|| AppError::NotFound("novel_not_found".into()))
+}
+
+async fn trigger_prefetch(
+    db: &sea_orm::DatabaseConnection,
+    user_id: &str,
+    novel_id: &str,
+    current_idx: i64,
+    window: i32,
+) -> Result<(), AppError> {
+    use sea_orm::ActiveModelTrait;
+
+    // Check for existing queued/running job
+    let existing = entities::translation_jobs::Entity::find()
+        .filter(entities::translation_jobs::Column::UserId.eq(user_id))
+        .filter(entities::translation_jobs::Column::NovelId.eq(novel_id))
+        .filter(
+            Condition::any()
+                .add(entities::translation_jobs::Column::Status.eq("queued"))
+                .add(entities::translation_jobs::Column::Status.eq("running")),
+        )
+        .one(db)
+        .await?;
+
+    if existing.is_some() {
+        return Ok(()); // Already has active job
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let job = entities::translation_jobs::ActiveModel {
+        id: Set(format!("tj_{}", Uuid::new_v4())),
+        user_id: Set(user_id.to_string()),
+        novel_id: Set(novel_id.to_string()),
+        start_idx: Set(current_idx + 1),
+        end_idx: Set(current_idx + window as i64),
+        batch_chars: Set(0), // section-based, not used
+        concurrency: Set(1),
+        status: Set("queued".to_string()),
+        progress: Set(0.0),
+        error_message: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    job.insert(db).await?;
+
+    Ok(())
 }

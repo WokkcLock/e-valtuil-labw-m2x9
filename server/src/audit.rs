@@ -1,4 +1,5 @@
-use sqlx::SqlitePool;
+use crate::entities;
+use sea_orm::{ActiveModelTrait, DatabaseConnection, ActiveValue::Set};
 
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
@@ -10,18 +11,18 @@ pub struct AuditEntry {
     pub result: String,
 }
 
-pub async fn log_audit(pool: &SqlitePool, entry: AuditEntry) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO audit_logs (user_id, action, resource_id, ip, user_agent, result, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, unixepoch())",
-    )
-    .bind(&entry.user_id)
-    .bind(&entry.action)
-    .bind(&entry.resource_id)
-    .bind(&entry.ip)
-    .bind(&entry.user_agent)
-    .bind(&entry.result)
-    .execute(pool)
-    .await?;
+pub async fn log_audit(db: &DatabaseConnection, entry: AuditEntry) -> Result<(), sea_orm::DbErr> {
+    let now = chrono::Utc::now().timestamp();
+    let audit = entities::audit_logs::ActiveModel {
+        id: Default::default(),
+        user_id: Set(entry.user_id),
+        action: Set(entry.action),
+        resource_id: Set(entry.resource_id),
+        ip: Set(entry.ip),
+        user_agent: Set(entry.user_agent),
+        result: Set(entry.result),
+        created_at: Set(now),
+    };
+    audit.insert(db).await?;
     Ok(())
 }

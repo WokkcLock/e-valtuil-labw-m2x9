@@ -1,12 +1,12 @@
 use crate::config::Config;
 use crate::middleware::rate_limit::RateLimiter;
 use crate::modules::translation::cache::TranslationCache;
-use sqlx::SqlitePool;
+use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: SqlitePool,
+    pub db: DatabaseConnection,
     pub config: Arc<Config>,
     pub translation_cache: Arc<TranslationCache>,
     pub rate_limiter: Arc<RateLimiter>,
@@ -14,9 +14,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(pool: SqlitePool, config: Config) -> Self {
+    pub fn new(db: DatabaseConnection, config: Config) -> Self {
         let translation_cache = Arc::new(TranslationCache::new(
-            pool.clone(),
+            db.clone(),
+            config.cache_l1_enabled,
             config.cache_l1_capacity,
             config.cache_l1_ttl_seconds,
         ));
@@ -28,7 +29,7 @@ impl AppState {
         ));
 
         Self {
-            pool,
+            db,
             config: Arc::new(config),
             translation_cache,
             rate_limiter,
