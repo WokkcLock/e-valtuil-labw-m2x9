@@ -55,6 +55,20 @@ struct ChatChoice {
 #[async_trait]
 impl TranslateProvider for OpenAIChatProvider {
     async fn translate(&self, request: ProviderRequest) -> crate::error::AppResult<ProviderResponse> {
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+
+        tracing::debug!(
+            url = %url,
+            model = %request.model,
+            direction = %request.direction,
+            source_chars = request.source_text.len(),
+            extra_params = %request.extra_params,
+            system_prompt_len = request.system_prompt.len(),
+            glossary_len = request.glossary_text.len(),
+            context_len = request.context_before.len(),
+            "LLM translate request",
+        );
+
         let mut messages = vec![
             ChatMessage {
                 role: "system".into(),
@@ -84,39 +98,60 @@ impl TranslateProvider for OpenAIChatProvider {
             ),
         });
 
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let chat_req = ChatRequest {
+            model: request.model,
+            messages,
+            temperature: 0.3,
+            extra: request.extra_params,
+        };
+
+        let req_body = serde_json::to_string(&chat_req).unwrap_or_default();
+        tracing::debug!(body = %req_body, "LLM request body");
+        let auth_header = format!("Bearer {}", self.api_key);
+        let auth_header_masked =
+            format!("Bearer {}...", &self.api_key[..self.api_key.len().min(8)]);
+        tracing::debug!(
+            authorization = %auth_header_masked,
+            content_type = "application/json",
+            "LLM request headers",
+        );
 
         let resp = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&ChatRequest {
-                model: request.model,
-                messages,
-                temperature: 0.3,
-                extra: request.extra_params,
-            })
+            .header("Authorization", auth_header)
+            .header("Content-Type", "application/json")
+            .body(req_body)
             .send()
             .await
             .map_err(|e| AppError::Internal(anyhow::anyhow!("OpenAI request failed: {}", e)))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        tracing::debug!(status = %status, url = %url, "LLM response status");
+
+        if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             tracing::error!(status = %status, body = %body, "OpenAI API error response");
             return Err(AppError::Internal(anyhow::anyhow!("OpenAI API error {}: {}", status, body)));
         }
 
-        let chat_resp: ChatResponse = resp
-            .json()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to parse OpenAI response: {}", e)))?;
+        let resp_body = resp.text().await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to read OpenAI response: {}", e)))?;
+        tracing::debug!(body = %resp_body, "LLM response body");
+
+        let chat_resp: ChatResponse = serde_json::from_str(&resp_body)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to parse OpenAI response: {} | body: {}", e, &resp_body[..resp_body.len().min(500)])))?;
 
         let translated_text = chat_resp
             .choices
             .first()
             .map(|c| c.message.content.clone())
             .unwrap_or_default();
+
+        tracing::debug!(
+            result_chars = translated_text.len(),
+            "LLM translate response",
+        );
 
         Ok(ProviderResponse { translated_text })
     }

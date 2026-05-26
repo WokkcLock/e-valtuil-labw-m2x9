@@ -211,17 +211,22 @@ impl<'a> TranslationService<'a> {
     }
 
     async fn call_with_retry(&self, request: ProviderRequest) -> AppResult<ProviderResponse> {
-        let _permit = match self.llm_limiter {
-            Some(limiter) => Some(limiter.acquire().await),
-            None => None,
-        };
-
         let mut attempts = 0;
         let max_attempts = 3;
         let mut delay = std::time::Duration::from_secs(1);
 
         loop {
-            match self.provider.translate(request.clone()).await {
+            // Acquire limiter per attempt so retries are also rate-limited.
+            // Keep the permit scoped to one upstream request only.
+            let resp = {
+                let _permit = match self.llm_limiter {
+                    Some(limiter) => Some(limiter.acquire().await),
+                    None => None,
+                };
+                self.provider.translate(request.clone()).await
+            };
+
+            match resp {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     attempts += 1;

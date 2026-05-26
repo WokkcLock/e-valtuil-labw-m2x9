@@ -16,12 +16,27 @@ async fn main() {
     }
 
     // Init tracing
+    // LOG_LEVEL values: trace, debug, info, warn, error
+    // - trace: full request/response body (verbose)
+    // - debug: request summary (url, model, direction, char counts, status)
+    // - info:  startup/shutdown only
+    // - warn:  retries only
+    // - error: failures only
+    let log_level = std::env::var("LOG_LEVEL").ok();
+    let env_filter = if let Some(level) = log_level.clone() {
+        // Explicit LOG_LEVEL takes precedence over inherited RUST_LOG.
+        tracing_subscriber::EnvFilter::new(format!("elab_server={level},tower_http=warn"))
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "elab_server=info,tower_http=warn".into())
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "elab_server=debug,tower_http=debug".into()),
-        )
+        .with_env_filter(env_filter)
         .init();
+    tracing::info!(
+        log_level = %log_level.unwrap_or_else(|| "(from RUST_LOG/default)".to_string()),
+        "logging initialized"
+    );
 
     // Load config
     let cfg = elab_server::config::Config::from_env();
