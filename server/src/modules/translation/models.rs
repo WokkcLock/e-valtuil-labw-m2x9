@@ -129,6 +129,7 @@ pub struct ProviderRequest {
     pub system_prompt: String,
     pub glossary_text: String,
     pub context_before: String,
+    pub extra_params: serde_json::Value,
 }
 
 #[derive(Debug, Clone)]
@@ -299,5 +300,32 @@ pub struct StaleSectionItem {
 pub struct StaleSectionsResponse {
     pub current_glossary_version: i64,
     pub stale_sections: Vec<StaleSectionItem>,
+}
+
+// --- Translation Settings ---
+
+#[derive(Debug, Serialize)]
+pub struct TranslationSettingsResponse {
+    pub target_language: String,
+    pub extra_params: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateTranslationSettingsRequest {
+    pub target_language: Option<String>,
+    pub extra_params: Option<serde_json::Value>,
+}
+
+// --- Novel Language ---
+
+#[derive(Debug, Serialize)]
+pub struct NovelLanguageResponse {
+    pub novel_id: String,
+    pub source_language: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateNovelLanguageRequest {
+    pub source_language: String,
 }
 

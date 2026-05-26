@@ -9,12 +9,14 @@ use crate::config::Config;
 use crate::entities;
 use crate::modules::translation::cache::TranslationCache;
 use crate::modules::translation::providers::openai_chat::OpenAIChatProvider;
+use crate::modules::translation::rate_limiter::SharedLlmRateLimiter;
 use crate::modules::translation::service::TranslationService;
 
 pub async fn run_worker(
     db: DatabaseConnection,
     cache: TranslationCache,
     config: Config,
+    llm_limiter: SharedLlmRateLimiter,
     cancel: CancellationToken,
 ) {
     tracing::info!("translation worker started");
@@ -27,7 +29,7 @@ pub async fn run_worker(
                 break;
             }
             _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                if let Err(e) = poll_and_execute(&db, &cache, &config).await {
+                if let Err(e) = poll_and_execute(&db, &cache, &config, &llm_limiter).await {
                     tracing::error!("worker poll error: {:?}", e);
                 }
             }
@@ -76,10 +78,40 @@ struct ClaimedJob {
     end_idx: i64,
 }
 
+/// User translation settings resolved for the worker
+struct UserSettings {
+    target_language: String,
+    extra_params: serde_json::Value,
+}
+
+async fn resolve_user_settings(
+    db: &DatabaseConnection,
+    user_id: &str,
+    config: &Config,
+) -> UserSettings {
+    match entities::user_translation_settings::Entity::find_by_id(user_id)
+        .one(db)
+        .await
+    {
+        Ok(Some(s)) => {
+            let extra = serde_json::from_str(&s.extra_params).unwrap_or_else(|_| serde_json::json!({}));
+            UserSettings {
+                target_language: s.target_language,
+                extra_params: extra,
+            }
+        }
+        _ => UserSettings {
+            target_language: config.translation_target_language.clone(),
+            extra_params: serde_json::json!({}),
+        },
+    }
+}
+
 async fn poll_and_execute(
     db: &DatabaseConnection,
     cache: &TranslationCache,
     config: &Config,
+    llm_limiter: &SharedLlmRateLimiter,
 ) -> Result<(), sea_orm::DbErr> {
     // Atomically claim one queued job (raw SQL — SeaORM can't express subquery in UPDATE)
     let claimed = ClaimedJob::find_by_statement(Statement::from_sql_and_values(
@@ -98,6 +130,27 @@ async fn poll_and_execute(
     };
 
     tracing::info!("worker claimed job {} for novel {}", job.id, job.novel_id);
+
+    // Resolve user settings (target_language, extra_params)
+    let user_settings = resolve_user_settings(db, &job.user_id, config).await;
+
+    // Resolve novel source language
+    let source_lang = match entities::novels::Entity::find_by_id(&job.novel_id)
+        .one(db)
+        .await?
+    {
+        Some(novel) => novel.source_language.unwrap_or_else(|| "auto-detect".to_string()),
+        None => "auto-detect".to_string(),
+    };
+
+    tracing::info!(
+        job = %job.id,
+        novel = %job.novel_id,
+        source_lang = %source_lang,
+        target_lang = %user_settings.target_language,
+        chapter_range = %format!("{}..{}", job.start_idx, if job.end_idx < 0 { "end".to_string() } else { job.end_idx.to_string() }),
+        "job details",
+    );
 
     // Get chapters to translate
     let mut query = entities::chapters_or_pages::Entity::find()
@@ -121,17 +174,32 @@ async fn poll_and_execute(
         return Ok(());
     }
 
-    let provider = OpenAIChatProvider::new(
-        &config.openai_api_key,
-        &config.openai_base_url,
-        config.openai_timeout_seconds,
+    let max_concurrent = config.prefetch_concurrency.max(1) as usize;
+    let model = config.openai_default_model.clone();
+    let api_key = config.openai_api_key.clone();
+    let base_url = config.openai_base_url.clone();
+    let timeout_secs = config.openai_timeout_seconds;
+    let target_lang = user_settings.target_language.clone();
+    let extra_params = user_settings.extra_params.clone();
+
+    tracing::info!(
+        job = %job.id,
+        max_concurrent,
+        model = %model,
+        "section concurrency limit",
     );
-    let service = TranslationService::new(db, cache, &provider);
 
     let mut completed = 0usize;
     let mut last_error: Option<String> = None;
 
     for chapter in &chapters {
+        tracing::debug!(
+            job = %job.id,
+            chapter_idx = chapter.idx,
+            chapter_title = %chapter.title.as_deref().unwrap_or("(untitled)"),
+            "processing chapter",
+        );
+
         let chapter_sections = entities::sections::Entity::find()
             .filter(entities::sections::Column::ChapterId.eq(&chapter.id))
             .filter(entities::sections::Column::Status.eq("active"))
@@ -139,18 +207,65 @@ async fn poll_and_execute(
             .all(db)
             .await?;
 
-        for sec in &chapter_sections {
-            match service.translate_section(sec, &job.user_id, false).await {
-                Ok(_) => {}
+        tracing::debug!(
+            job = %job.id,
+            chapter_idx = chapter.idx,
+            section_count = chapter_sections.len(),
+            "chapter sections loaded",
+        );
+
+        // Translate sections with bounded concurrency
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+        let mut tasks = tokio::task::JoinSet::new();
+
+        for sec in chapter_sections {
+            let permit = semaphore.clone().acquire_owned().await.unwrap();
+            let db_clone = db.clone();
+            let cache_clone = cache.clone();
+            let user_id = job.user_id.clone();
+            let model = model.clone();
+            let api_key = api_key.clone();
+            let base_url = base_url.clone();
+            let source_lang = source_lang.clone();
+            let target_lang = target_lang.clone();
+            let extra_params = extra_params.clone();
+            let limiter_clone = llm_limiter.clone();
+
+            tasks.spawn(async move {
+                let _permit = permit;
+                let provider = OpenAIChatProvider::new(&api_key, &base_url, timeout_secs);
+                let service = TranslationService::new(&db_clone, &cache_clone, &provider)
+                    .with_limiter(&limiter_clone);
+                let result = service.translate_section(
+                    &sec, &user_id, false, &model,
+                    &source_lang, &target_lang, &extra_params,
+                ).await;
+                (sec.id, result)
+            });
+        }
+
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok((sec_id, result)) => {
+                    if let Err(e) = result {
+                        last_error = Some(format!("{:?}", e));
+                        tracing::warn!("worker translate error for section {}: {:?}", sec_id, e);
+                    }
+                }
                 Err(e) => {
-                    last_error = Some(format!("{:?}", e));
-                    tracing::warn!("worker translate error for section {}: {:?}", sec.id, e);
+                    last_error = Some(format!("task join error: {:?}", e));
                 }
             }
         }
 
         completed += 1;
         let progress = completed as f64 / total;
+        tracing::debug!(
+            job = %job.id,
+            chapter_idx = chapter.idx,
+            progress = format!("{:.0}%", progress * 100.0),
+            "chapter done",
+        );
         update_progress(db, &job.id, progress).await?;
     }
 
@@ -161,6 +276,12 @@ async fn poll_and_execute(
     };
 
     finish_job(db, &job.id, final_status, final_progress, last_error).await?;
+    tracing::info!(
+        job = %job.id,
+        status = final_status,
+        progress = format!("{:.0}%", final_progress * 100.0),
+        "job finished",
+    );
     Ok(())
 }
 

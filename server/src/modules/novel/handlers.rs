@@ -108,6 +108,7 @@ pub async fn upload_novel(
         storage_path: Set(storage_path.to_string_lossy().to_string()),
         cover_path: Set(cover_path),
         filesize_bytes: Set(file_data.len() as i64),
+        source_language: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     };
@@ -179,6 +180,28 @@ pub async fn upload_novel(
             updated_at: Set(now),
         };
         job.insert(&state.db).await?;
+    }
+
+    // Async: detect source language
+    {
+        let db = state.db.clone();
+        let novel_id = novel_id.clone();
+        let api_key = state.config.openai_api_key.clone();
+        let base_url = state.config.openai_base_url.clone();
+        let model = state.config.openai_default_model.clone();
+        let timeout_secs = state.config.openai_timeout_seconds;
+        let limiter = state.llm_rate_limiter.clone();
+        tokio::spawn(async move {
+            let provider = crate::modules::translation::providers::openai_chat::OpenAIChatProvider::new(
+                &api_key, &base_url, timeout_secs,
+            );
+            match crate::modules::translation::service::detect_novel_language(
+                &db, &novel_id, &provider, &model, &serde_json::json!({}), Some(&limiter),
+            ).await {
+                Ok(lang) => tracing::info!(novel = %novel_id, source_language = %lang, "language detection completed"),
+                Err(e) => tracing::warn!(novel = %novel_id, error = ?e, "language detection failed"),
+            }
+        });
     }
 
     // 审计日志（失败不影响主流程）

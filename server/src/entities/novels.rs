@@ -14,6 +14,7 @@ pub struct Model {
     pub storage_path: String,
     pub cover_path: Option<String>,
     pub filesize_bytes: i64,
+    pub source_language: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }

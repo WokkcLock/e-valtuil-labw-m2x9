@@ -31,9 +31,7 @@ export const novelsApi = {
   upload(file: File) {
     const formData = new FormData()
     formData.append('file', file)
-    return apiClient.post('/novels/upload', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    })
+    return apiClient.post('/novels/upload', formData)
   },
 
   delete(novelId: string) {

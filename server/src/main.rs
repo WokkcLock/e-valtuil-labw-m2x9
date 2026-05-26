@@ -26,6 +26,13 @@ async fn main() {
     // Load config
     let cfg = elab_server::config::Config::from_env();
     tracing::info!("config loaded");
+    tracing::info!("  host={}, port={}", cfg.app_host, cfg.app_port);
+    tracing::info!("  base_url={}, cors_any={}", cfg.app_base_url, cfg.app_cors_allow_any);
+    tracing::info!("  db={}", cfg.database_url);
+    tracing::info!("  upload_dir={}, cover_dir={}", cfg.upload_dir, cfg.cover_dir);
+    tracing::info!("  openai_base_url={}, model={}", cfg.openai_base_url, cfg.openai_default_model);
+    tracing::info!("  cache_l1_enabled={}, section_split_chars={}, prefetch_window={}",
+        cfg.cache_l1_enabled, cfg.section_split_chars, cfg.prefetch_window_size);
 
     // Ensure data directories exist
     std::fs::create_dir_all(&cfg.upload_dir).expect("failed to create upload dir");
@@ -43,9 +50,10 @@ async fn main() {
         let worker_db = state.db.clone();
         let worker_cache = (*state.translation_cache).clone();
         let worker_config = (*state.config).clone();
+        let worker_limiter = state.llm_rate_limiter.clone();
         let worker_cancel = state.cancel_token.clone();
         tokio::spawn(async move {
-            crate::modules::translation::jobs::run_worker(worker_db, worker_cache, worker_config, worker_cancel).await;
+            crate::modules::translation::jobs::run_worker(worker_db, worker_cache, worker_config, worker_limiter, worker_cancel).await;
         });
     }
 

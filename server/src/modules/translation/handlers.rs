@@ -667,3 +667,161 @@ pub async fn stale_sections(
         stale_sections: stale,
     }))
 }
+
+// --- Translation Settings ---
+
+pub async fn get_translation_settings(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+) -> AppResult<Response> {
+    let settings = entities::user_translation_settings::Entity::find_by_id(&auth_user.user.id)
+        .one(&state.db)
+        .await?;
+
+    let resp = match settings {
+        Some(s) => TranslationSettingsResponse {
+            target_language: s.target_language,
+            extra_params: serde_json::from_str(&s.extra_params).unwrap_or_else(|_| serde_json::json!({})),
+        },
+        None => TranslationSettingsResponse {
+            target_language: state.config.translation_target_language.clone(),
+            extra_params: serde_json::json!({}),
+        },
+    };
+
+    Ok(crate::error::ApiResponse::success_with(resp))
+}
+
+pub async fn update_translation_settings(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::Json(req): axum::Json<UpdateTranslationSettingsRequest>,
+) -> AppResult<Response> {
+    let now = chrono::Utc::now().timestamp();
+    let user_id = auth_user.user.id.clone();
+
+    let existing = entities::user_translation_settings::Entity::find_by_id(&user_id)
+        .one(&state.db)
+        .await?;
+
+    match existing {
+        Some(model) => {
+            let mut active: entities::user_translation_settings::ActiveModel = model.into();
+            if let Some(lang) = req.target_language {
+                active.target_language = Set(lang);
+            }
+            if let Some(params) = req.extra_params {
+                active.extra_params = Set(serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string()));
+            }
+            active.updated_at = Set(now);
+            active.update(&state.db).await?;
+        }
+        None => {
+            let active = entities::user_translation_settings::ActiveModel {
+                user_id: Set(user_id.clone()),
+                target_language: Set(req.target_language.unwrap_or_else(|| state.config.translation_target_language.clone())),
+                extra_params: Set(serde_json::to_string(&req.extra_params.unwrap_or_else(|| serde_json::json!({}))).unwrap_or_else(|_| "{}".to_string())),
+                updated_at: Set(now),
+            };
+            active.insert(&state.db).await?;
+        }
+    }
+
+    // Return updated settings
+    let updated = entities::user_translation_settings::Entity::find_by_id(&user_id)
+        .one(&state.db)
+        .await?
+        .unwrap();
+
+    Ok(crate::error::ApiResponse::success_with(TranslationSettingsResponse {
+        target_language: updated.target_language,
+        extra_params: serde_json::from_str(&updated.extra_params).unwrap_or_else(|_| serde_json::json!({})),
+    }))
+}
+
+// --- Novel Language ---
+
+pub async fn get_novel_language(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::extract::Path(novel_id): axum::extract::Path<String>,
+) -> AppResult<Response> {
+    let novel = entities::novels::Entity::find()
+        .filter(entities::novels::Column::Id.eq(&novel_id))
+        .filter(entities::novels::Column::UserId.eq(&auth_user.user.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
+
+    Ok(crate::error::ApiResponse::success_with(NovelLanguageResponse {
+        novel_id: novel.id,
+        source_language: novel.source_language,
+    }))
+}
+
+pub async fn update_novel_language(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::extract::Path(novel_id): axum::extract::Path<String>,
+    axum::Json(req): axum::Json<UpdateNovelLanguageRequest>,
+) -> AppResult<Response> {
+    let novel = entities::novels::Entity::find()
+        .filter(entities::novels::Column::Id.eq(&novel_id))
+        .filter(entities::novels::Column::UserId.eq(&auth_user.user.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
+
+    let now = chrono::Utc::now().timestamp();
+    let mut active: entities::novels::ActiveModel = novel.into();
+    active.source_language = Set(Some(req.source_language));
+    active.updated_at = Set(now);
+    let updated = active.update(&state.db).await?;
+
+    Ok(crate::error::ApiResponse::success_with(NovelLanguageResponse {
+        novel_id: updated.id,
+        source_language: updated.source_language,
+    }))
+}
+
+pub async fn detect_novel_language(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::extract::Path(novel_id): axum::extract::Path<String>,
+) -> AppResult<Response> {
+    let novel = entities::novels::Entity::find()
+        .filter(entities::novels::Column::Id.eq(&novel_id))
+        .filter(entities::novels::Column::UserId.eq(&auth_user.user.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
+
+    // Resolve user extra_params for the detection call
+    let user_settings = entities::user_translation_settings::Entity::find_by_id(&auth_user.user.id)
+        .one(&state.db)
+        .await?;
+    let extra_params = user_settings
+        .and_then(|s| serde_json::from_str(&s.extra_params).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let provider = super::providers::openai_chat::OpenAIChatProvider::new(
+        &state.config.openai_api_key,
+        &state.config.openai_base_url,
+        state.config.openai_timeout_seconds,
+    );
+
+    let detected = super::service::detect_novel_language(
+        &state.db,
+        &novel.id,
+        &provider,
+        &state.config.openai_default_model,
+        &extra_params,
+        Some(&state.llm_rate_limiter),
+    )
+    .await?;
+
+    Ok(crate::error::ApiResponse::success_with(NovelLanguageResponse {
+        novel_id: novel.id,
+        source_language: Some(detected),
+    }))
+}

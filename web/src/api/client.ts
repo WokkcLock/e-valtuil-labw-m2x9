@@ -9,7 +9,19 @@ export interface ApiError {
 const apiClient = axios.create({
   baseURL: '/api/v1',
   withCredentials: true,
-  headers: { 'Content-Type': 'application/json' },
+})
+
+apiClient.interceptors.request.use((config) => {
+  // Let the browser set the proper `multipart/form-data; boundary=...` header for FormData.
+  // A default/forced Content-Type (e.g. application/json) can break axum's Multipart extractor.
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
+    const headers = config.headers as any
+    if (headers) {
+      delete headers['Content-Type']
+      delete headers['content-type']
+    }
+  }
+  return config
 })
 
 apiClient.interceptors.response.use(

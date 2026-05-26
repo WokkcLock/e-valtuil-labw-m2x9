@@ -10,4 +10,5 @@ pub mod sessions;
 pub mod translation_glossary;
 pub mod translation_jobs;
 pub mod translation_segments;
+pub mod user_translation_settings;
 pub mod users;

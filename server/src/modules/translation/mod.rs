@@ -3,6 +3,7 @@ pub mod handlers;
 pub mod jobs;
 pub mod models;
 pub mod providers;
+pub mod rate_limiter;
 pub mod routes;
 pub mod service;
 pub mod splitter;

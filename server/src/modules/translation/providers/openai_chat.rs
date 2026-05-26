@@ -32,6 +32,8 @@ struct ChatRequest {
     model: String,
     messages: Vec<ChatMessage>,
     temperature: f32,
+    #[serde(flatten)]
+    extra: serde_json::Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +94,7 @@ impl TranslateProvider for OpenAIChatProvider {
                 model: request.model,
                 messages,
                 temperature: 0.3,
+                extra: request.extra_params,
             })
             .send()
             .await
@@ -100,6 +103,7 @@ impl TranslateProvider for OpenAIChatProvider {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            tracing::error!(status = %status, body = %body, "OpenAI API error response");
             return Err(AppError::Internal(anyhow::anyhow!("OpenAI API error {}: {}", status, body)));
         }
 

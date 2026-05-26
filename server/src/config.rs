@@ -25,6 +25,9 @@ pub struct Config {
     pub openai_base_url: String,
     pub openai_default_model: String,
     pub openai_timeout_seconds: u64,
+    pub llm_rate_limit_per_min: u32,
+    pub llm_rate_limit_burst: u32,
+    pub llm_max_concurrency: u32,
     pub cache_l1_capacity: usize,
     pub cache_l1_ttl_seconds: u64,
     pub cache_l1_enabled: bool,
@@ -37,6 +40,7 @@ pub struct Config {
     pub rate_limit_login_per_min: u32,
     pub rate_limit_upload_per_min: u32,
     pub rate_limit_translate_per_min: u32,
+    pub translation_target_language: String,
     pub app_cors_allow_any: bool,
 }
 
@@ -81,6 +85,9 @@ impl Config {
             ),
             openai_default_model: env_or("OPENAI_DEFAULT_MODEL", "gpt-4.1-mini".into()),
             openai_timeout_seconds: env_or_parse("OPENAI_TIMEOUT_SECONDS", 20),
+            llm_rate_limit_per_min: env_or_parse("LLM_RATE_LIMIT_PER_MIN", 60),
+            llm_rate_limit_burst: env_or_parse("LLM_RATE_LIMIT_BURST", 10),
+            llm_max_concurrency: env_or_parse("LLM_MAX_CONCURRENCY", 2),
             cache_l1_capacity: env_or_parse("CACHE_L1_CAPACITY", 2000),
             cache_l1_ttl_seconds: env_or_parse("CACHE_L1_TTL_SECONDS", 86400),
             cache_l1_enabled: env_or_parse("CACHE_L1_ENABLED", true),
@@ -96,6 +103,7 @@ impl Config {
                 "RATE_LIMIT_TRANSLATE_PER_MIN",
                 60,
             ),
+            translation_target_language: env_or("TRANSLATION_TARGET_LANGUAGE", "Chinese Simplified".into()),
             app_cors_allow_any: env_or_parse("APP_CORS_ALLOW_ANY", false),
         }
     }

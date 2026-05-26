@@ -10,3 +10,4 @@ runtime-data/*
 *.db-shm
 *.db-wal
 .DS_Store
+server/dev.sh
