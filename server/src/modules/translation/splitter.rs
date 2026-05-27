@@ -97,6 +97,10 @@ pub fn plan_split(
     sel_end: usize,
     full_text: &str,
 ) -> SplitPlan {
+    // Snap to valid UTF-8 boundaries
+    let sel_start = full_text.floor_char_boundary(sel_start);
+    let sel_end = full_text.ceil_char_boundary(sel_end.min(full_text.len()));
+
     let overlapping: Vec<_> = sections
         .iter()
         .enumerate()
@@ -104,7 +108,6 @@ pub fn plan_split(
         .collect();
 
     if overlapping.len() <= 1 {
-        // Single section case
         let &(idx, &(sec_start, sec_end, _)) = overlapping.first().unwrap_or(&(0, &(0, full_text.len(), "")));
         let _ = idx;
 
@@ -136,7 +139,6 @@ pub fn plan_split(
 
         SplitPlan::SingleSection { left, mid, right }
     } else {
-        // Multi section case
         let &(_, &(first_start, first_end, _)) = overlapping.first().unwrap();
         let &(_, &(last_start, last_end, _)) = overlapping.last().unwrap();
         let _ = (first_end, last_start);

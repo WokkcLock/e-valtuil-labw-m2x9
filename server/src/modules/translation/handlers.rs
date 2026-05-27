@@ -12,19 +12,6 @@ use crate::state::AppState;
 
 use super::models::*;
 
-fn merge_json(base: serde_json::Value, overlay: serde_json::Value) -> serde_json::Value {
-    match (base, overlay) {
-        (serde_json::Value::Object(mut b), serde_json::Value::Object(o)) => {
-            for (k, ov) in o {
-                let bv = b.remove(&k).unwrap_or(serde_json::Value::Null);
-                b.insert(k, merge_json(bv, ov));
-            }
-            serde_json::Value::Object(b)
-        }
-        (_, overlay_other) => overlay_other,
-    }
-}
-
 // --- Glossary CRUD ---
 
 pub async fn list_glossary(
@@ -681,77 +668,6 @@ pub async fn stale_sections(
     }))
 }
 
-// --- Translation Settings ---
-
-pub async fn get_translation_settings(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-) -> AppResult<Response> {
-    let settings = entities::user_translation_settings::Entity::find_by_id(&auth_user.user.id)
-        .one(&state.db)
-        .await?;
-
-    let resp = match settings {
-        Some(s) => TranslationSettingsResponse {
-            target_language: s.target_language,
-            extra_params: serde_json::from_str(&s.extra_params).unwrap_or_else(|_| serde_json::json!({})),
-        },
-        None => TranslationSettingsResponse {
-            target_language: state.config.translation_target_language.clone(),
-            extra_params: serde_json::json!({}),
-        },
-    };
-
-    Ok(crate::error::ApiResponse::success_with(resp))
-}
-
-pub async fn update_translation_settings(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-    axum::Json(req): axum::Json<UpdateTranslationSettingsRequest>,
-) -> AppResult<Response> {
-    let now = chrono::Utc::now().timestamp();
-    let user_id = auth_user.user.id.clone();
-
-    let existing = entities::user_translation_settings::Entity::find_by_id(&user_id)
-        .one(&state.db)
-        .await?;
-
-    match existing {
-        Some(model) => {
-            let mut active: entities::user_translation_settings::ActiveModel = model.into();
-            if let Some(lang) = req.target_language {
-                active.target_language = Set(lang);
-            }
-            if let Some(params) = req.extra_params {
-                active.extra_params = Set(serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string()));
-            }
-            active.updated_at = Set(now);
-            active.update(&state.db).await?;
-        }
-        None => {
-            let active = entities::user_translation_settings::ActiveModel {
-                user_id: Set(user_id.clone()),
-                target_language: Set(req.target_language.unwrap_or_else(|| state.config.translation_target_language.clone())),
-                extra_params: Set(serde_json::to_string(&req.extra_params.unwrap_or_else(|| serde_json::json!({}))).unwrap_or_else(|_| "{}".to_string())),
-                updated_at: Set(now),
-            };
-            active.insert(&state.db).await?;
-        }
-    }
-
-    // Return updated settings
-    let updated = entities::user_translation_settings::Entity::find_by_id(&user_id)
-        .one(&state.db)
-        .await?
-        .unwrap();
-
-    Ok(crate::error::ApiResponse::success_with(TranslationSettingsResponse {
-        target_language: updated.target_language,
-        extra_params: serde_json::from_str(&updated.extra_params).unwrap_or_else(|_| serde_json::json!({})),
-    }))
-}
-
 // --- Novel Language ---
 
 pub async fn get_novel_language(
@@ -809,14 +725,6 @@ pub async fn detect_novel_language(
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
 
-    // Resolve user extra_params for the detection call
-    let user_settings = entities::user_translation_settings::Entity::find_by_id(&auth_user.user.id)
-        .one(&state.db)
-        .await?;
-    let extra_params = user_settings
-        .and_then(|s| serde_json::from_str(&s.extra_params).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-
     let provider_cfg = state.config.active_provider().clone();
     let provider = super::providers::build_provider(&provider_cfg);
     let model_cfg = state.config.resolve_model_config(None);
@@ -827,7 +735,7 @@ pub async fn detect_novel_language(
         provider.as_ref(),
         &model_cfg.model,
         model_cfg.temperature,
-        &merge_json(model_cfg.extra_params, extra_params),
+        &model_cfg.extra_params,
         Some(&state.llm_rate_limiter),
     )
     .await?;

@@ -303,20 +303,6 @@ pub struct StaleSectionsResponse {
     pub stale_sections: Vec<StaleSectionItem>,
 }
 
-// --- Translation Settings ---
-
-#[derive(Debug, Serialize)]
-pub struct TranslationSettingsResponse {
-    pub target_language: String,
-    pub extra_params: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UpdateTranslationSettingsRequest {
-    pub target_language: Option<String>,
-    pub extra_params: Option<serde_json::Value>,
-}
-
 // --- Novel Language ---
 
 #[derive(Debug, Serialize)]

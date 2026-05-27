@@ -55,16 +55,6 @@ export interface JobStatusResponse {
   updated_at: number
 }
 
-export interface TranslationSettingsResponse {
-  target_language: string
-  extra_params: Record<string, unknown>
-}
-
-export interface UpdateTranslationSettingsRequest {
-  target_language?: string
-  extra_params?: Record<string, unknown>
-}
-
 export interface NovelLanguageResponse {
   novel_id: string
   source_language: string | null
@@ -117,15 +107,6 @@ export const translationApi = {
     return apiClient.get<JobStatusResponse>(
       `/translation/jobs/${jobId}`,
     )
-  },
-
-  // --- Translation Settings ---
-  getTranslationSettings() {
-    return apiClient.get<TranslationSettingsResponse>('/translation/settings')
-  },
-
-  updateTranslationSettings(data: UpdateTranslationSettingsRequest) {
-    return apiClient.put<TranslationSettingsResponse>('/translation/settings', data)
   },
 
   // --- Novel Language ---

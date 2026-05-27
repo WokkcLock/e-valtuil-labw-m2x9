@@ -290,6 +290,57 @@ pub async fn delete_novel(
         }
     }
 
+    // Business-layer cascade: delete all dependent records before the novel itself.
+
+    // Delete translation_segments by novel_id
+    entities::translation_segments::Entity::delete_many()
+        .filter(entities::translation_segments::Column::NovelId.eq(&novel_id))
+        .exec(&state.db)
+        .await?;
+
+    // Delete translation_jobs by novel_id
+    entities::translation_jobs::Entity::delete_many()
+        .filter(entities::translation_jobs::Column::NovelId.eq(&novel_id))
+        .exec(&state.db)
+        .await?;
+
+    // Delete translation_glossary entries for this novel
+    entities::translation_glossary::Entity::delete_many()
+        .filter(entities::translation_glossary::Column::NovelId.eq(&novel_id))
+        .exec(&state.db)
+        .await?;
+
+    // Get chapter IDs, then delete sections by chapter_id
+    let chapter_ids: Vec<String> = entities::chapters_or_pages::Entity::find()
+        .filter(entities::chapters_or_pages::Column::NovelId.eq(&novel_id))
+        .all(&state.db)
+        .await?
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+
+    if !chapter_ids.is_empty() {
+        entities::sections::Entity::delete_many()
+            .filter(entities::sections::Column::ChapterId.is_in(chapter_ids))
+            .exec(&state.db)
+            .await?;
+    }
+
+    // Delete chapters_or_pages by novel_id
+    entities::chapters_or_pages::Entity::delete_many()
+        .filter(entities::chapters_or_pages::Column::NovelId.eq(&novel_id))
+        .exec(&state.db)
+        .await?;
+
+    // Delete reading_progress by novel_id
+    entities::reading_progress::Entity::delete_many()
+        .filter(entities::reading_progress::Column::NovelId.eq(&novel_id))
+        .exec(&state.db)
+        .await?;
+
+    // Invalidate translation cache for this novel
+    state.translation_cache.invalidate_by_novel(&novel_id).await?;
+
     entities::novels::Entity::delete_by_id(&novel_id)
         .exec(&state.db)
         .await?;
@@ -447,6 +498,15 @@ pub async fn delete_folder(
         .one(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("folder_not_found".into()))?;
+
+    // Business-layer cascade: set novels.folder_id = NULL for novels in this folder
+    let now = chrono::Utc::now().timestamp();
+    entities::novels::Entity::update_many()
+        .col_expr(entities::novels::Column::FolderId, sea_orm::sea_query::Expr::value(None::<String>))
+        .col_expr(entities::novels::Column::UpdatedAt, sea_orm::sea_query::Expr::value(now))
+        .filter(entities::novels::Column::FolderId.eq(&folder_id))
+        .exec(&state.db)
+        .await?;
 
     entities::folders::Entity::delete_by_id(&folder_id)
         .exec(&state.db)

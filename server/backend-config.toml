@@ -54,7 +54,7 @@ rate_limit_burst = 2
 
 [providers.ark]
 type = "openai_chat"
-api_key = "replace-with-real-api-key"
+api_key = "REPLACE_WITH_YOUR_KEY"
 base_url = "https://windhub.cc/v1"
 timeout_seconds = 60
 default_model = "deepseek-v3-2-251201"

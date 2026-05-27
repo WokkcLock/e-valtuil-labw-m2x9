@@ -6,7 +6,7 @@ pub async fn init_db(database_url: &str) -> Result<DatabaseConnection, sqlx::Err
     let options = SqliteConnectOptions::from_str(database_url)?
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true);
+        .foreign_keys(false);
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)

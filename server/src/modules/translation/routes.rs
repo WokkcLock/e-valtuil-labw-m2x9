@@ -14,7 +14,6 @@ pub fn translation_routes() -> Router<AppState> {
         .route("/translation/chapter/{chapter_id}", get(handlers::get_chapter_translation))
         .route("/translation/sections/status", post(handlers::batch_sections_status))
         .route("/translation/stale-sections", get(handlers::stale_sections))
-        .route("/translation/settings", get(handlers::get_translation_settings).put(handlers::update_translation_settings))
         .route("/novels/{novel_id}/language", get(handlers::get_novel_language).put(handlers::update_novel_language))
         .route("/novels/{novel_id}/detect-language", post(handlers::detect_novel_language))
         .route("/novels/{novel_id}/chapters/{chapter_id}/sections", get(handlers::get_sections))

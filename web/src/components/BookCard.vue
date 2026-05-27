@@ -38,9 +38,7 @@ const emit = defineEmits<{
 }>()
 
 function handleDelete() {
-  if (confirm('Are you sure you want to delete this novel?')) {
-    emit('delete', props.novel.id)
-  }
+  emit('delete', props.novel.id)
 }
 </script>
 

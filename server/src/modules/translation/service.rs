@@ -59,10 +59,14 @@ impl<'a> TranslationService<'a> {
         target_lang: &str,
         extra_params: &serde_json::Value,
     ) -> AppResult<TranslationResponse> {
+        // 计算源文本的哈希值，用于缓存键的生成
         let source_hash = compute_source_hash(&section.source_text);
+        // 构建翻译方向字符串，格式为 "源语言 -> 目标语言"
         let direction = format!("{} -> {}", source_lang, target_lang);
+        // 获取当前翻译提供者的名称
         let provider_name = self.provider.name();
 
+        // 构建缓存键，包含章节ID、源文本哈希、提示词版本和翻译方向
         let cache_key = CacheKey {
             section_id: section.id.clone(),
             source_text_hash: source_hash,
@@ -70,9 +74,10 @@ impl<'a> TranslationService<'a> {
             direction: direction.to_string(),
         };
 
-        // Skip cache read when force_refresh is true (retranslate)
+        // 当 force_refresh 为 false 时（非强制刷新），尝试从缓存中读取已翻译的结果
         if !force_refresh {
             if let Some(cached) = self.cache.get(&cache_key).await {
+                // 缓存命中，记录调试日志并直接返回缓存的翻译结果
                 tracing::debug!(section = %section.id, "cache hit, skipping translation");
                 return Ok(TranslationResponse {
                     translated_text: cached,
@@ -83,6 +88,7 @@ impl<'a> TranslationService<'a> {
             }
         }
 
+        // 记录翻译开始信息，包括章节ID、所属章节、索引、源文本字符数和是否强制刷新
         tracing::info!(
             section = %section.id,
             chapter = %section.chapter_id,
@@ -92,10 +98,14 @@ impl<'a> TranslationService<'a> {
             "translating section",
         );
 
+        // 计算术语表版本号，用于缓存失效判断
         let glossary_version = compute_glossary_version(self.db, user_id, &section.novel_id).await;
+        // 构建术语表文本，包含用户定义的翻译术语对照
         let glossary_text = self.build_glossary_text(user_id, &section.novel_id).await?;
+        // 构建当前章节的上下文（前一个章节的末尾文本），帮助翻译模型保持连贯性
         let context_before = self.build_context_before_for_section(section).await?;
 
+        // 记录翻译上下文准备情况的调试信息
         tracing::debug!(
             section = %section.id,
             glossary_version,
@@ -104,6 +114,7 @@ impl<'a> TranslationService<'a> {
             "translation context prepared",
         );
 
+        // 构建翻译提供者的请求对象，包含所有翻译所需的参数
         let provider_request = ProviderRequest {
             source_text: section.source_text.clone(),
             direction: direction.clone(),
@@ -115,14 +126,17 @@ impl<'a> TranslationService<'a> {
             extra_params: extra_params.clone(),
         };
 
+        // 调用翻译提供者进行翻译，内置重试机制（最多重试3次）
         let provider_response = self.call_with_retry(provider_request).await?;
 
+        // 记录翻译完成信息，包括翻译结果的字符数
         tracing::info!(
             section = %section.id,
             result_chars = provider_response.translated_text.len(),
             "translation completed",
         );
 
+        // 将翻译结果写入缓存，以便后续相同请求可以直接命中缓存
         self.cache
             .put(
                 &cache_key,
@@ -136,6 +150,7 @@ impl<'a> TranslationService<'a> {
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
+        // 返回翻译响应，标记为非缓存命中
         Ok(TranslationResponse {
             translated_text: provider_response.translated_text,
             cache_hit: false,
@@ -187,6 +202,7 @@ impl<'a> TranslationService<'a> {
                     .map(|s| {
                         let text = s.source_text;
                         let start = text.len().saturating_sub(500);
+                        let start = text.ceil_char_boundary(start);
                         text[start..].to_string()
                     })
                     .unwrap_or_default());
@@ -207,6 +223,7 @@ impl<'a> TranslationService<'a> {
             .map(|s| {
                 let text = s.source_text;
                 let start = text.len().saturating_sub(500);
+                let start = text.ceil_char_boundary(start);
                 text[start..].to_string()
             })
             .unwrap_or_default())

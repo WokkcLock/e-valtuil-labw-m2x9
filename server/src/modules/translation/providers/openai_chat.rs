@@ -140,7 +140,7 @@ impl TranslateProvider for OpenAIChatProvider {
         tracing::debug!(body = %resp_body, "LLM response body");
 
         let chat_resp: ChatResponse = serde_json::from_str(&resp_body)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to parse OpenAI response: {} | body: {}", e, &resp_body[..resp_body.len().min(500)])))?;
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to parse OpenAI response: {} | body: {}", e, &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))])))?;
 
         let translated_text = chat_resp
             .choices
