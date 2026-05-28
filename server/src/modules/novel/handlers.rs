@@ -175,6 +175,8 @@ pub async fn upload_novel(
             concurrency: Set(state.config.prefetch_concurrency as i64),
             status: Set("queued".to_string()),
             progress: Set(0.0),
+            retry_count: Set(0),
+            max_retries: Set(3),
             error_message: Set(None),
             created_at: Set(now),
             updated_at: Set(now),

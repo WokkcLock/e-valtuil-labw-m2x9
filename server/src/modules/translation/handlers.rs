@@ -153,7 +153,8 @@ pub async fn prefetch_translate(
         .filter(
             Condition::any()
                 .add(entities::translation_jobs::Column::Status.eq("queued"))
-                .add(entities::translation_jobs::Column::Status.eq("running")),
+                .add(entities::translation_jobs::Column::Status.eq("running"))
+                .add(entities::translation_jobs::Column::Status.eq("retrying")),
         )
         .order_by_desc(entities::translation_jobs::Column::CreatedAt)
         .limit(1)
@@ -181,6 +182,8 @@ pub async fn prefetch_translate(
         concurrency: Set(state.config.prefetch_concurrency as i64),
         status: Set("queued".to_string()),
         progress: Set(0.0),
+        retry_count: Set(0),
+        max_retries: Set(3),
         error_message: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
@@ -425,6 +428,8 @@ async fn create_retranslate_job(
         concurrency: Set(1),
         status: Set("queued".to_string()),
         progress: Set(0.0),
+        retry_count: Set(0),
+        max_retries: Set(3),
         error_message: Set(Some(format!("retranslate:{}", section_ids.join(",")))),
         created_at: Set(now),
         updated_at: Set(now),
@@ -485,7 +490,8 @@ pub async fn get_sections(
             .filter(
                 Condition::any()
                     .add(entities::translation_jobs::Column::Status.eq("queued"))
-                    .add(entities::translation_jobs::Column::Status.eq("running")),
+                    .add(entities::translation_jobs::Column::Status.eq("running"))
+                    .add(entities::translation_jobs::Column::Status.eq("retrying")),
             )
             .one(&state.db)
             .await?

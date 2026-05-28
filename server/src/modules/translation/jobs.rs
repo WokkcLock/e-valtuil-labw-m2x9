@@ -43,7 +43,7 @@ impl JobQueue {
     async fn refill(&self, db: &DatabaseConnection) -> Result<usize, sea_orm::DbErr> {
         // Step 1: fetch candidate jobs
         let candidates = entities::translation_jobs::Entity::find()
-            .filter(entities::translation_jobs::Column::Status.eq("queued"))
+            .filter(entities::translation_jobs::Column::Status.is_in(["queued", "retrying"]))
             .order_by_asc(entities::translation_jobs::Column::CreatedAt)
             .limit(Some(self.batch_size as u64))
             .all(db)
@@ -61,7 +61,7 @@ impl JobQueue {
             .col_expr(entities::translation_jobs::Column::Status, Expr::value("running"))
             .col_expr(entities::translation_jobs::Column::UpdatedAt, Expr::value(now))
             .filter(entities::translation_jobs::Column::Id.is_in(&ids))
-            .filter(entities::translation_jobs::Column::Status.eq("queued"))
+            .filter(entities::translation_jobs::Column::Status.is_in(["queued", "retrying"]))
             .exec(db)
             .await?;
 
@@ -342,19 +342,27 @@ async fn poll_and_execute(
     }
 
     // 所有章节处理完毕，判断最终状态
-    // 如果全部章节都已完成则状态为 "done"，否则为 "failed"
     let (final_status, final_progress) = if completed == chapters.len() {
         ("done", 1.0)
+    } else if job.retry_count < job.max_retries {
+        ("retrying", completed as f64 / total)
     } else {
         ("failed", completed as f64 / total)
     };
 
-    // 将任务标记为最终状态并记录最后的错误信息（如果有）
-    finish_job(db, &job.id, final_status, final_progress, last_error).await?;
+    // 将任务标记为最终状态
+    if final_status == "retrying" {
+        let new_retry_count = job.retry_count + 1;
+        finish_job_with_retry(db, &job.id, "retrying", final_progress, last_error, new_retry_count).await?;
+    } else {
+        finish_job(db, &job.id, final_status, final_progress, last_error).await?;
+    }
+
     tracing::info!(
         job = %job.id,
         status = final_status,
         progress = format!("{:.0}%", final_progress * 100.0),
+        retry_count = if final_status == "retrying" { job.retry_count + 1 } else { job.retry_count },
         "job finished",
     );
     Ok(())
@@ -400,6 +408,42 @@ async fn finish_job(
         .col_expr(
             entities::translation_jobs::Column::ErrorMessage,
             Expr::value(error),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::UpdatedAt,
+            Expr::value(now),
+        )
+        .filter(entities::translation_jobs::Column::Id.eq(job_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+async fn finish_job_with_retry(
+    db: &DatabaseConnection,
+    job_id: &str,
+    status: &str,
+    progress: f64,
+    error: Option<String>,
+    retry_count: i64,
+) -> Result<(), sea_orm::DbErr> {
+    let now = chrono::Utc::now().timestamp();
+    entities::translation_jobs::Entity::update_many()
+        .col_expr(
+            entities::translation_jobs::Column::Status,
+            Expr::value(status),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::Progress,
+            Expr::value(progress),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::ErrorMessage,
+            Expr::value(error),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::RetryCount,
+            Expr::value(retry_count),
         )
         .col_expr(
             entities::translation_jobs::Column::UpdatedAt,

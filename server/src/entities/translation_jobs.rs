@@ -13,6 +13,8 @@ pub struct Model {
     pub concurrency: i64,
     pub status: String,
     pub progress: f64,
+    pub retry_count: i64,
+    pub max_retries: i64,
     pub error_message: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,

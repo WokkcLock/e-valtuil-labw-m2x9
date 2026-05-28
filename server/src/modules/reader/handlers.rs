@@ -181,7 +181,8 @@ async fn trigger_prefetch(
         .filter(
             Condition::any()
                 .add(entities::translation_jobs::Column::Status.eq("queued"))
-                .add(entities::translation_jobs::Column::Status.eq("running")),
+                .add(entities::translation_jobs::Column::Status.eq("running"))
+                .add(entities::translation_jobs::Column::Status.eq("retrying")),
         )
         .one(db)
         .await?;
@@ -201,6 +202,8 @@ async fn trigger_prefetch(
         concurrency: Set(1),
         status: Set("queued".to_string()),
         progress: Set(0.0),
+        retry_count: Set(0),
+        max_retries: Set(3),
         error_message: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
