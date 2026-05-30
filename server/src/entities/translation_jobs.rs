@@ -7,17 +7,17 @@ pub struct Model {
     pub id: String,
     pub user_id: String,
     pub novel_id: String,
-    pub start_idx: i64,
-    pub end_idx: i64,
-    pub batch_chars: i64,
-    pub concurrency: i64,
     pub status: String,
-    pub progress: f64,
     pub retry_count: i64,
     pub max_retries: i64,
-    pub error_message: Option<String>,
+    pub last_error_message: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub job_kind: String,
+    pub workset_json: String,
+    pub attempt_total: i64,
+    pub attempt_done: i64,
+    pub last_error_code: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

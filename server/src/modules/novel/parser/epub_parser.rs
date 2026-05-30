@@ -1,13 +1,14 @@
-use std::path::Path;
-use epub::doc::EpubDoc;
-use crate::error::AppError;
 use super::super::models::{ParseResult, ParsedChapter};
+use crate::error::AppError;
+use epub::doc::EpubDoc;
+use std::path::Path;
 
 pub async fn parse_epub(path: &Path) -> crate::error::AppResult<ParseResult> {
     let mut doc = EpubDoc::new(path)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to open epub: {}", e)))?;
 
-    let title = doc.mdata("title")
+    let title = doc
+        .mdata("title")
         .map(|m| m.value.clone())
         .unwrap_or_else(|| {
             path.file_stem()
@@ -25,8 +26,7 @@ pub async fn parse_epub(path: &Path) -> crate::error::AppResult<ParseResult> {
     for i in 0..num_chapters {
         doc.set_current_chapter(i);
         if let Some(content) = doc.get_current() {
-            let text = html2text::from_read(content.0.as_slice(), 80)
-                .unwrap_or_default();
+            let text = html2text::from_read(content.0.as_slice(), 80).unwrap_or_default();
             let trimmed = text.trim();
             if trimmed.len() < 10 {
                 continue;

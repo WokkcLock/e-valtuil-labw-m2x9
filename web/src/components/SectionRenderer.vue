@@ -1,7 +1,7 @@
 <template>
   <div
     class="section-block"
-    :data-section-idx="section.idx"
+    :data-section-idx="section.chapterIndex"
     :data-section-id="section.id"
   >
     <div v-if="enabled && section.status === 'ready' && section.translatedText" class="section-translated">

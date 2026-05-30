@@ -1,10 +1,16 @@
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, ActiveValue::Set};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+};
 use uuid::Uuid;
 
 use crate::entities;
 use crate::modules::auth::models::{hash_password, verify_password};
 
-pub async fn admin_create_user(db: &DatabaseConnection, email: &str, password: &str) -> Result<(), String> {
+pub async fn admin_create_user(
+    db: &DatabaseConnection,
+    email: &str,
+    password: &str,
+) -> Result<(), String> {
     let email = email.trim().to_lowercase();
 
     let existing = entities::users::Entity::find()

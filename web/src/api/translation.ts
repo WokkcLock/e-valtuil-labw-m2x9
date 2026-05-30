@@ -4,8 +4,8 @@ import apiClient from './client'
 
 export interface SectionInfo {
   id: string
-  idx: number
-  char_count: number
+  chapter_index: number
+  source_text_scalar_count: number
   translation_status: 'ready' | 'translating' | 'none'
 }
 
@@ -32,7 +32,7 @@ export interface ChapterTranslationResponse {
 export interface StaleSectionItem {
   section_id: string
   chapter_id: string
-  chapter_idx: number
+  chapter_index: number
   glossary_version: number
 }
 
@@ -91,10 +91,8 @@ export const translationApi = {
 
   retranslate(params: {
     novel_id: string
-    section_id?: string
+    section_ids?: string[]
     chapter_id?: string
-    selection_start?: number
-    selection_end?: number
     model?: string
   }) {
     return apiClient.post<RetranslateResponse>(

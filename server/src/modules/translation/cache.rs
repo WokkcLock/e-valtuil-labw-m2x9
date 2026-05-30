@@ -1,13 +1,10 @@
 use moka::future::Cache;
-use sea_orm::{
-    ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    QueryFilter,
-};
 use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::{ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use std::time::Duration;
 
-use crate::entities;
 use super::models::CacheKey;
+use crate::entities;
 
 #[derive(Clone)]
 pub struct TranslationCache {
@@ -37,9 +34,9 @@ impl TranslationCache {
                 return Some(text);
             }
         }
-        let model = entities::translation_segments::Entity::find()
-            .filter(entities::translation_segments::Column::CacheKey.eq(&hash))
-            .filter(entities::translation_segments::Column::Status.eq("ready"))
+        let model = entities::translation_results::Entity::find()
+            .filter(entities::translation_results::Column::CacheKey.eq(&hash))
+            .filter(entities::translation_results::Column::Status.eq("ready"))
             .one(&self.db)
             .await
             .ok()??;
@@ -66,7 +63,7 @@ impl TranslationCache {
         }
 
         let now = chrono::Utc::now().timestamp();
-        let segment = entities::translation_segments::ActiveModel {
+        let segment = entities::translation_results::ActiveModel {
             id: Set(format!("ts_{}", uuid::Uuid::now_v7())),
             user_id: Set(user_id.to_string()),
             section_id: Set(key.section_id.clone()),
@@ -83,16 +80,16 @@ impl TranslationCache {
             created_at: Set(now),
         };
 
-        entities::translation_segments::Entity::insert(segment)
+        entities::translation_results::Entity::insert(segment)
             .on_conflict(
-                OnConflict::column(entities::translation_segments::Column::CacheKey)
+                OnConflict::column(entities::translation_results::Column::CacheKey)
                     .update_columns([
-                        entities::translation_segments::Column::TranslatedText,
-                        entities::translation_segments::Column::Status,
-                        entities::translation_segments::Column::PromptVersion,
-                        entities::translation_segments::Column::GlossaryVersion,
-                        entities::translation_segments::Column::ModelProvider,
-                        entities::translation_segments::Column::ModelName,
+                        entities::translation_results::Column::TranslatedText,
+                        entities::translation_results::Column::Status,
+                        entities::translation_results::Column::PromptVersion,
+                        entities::translation_results::Column::GlossaryVersion,
+                        entities::translation_results::Column::ModelProvider,
+                        entities::translation_results::Column::ModelName,
                     ])
                     .to_owned(),
             )
@@ -107,25 +104,25 @@ impl TranslationCache {
         if let Some(ref l1) = self.l1 {
             l1.invalidate(&hash).await;
         }
-        entities::translation_segments::Entity::update_many()
+        entities::translation_results::Entity::update_many()
             .col_expr(
-                entities::translation_segments::Column::Status,
+                entities::translation_results::Column::Status,
                 Expr::value("invalidated"),
             )
-            .filter(entities::translation_segments::Column::CacheKey.eq(&hash))
+            .filter(entities::translation_results::Column::CacheKey.eq(&hash))
             .exec(&self.db)
             .await?;
         Ok(())
     }
 
     pub async fn invalidate_by_section(&self, section_id: &str) -> Result<(), sea_orm::DbErr> {
-        entities::translation_segments::Entity::update_many()
+        entities::translation_results::Entity::update_many()
             .col_expr(
-                entities::translation_segments::Column::Status,
+                entities::translation_results::Column::Status,
                 Expr::value("invalidated"),
             )
-            .filter(entities::translation_segments::Column::SectionId.eq(section_id))
-            .filter(entities::translation_segments::Column::Status.eq("ready"))
+            .filter(entities::translation_results::Column::SectionId.eq(section_id))
+            .filter(entities::translation_results::Column::Status.eq("ready"))
             .exec(&self.db)
             .await?;
         if let Some(ref l1) = self.l1 {
@@ -135,13 +132,13 @@ impl TranslationCache {
     }
 
     pub async fn invalidate_by_novel(&self, novel_id: &str) -> Result<(), sea_orm::DbErr> {
-        entities::translation_segments::Entity::update_many()
+        entities::translation_results::Entity::update_many()
             .col_expr(
-                entities::translation_segments::Column::Status,
+                entities::translation_results::Column::Status,
                 Expr::value("invalidated"),
             )
-            .filter(entities::translation_segments::Column::NovelId.eq(novel_id))
-            .filter(entities::translation_segments::Column::Status.eq("ready"))
+            .filter(entities::translation_results::Column::NovelId.eq(novel_id))
+            .filter(entities::translation_results::Column::Status.eq("ready"))
             .exec(&self.db)
             .await?;
         if let Some(ref l1) = self.l1 {

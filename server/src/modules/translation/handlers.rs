@@ -1,8 +1,10 @@
 use axum::extract::State;
 use axum::response::Response;
+use std::collections::HashSet;
+
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, ActiveValue::Set,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
 
 use crate::entities;
@@ -143,8 +145,8 @@ pub async fn prefetch_translate(
     auth_user: AuthUser,
     axum::Json(req): axum::Json<PrefetchRequest>,
 ) -> AppResult<Response> {
-    let start_idx = req.start_idx.unwrap_or(0);
-    let end_idx = req.end_idx.unwrap_or(-1);
+    let chapter_start = req.chapter_start_index.unwrap_or(0);
+    let chapter_end = req.chapter_end_index.unwrap_or(-1);
 
     // Check for existing queued/running job (dedup)
     let existing = entities::translation_jobs::Entity::find()
@@ -169,6 +171,29 @@ pub async fn prefetch_translate(
         }));
     }
 
+    // Resolve chapter range to chapter IDs
+    let mut chapter_query = entities::chapters::Entity::find()
+        .filter(entities::chapters::Column::NovelId.eq(&req.novel_id));
+    if chapter_start > 0 {
+        chapter_query =
+            chapter_query.filter(entities::chapters::Column::NovelIndex.gte(chapter_start));
+    }
+    if chapter_end >= 0 {
+        chapter_query =
+            chapter_query.filter(entities::chapters::Column::NovelIndex.lte(chapter_end));
+    }
+    let chapters = chapter_query
+        .order_by_asc(entities::chapters::Column::NovelIndex)
+        .all(&state.db)
+        .await?;
+
+    let target_ids: Vec<String> = chapters.into_iter().map(|c| c.id).collect();
+    if target_ids.is_empty() {
+        return Err(crate::error::AppError::BadRequest(
+            "no_chapters_in_range".into(),
+        ));
+    }
+
     let id = format!("tj_{}", uuid::Uuid::now_v7());
     let now = chrono::Utc::now().timestamp();
 
@@ -176,17 +201,17 @@ pub async fn prefetch_translate(
         id: Set(id.clone()),
         user_id: Set(auth_user.user.id.clone()),
         novel_id: Set(req.novel_id.clone()),
-        start_idx: Set(start_idx),
-        end_idx: Set(end_idx),
-        batch_chars: Set(state.config.prefetch_batch_chars as i64),
-        concurrency: Set(state.config.prefetch_concurrency as i64),
         status: Set("queued".to_string()),
-        progress: Set(0.0),
         retry_count: Set(0),
         max_retries: Set(3),
-        error_message: Set(None),
+        last_error_message: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
+        job_kind: Set("prefetch_chapters".to_string()),
+        workset_json: Set(serde_json::to_string(&target_ids).unwrap()),
+        attempt_total: Set(target_ids.len() as i64),
+        attempt_done: Set(0),
+        last_error_code: Set(None),
     };
     active_model.insert(&state.db).await?;
 
@@ -202,211 +227,137 @@ pub async fn retranslate(
     axum::Json(req): axum::Json<RetranslateRequest>,
 ) -> AppResult<Response> {
     let user_id = &auth_user.user.id;
+    ensure_user_owns_novel(&state.db, user_id, &req.novel_id).await?;
 
-    match (req.section_id, req.chapter_id) {
-        // Mode A: retranslate by section_id (no splitting)
-        (Some(section_id), None) => {
-            let _section = entities::sections::Entity::find_by_id(&section_id)
-                .one(&state.db)
-                .await?
-                .ok_or_else(|| crate::error::AppError::NotFound("section_not_found".into()))?;
+    match (req.section_ids.as_ref(), req.chapter_id.as_ref()) {
+        (Some(section_ids), None) => {
+            let normalized = normalize_section_ids(section_ids);
+            if normalized.is_empty() {
+                return Err(crate::error::AppError::BadRequest(
+                    "section_ids required".into(),
+                ));
+            }
 
-            // Invalidate cache for this section
-            state.translation_cache.invalidate_by_section(&section_id).await?;
+            let sections =
+                load_active_sections_by_ids(&state.db, &req.novel_id, &normalized).await?;
+            if sections.len() != normalized.len() {
+                return Err(crate::error::AppError::BadRequest(
+                    "invalid_section_ids".into(),
+                ));
+            }
 
-            // Create async job for retranslation
-            let job_id = create_retranslate_job(
-                &state.db, user_id, &req.novel_id, &[section_id.clone()],
-            ).await?;
+            invalidate_sections(&state.translation_cache, &normalized).await?;
+            let job_id =
+                create_retranslate_job(&state.db, user_id, &req.novel_id, &normalized).await?;
 
-            Ok(crate::error::ApiResponse::success_with(RetranslateResponse {
-                affected_section_ids: vec![section_id],
-                job_id,
-            }))
+            Ok(crate::error::ApiResponse::success_with(
+                RetranslateResponse {
+                    affected_section_ids: normalized,
+                    job_id,
+                },
+            ))
         }
-        // Mode B: retranslate by text selection (with splitting)
         (None, Some(chapter_id)) => {
-            let sel_start = req.selection_start
-                .ok_or_else(|| crate::error::AppError::BadRequest("selection_start required".into()))?;
-            let sel_end = req.selection_end
-                .ok_or_else(|| crate::error::AppError::BadRequest("selection_end required".into()))?;
+            let sections =
+                load_active_sections_for_chapter(&state.db, &req.novel_id, chapter_id).await?;
+            let affected_section_ids: Vec<String> = sections.into_iter().map(|s| s.id).collect();
 
-            // Minimum granularity check (20 chars)
-            if sel_end - sel_start < 20 {
-                return Err(crate::error::AppError::BadRequest(
-                    "selection_too_small_min_20_chars".into(),
-                ));
-            }
+            invalidate_sections(&state.translation_cache, &affected_section_ids).await?;
+            let job_id =
+                create_retranslate_job(&state.db, user_id, &req.novel_id, &affected_section_ids)
+                    .await?;
 
-            // UTF-8 boundary validation
-            let chapter = entities::chapters_or_pages::Entity::find_by_id(&chapter_id)
-                .one(&state.db)
-                .await?
-                .ok_or_else(|| crate::error::AppError::NotFound("chapter_not_found".into()))?;
-
-            let text_bytes = chapter.source_text.as_bytes();
-            if sel_start < 0 || sel_end < 0
-                || (sel_end as usize) > text_bytes.len()
-                || !chapter.source_text.is_char_boundary(sel_start as usize)
-                || !chapter.source_text.is_char_boundary(sel_end as usize)
-            {
-                return Err(crate::error::AppError::BadRequest(
-                    "invalid_selection_boundary".into(),
-                ));
-            }
-
-            // Execute split in transaction
-            let affected = execute_split(
-                &state.db, &chapter_id, &req.novel_id,
-                sel_start as usize, sel_end as usize,
-                &chapter.source_text,
-            ).await?;
-
-            // Create async job
-            let job_id = create_retranslate_job(
-                &state.db, user_id, &req.novel_id, &affected,
-            ).await?;
-
-            Ok(crate::error::ApiResponse::success_with(RetranslateResponse {
-                affected_section_ids: affected,
-                job_id,
-            }))
+            Ok(crate::error::ApiResponse::success_with(
+                RetranslateResponse {
+                    affected_section_ids,
+                    job_id,
+                },
+            ))
         }
         _ => Err(crate::error::AppError::BadRequest(
-            "must provide section_id or (chapter_id + selection)".into(),
+            "must provide section_ids or chapter_id".into(),
         )),
     }
 }
 
-async fn execute_split(
+async fn ensure_user_owns_novel(
     db: &sea_orm::DatabaseConnection,
-    chapter_id: &str,
+    user_id: &str,
     novel_id: &str,
-    sel_start: usize,
-    sel_end: usize,
-    full_text: &str,
-) -> AppResult<Vec<String>> {
-    use sea_orm::TransactionTrait;
-
-    let txn = db.begin().await.map_err(|e| crate::error::AppError::Internal(e.into()))?;
-
-    // Find active sections (SQLite serializes access)
-    let sections: Vec<_> = entities::sections::Entity::find()
-        .filter(entities::sections::Column::ChapterId.eq(chapter_id))
-        .filter(entities::sections::Column::Status.eq("active"))
-        .order_by_asc(entities::sections::Column::Idx)
-        .all(&txn)
-        .await
-        .map_err(|e| crate::error::AppError::Internal(e.into()))?;
-
-    let section_ranges: Vec<(usize, usize, &str)> = sections.iter()
-        .map(|s| (s.source_start as usize, s.source_end as usize, s.source_text.as_str()))
-        .collect();
-
-    let range_only: Vec<(usize, usize)> = section_ranges.iter()
-        .map(|&(s, e, _)| (s, e))
-        .collect();
-
-    let overlapping = super::splitter::find_overlapping_sections(
-        &range_only, sel_start, sel_end,
-    );
-
-    if overlapping.is_empty() {
-        txn.commit().await.map_err(|e| crate::error::AppError::Internal(e.into()))?;
-        return Err(crate::error::AppError::NotFound("no_overlapping_sections".into()));
-    }
-
-    let mut affected_ids = Vec::new();
-    let now = chrono::Utc::now().timestamp();
-
-    // Mark all overlapping sections as replaced
-    for &idx in &overlapping {
-        let sec = &sections[idx];
-        entities::sections::Entity::update_many()
-            .col_expr(entities::sections::Column::Status, sea_orm::sea_query::Expr::value("replaced"))
-            .filter(entities::sections::Column::Id.eq(&sec.id))
-            .exec(&txn)
-            .await
-            .map_err(|e| crate::error::AppError::Internal(e.into()))?;
-    }
-
-    // Plan the split
-    let plan = super::splitter::plan_split(
-        &section_ranges, sel_start, sel_end, full_text,
-    );
-
-    let base_idx = sections[overlapping[0]].idx;
-    let mut new_idx = base_idx;
-
-    match plan {
-        super::splitter::SplitPlan::SingleSection { left, mid, right } => {
-            if let Some(s) = left {
-                let id = insert_section(&txn, chapter_id, novel_id, new_idx, &s, now).await?;
-                affected_ids.push(id);
-                new_idx += 1;
-            }
-            let id = insert_section(&txn, chapter_id, novel_id, new_idx, &mid, now).await?;
-            affected_ids.push(id);
-            new_idx += 1;
-            if let Some(s) = right {
-                let id = insert_section(&txn, chapter_id, novel_id, new_idx, &s, now).await?;
-                affected_ids.push(id);
-            }
-        }
-        super::splitter::SplitPlan::MultiSection { first_left, mid, last_right, full_count } => {
-            if let Some(s) = first_left {
-                let id = insert_section(&txn, chapter_id, novel_id, new_idx, &s, now).await?;
-                affected_ids.push(id);
-                new_idx += 1;
-            }
-            let id = insert_section(&txn, chapter_id, novel_id, new_idx, &mid, now).await?;
-            affected_ids.push(id);
-            new_idx += 1;
-            // Fully covered middle sections need retranslation too
-            for i in 1..=full_count {
-                if i < overlapping.len() - 1 {
-                    let orig = &sections[overlapping[i]];
-                    let split = super::splitter::SplitSection {
-                        source_start: orig.source_start as usize,
-                        source_end: orig.source_end as usize,
-                        source_text: orig.source_text.clone(),
-                    };
-                    let new_id = insert_section(&txn, chapter_id, novel_id, new_idx, &split, now).await?;
-                    affected_ids.push(new_id);
-                    new_idx += 1;
-                }
-            }
-            if let Some(s) = last_right {
-                let id = insert_section(&txn, chapter_id, novel_id, new_idx, &s, now).await?;
-                affected_ids.push(id);
-            }
-        }
-    }
-
-    txn.commit().await.map_err(|e| crate::error::AppError::Internal(e.into()))?;
-    Ok(affected_ids)
+) -> AppResult<()> {
+    entities::novels::Entity::find()
+        .filter(entities::novels::Column::Id.eq(novel_id))
+        .filter(entities::novels::Column::UserId.eq(user_id))
+        .one(db)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
+    Ok(())
 }
 
-async fn insert_section<C>(db: &C, chapter_id: &str, novel_id: &str, idx: i64, split: &super::splitter::SplitSection, now: i64) -> AppResult<String>
-where
-    C: sea_orm::ConnectionTrait,
-{
-    let id = format!("s_{}", uuid::Uuid::now_v7());
-    let section = entities::sections::ActiveModel {
-        id: Set(id.clone()),
-        chapter_id: Set(chapter_id.to_string()),
-        novel_id: Set(novel_id.to_string()),
-        idx: Set(idx),
-        source_start: Set(split.source_start as i64),
-        source_end: Set(split.source_end as i64),
-        source_text: Set(split.source_text.clone()),
-        char_count: Set((split.source_end - split.source_start) as i64),
-        parent_id: Set(None),
-        status: Set("active".to_string()),
-        created_at: Set(now),
-    };
-    section.insert(db).await.map_err(|e| crate::error::AppError::Internal(e.into()))?;
-    Ok(id)
+fn normalize_section_ids(section_ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for section_id in section_ids {
+        let trimmed = section_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    normalized
+}
+
+async fn load_active_sections_by_ids(
+    db: &sea_orm::DatabaseConnection,
+    novel_id: &str,
+    section_ids: &[String],
+) -> AppResult<Vec<entities::chapter_sections::Model>> {
+    let sections = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::NovelId.eq(novel_id))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .filter(entities::chapter_sections::Column::Id.is_in(section_ids.iter().cloned()))
+        .all(db)
+        .await?;
+    Ok(sections)
+}
+
+async fn load_active_sections_for_chapter(
+    db: &sea_orm::DatabaseConnection,
+    novel_id: &str,
+    chapter_id: &str,
+) -> AppResult<Vec<entities::chapter_sections::Model>> {
+    entities::chapters::Entity::find()
+        .filter(entities::chapters::Column::Id.eq(chapter_id))
+        .filter(entities::chapters::Column::NovelId.eq(novel_id))
+        .one(db)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("chapter_not_found".into()))?;
+
+    let sections = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::ChapterId.eq(chapter_id))
+        .filter(entities::chapter_sections::Column::NovelId.eq(novel_id))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .all(db)
+        .await?;
+
+    if sections.is_empty() {
+        return Err(crate::error::AppError::NotFound("no_sections_found".into()));
+    }
+
+    Ok(sections)
+}
+
+async fn invalidate_sections(
+    cache: &crate::modules::translation::cache::TranslationCache,
+    section_ids: &[String],
+) -> AppResult<()> {
+    for section_id in section_ids {
+        cache.invalidate_by_section(section_id).await?;
+    }
+    Ok(())
 }
 
 async fn create_retranslate_job(
@@ -422,19 +373,21 @@ async fn create_retranslate_job(
         id: Set(job_id.clone()),
         user_id: Set(user_id.to_string()),
         novel_id: Set(novel_id.to_string()),
-        start_idx: Set(0),
-        end_idx: Set(-1),
-        batch_chars: Set(0),
-        concurrency: Set(1),
         status: Set("queued".to_string()),
-        progress: Set(0.0),
         retry_count: Set(0),
         max_retries: Set(3),
-        error_message: Set(Some(format!("retranslate:{}", section_ids.join(",")))),
+        last_error_message: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
+        job_kind: Set("retranslate_sections".to_string()),
+        workset_json: Set(serde_json::to_string(&section_ids).unwrap()),
+        attempt_total: Set(section_ids.len() as i64),
+        attempt_done: Set(0),
+        last_error_code: Set(None),
     };
-    job.insert(db).await.map_err(|e| crate::error::AppError::Internal(e.into()))?;
+    job.insert(db)
+        .await
+        .map_err(|e| crate::error::AppError::Internal(e.into()))?;
 
     Ok(job_id)
 }
@@ -450,7 +403,9 @@ pub async fn get_job_status(
         .ok_or_else(|| crate::error::AppError::NotFound("job_not_found".into()))?;
 
     let job: TranslationJob = TranslationJob::from(job);
-    Ok(crate::error::ApiResponse::success_with(JobStatusResponse::from(job)))
+    Ok(crate::error::ApiResponse::success_with(
+        JobStatusResponse::from(job),
+    ))
 }
 
 // --- Section APIs ---
@@ -468,19 +423,19 @@ pub async fn get_sections(
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
 
-    let sections = entities::sections::Entity::find()
-        .filter(entities::sections::Column::ChapterId.eq(&chapter_id))
-        .filter(entities::sections::Column::Status.eq("active"))
-        .order_by_asc(entities::sections::Column::Idx)
+    let sections = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::ChapterId.eq(&chapter_id))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
         .all(&state.db)
         .await?;
 
     let mut result = Vec::with_capacity(sections.len());
     for sec in &sections {
-        let has_translation = entities::translation_segments::Entity::find()
-            .filter(entities::translation_segments::Column::SectionId.eq(&sec.id))
-            .filter(entities::translation_segments::Column::Status.eq("ready"))
-            .filter(entities::translation_segments::Column::UserId.eq(&auth_user.user.id))
+        let has_translation = entities::translation_results::Entity::find()
+            .filter(entities::translation_results::Column::SectionId.eq(&sec.id))
+            .filter(entities::translation_results::Column::Status.eq("ready"))
+            .filter(entities::translation_results::Column::UserId.eq(&auth_user.user.id))
             .one(&state.db)
             .await?
             .is_some();
@@ -507,8 +462,8 @@ pub async fn get_sections(
 
         result.push(SectionInfo {
             id: sec.id.clone(),
-            idx: sec.idx,
-            char_count: sec.char_count,
+            chapter_index: sec.chapter_index,
+            source_text_scalar_count: sec.source_text_scalar_count,
             translation_status,
         });
     }
@@ -525,20 +480,22 @@ pub async fn batch_sections_status(
     axum::Json(req): axum::Json<SectionsStatusRequest>,
 ) -> AppResult<Response> {
     if req.section_ids.len() > 100 {
-        return Err(crate::error::AppError::BadRequest("too_many_sections_max_100".into()));
+        return Err(crate::error::AppError::BadRequest(
+            "too_many_sections_max_100".into(),
+        ));
     }
 
     let mut result = Vec::with_capacity(req.section_ids.len());
 
     for sid in &req.section_ids {
-        let segment = entities::translation_segments::Entity::find()
-            .filter(entities::translation_segments::Column::SectionId.eq(sid))
-            .filter(entities::translation_segments::Column::Status.eq("ready"))
-            .filter(entities::translation_segments::Column::UserId.eq(&auth_user.user.id))
+        let segment = entities::translation_results::Entity::find()
+            .filter(entities::translation_results::Column::SectionId.eq(sid))
+            .filter(entities::translation_results::Column::Status.eq("ready"))
+            .filter(entities::translation_results::Column::UserId.eq(&auth_user.user.id))
             .one(&state.db)
             .await?;
 
-        let section_exists = entities::sections::Entity::find_by_id(sid)
+        let section_exists = entities::chapter_sections::Entity::find_by_id(sid)
             .one(&state.db)
             .await?
             .is_some();
@@ -558,9 +515,9 @@ pub async fn batch_sections_status(
         });
     }
 
-    Ok(crate::error::ApiResponse::success_with(SectionsStatusResponse {
-        sections: result,
-    }))
+    Ok(crate::error::ApiResponse::success_with(
+        SectionsStatusResponse { sections: result },
+    ))
 }
 
 pub async fn get_chapter_translation(
@@ -568,10 +525,10 @@ pub async fn get_chapter_translation(
     auth_user: AuthUser,
     axum::extract::Path(chapter_id): axum::extract::Path<String>,
 ) -> AppResult<Response> {
-    let sections = entities::sections::Entity::find()
-        .filter(entities::sections::Column::ChapterId.eq(&chapter_id))
-        .filter(entities::sections::Column::Status.eq("active"))
-        .order_by_asc(entities::sections::Column::Idx)
+    let sections = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::ChapterId.eq(&chapter_id))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
         .all(&state.db)
         .await?;
 
@@ -583,10 +540,10 @@ pub async fn get_chapter_translation(
     let mut all_ready = true;
 
     for sec in &sections {
-        let segment = entities::translation_segments::Entity::find()
-            .filter(entities::translation_segments::Column::SectionId.eq(&sec.id))
-            .filter(entities::translation_segments::Column::Status.eq("ready"))
-            .filter(entities::translation_segments::Column::UserId.eq(&auth_user.user.id))
+        let segment = entities::translation_results::Entity::find()
+            .filter(entities::translation_results::Column::SectionId.eq(&sec.id))
+            .filter(entities::translation_results::Column::Status.eq("ready"))
+            .filter(entities::translation_results::Column::UserId.eq(&auth_user.user.id))
             .one(&state.db)
             .await?;
 
@@ -619,10 +576,12 @@ pub async fn get_chapter_translation(
         .collect::<Vec<_>>()
         .join("");
 
-    Ok(crate::error::ApiResponse::success_with(ChapterTranslationResponse {
-        translated_text,
-        sections: section_translations,
-    }))
+    Ok(crate::error::ApiResponse::success_with(
+        ChapterTranslationResponse {
+            translated_text,
+            sections: section_translations,
+        },
+    ))
 }
 
 pub async fn stale_sections(
@@ -630,48 +589,50 @@ pub async fn stale_sections(
     auth_user: AuthUser,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> AppResult<Response> {
-    let novel_id = params.get("novel_id")
+    let novel_id = params
+        .get("novel_id")
         .ok_or_else(|| crate::error::AppError::BadRequest("novel_id required".into()))?;
 
-    let current_version = super::service::compute_glossary_version(
-        &state.db, &auth_user.user.id, novel_id,
-    ).await;
+    let current_version =
+        super::service::compute_glossary_version(&state.db, &auth_user.user.id, novel_id).await;
 
-    let segments = entities::translation_segments::Entity::find()
-        .filter(entities::translation_segments::Column::UserId.eq(&auth_user.user.id))
-        .filter(entities::translation_segments::Column::NovelId.eq(novel_id))
-        .filter(entities::translation_segments::Column::Status.eq("ready"))
-        .filter(entities::translation_segments::Column::GlossaryVersion.lt(current_version))
+    let segments = entities::translation_results::Entity::find()
+        .filter(entities::translation_results::Column::UserId.eq(&auth_user.user.id))
+        .filter(entities::translation_results::Column::NovelId.eq(novel_id))
+        .filter(entities::translation_results::Column::Status.eq("ready"))
+        .filter(entities::translation_results::Column::GlossaryVersion.lt(current_version))
         .all(&state.db)
         .await?;
 
     let mut stale = Vec::new();
     for seg in segments {
         let section_id = &seg.section_id;
-        if let Some(section) = entities::sections::Entity::find_by_id(section_id)
+        if let Some(section) = entities::chapter_sections::Entity::find_by_id(section_id)
             .one(&state.db)
             .await?
         {
             // Look up chapter idx
-            let chapter_idx = entities::chapters_or_pages::Entity::find_by_id(&section.chapter_id)
+            let chapter_index = entities::chapters::Entity::find_by_id(&section.chapter_id)
                 .one(&state.db)
                 .await?
-                .map(|c| c.idx)
+                .map(|c| c.novel_index)
                 .unwrap_or(0);
 
             stale.push(StaleSectionItem {
                 section_id: section.id,
                 chapter_id: section.chapter_id,
-                chapter_idx,
+                chapter_index,
                 glossary_version: seg.glossary_version,
             });
         }
     }
 
-    Ok(crate::error::ApiResponse::success_with(StaleSectionsResponse {
-        current_glossary_version: current_version,
-        stale_sections: stale,
-    }))
+    Ok(crate::error::ApiResponse::success_with(
+        StaleSectionsResponse {
+            current_glossary_version: current_version,
+            stale_sections: stale,
+        },
+    ))
 }
 
 // --- Novel Language ---
@@ -688,10 +649,12 @@ pub async fn get_novel_language(
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
 
-    Ok(crate::error::ApiResponse::success_with(NovelLanguageResponse {
-        novel_id: novel.id,
-        source_language: novel.source_language,
-    }))
+    Ok(crate::error::ApiResponse::success_with(
+        NovelLanguageResponse {
+            novel_id: novel.id,
+            source_language: novel.source_language,
+        },
+    ))
 }
 
 pub async fn update_novel_language(
@@ -713,10 +676,12 @@ pub async fn update_novel_language(
     active.updated_at = Set(now);
     let updated = active.update(&state.db).await?;
 
-    Ok(crate::error::ApiResponse::success_with(NovelLanguageResponse {
-        novel_id: updated.id,
-        source_language: updated.source_language,
-    }))
+    Ok(crate::error::ApiResponse::success_with(
+        NovelLanguageResponse {
+            novel_id: updated.id,
+            source_language: updated.source_language,
+        },
+    ))
 }
 
 pub async fn detect_novel_language(
@@ -746,8 +711,10 @@ pub async fn detect_novel_language(
     )
     .await?;
 
-    Ok(crate::error::ApiResponse::success_with(NovelLanguageResponse {
-        novel_id: novel.id,
-        source_language: Some(detected),
-    }))
+    Ok(crate::error::ApiResponse::success_with(
+        NovelLanguageResponse {
+            novel_id: novel.id,
+            source_language: Some(detected),
+        },
+    ))
 }

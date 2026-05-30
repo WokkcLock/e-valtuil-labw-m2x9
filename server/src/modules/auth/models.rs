@@ -118,8 +118,8 @@ pub struct SessionResponse {
 // -- Password hashing utilities --
 
 use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
 };
 use rand::Rng;
 use sha2::{Digest, Sha256};

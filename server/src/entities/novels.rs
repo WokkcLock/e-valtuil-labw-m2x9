@@ -33,8 +33,8 @@ pub enum Relation {
         to = "super::folders::Column::Id"
     )]
     Folder,
-    #[sea_orm(has_many = "super::chapters_or_pages::Entity")]
-    ChaptersOrPages,
+    #[sea_orm(has_many = "super::chapters::Entity")]
+    Chapters,
     #[sea_orm(has_many = "super::reading_progress::Entity")]
     ReadingProgress,
 }
@@ -51,9 +51,9 @@ impl Related<super::folders::Entity> for Entity {
     }
 }
 
-impl Related<super::chapters_or_pages::Entity> for Entity {
+impl Related<super::chapters::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::ChaptersOrPages.def()
+        Relation::Chapters.def()
     }
 }
 

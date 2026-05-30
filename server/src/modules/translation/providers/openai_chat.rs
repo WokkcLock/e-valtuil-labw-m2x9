@@ -3,8 +3,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::error::AppError;
 use super::{ProviderRequest, ProviderResponse, TranslateProvider};
+use crate::error::AppError;
 
 #[derive(Debug, Clone)]
 pub struct OpenAIChatProvider {
@@ -54,14 +54,17 @@ struct ChatChoice {
 
 #[async_trait]
 impl TranslateProvider for OpenAIChatProvider {
-    async fn translate(&self, request: ProviderRequest) -> crate::error::AppResult<ProviderResponse> {
+    async fn translate(
+        &self,
+        request: ProviderRequest,
+    ) -> crate::error::AppResult<ProviderResponse> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
 
         tracing::debug!(
             url = %url,
             model = %request.model,
             direction = %request.direction,
-            source_chars = request.source_text.len(),
+            source_chars = request.source_text.chars().count(),
             extra_params = %request.extra_params,
             system_prompt_len = request.system_prompt.len(),
             glossary_len = request.glossary_text.len(),
@@ -69,12 +72,10 @@ impl TranslateProvider for OpenAIChatProvider {
             "LLM translate request",
         );
 
-        let mut messages = vec![
-            ChatMessage {
-                role: "system".into(),
-                content: request.system_prompt,
-            },
-        ];
+        let mut messages = vec![ChatMessage {
+            role: "system".into(),
+            content: request.system_prompt,
+        }];
 
         if !request.glossary_text.is_empty() {
             messages.push(ChatMessage {
@@ -132,15 +133,25 @@ impl TranslateProvider for OpenAIChatProvider {
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             tracing::error!(status = %status, body = %body, "OpenAI API error response");
-            return Err(AppError::Internal(anyhow::anyhow!("OpenAI API error {}: {}", status, body)));
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "OpenAI API error {}: {}",
+                status,
+                body
+            )));
         }
 
-        let resp_body = resp.text().await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to read OpenAI response: {}", e)))?;
+        let resp_body = resp.text().await.map_err(|e| {
+            AppError::Internal(anyhow::anyhow!("failed to read OpenAI response: {}", e))
+        })?;
         tracing::debug!(body = %resp_body, "LLM response body");
 
-        let chat_resp: ChatResponse = serde_json::from_str(&resp_body)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to parse OpenAI response: {} | body: {}", e, &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))])))?;
+        let chat_resp: ChatResponse = serde_json::from_str(&resp_body).map_err(|e| {
+            AppError::Internal(anyhow::anyhow!(
+                "failed to parse OpenAI response: {} | body: {}",
+                e,
+                &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))]
+            ))
+        })?;
 
         let translated_text = chat_resp
             .choices
@@ -149,7 +160,7 @@ impl TranslateProvider for OpenAIChatProvider {
             .unwrap_or_default();
 
         tracing::debug!(
-            result_chars = translated_text.len(),
+            result_chars = translated_text.chars().count(),
             "LLM translate response",
         );
 

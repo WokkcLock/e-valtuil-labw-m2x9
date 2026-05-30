@@ -1,24 +1,24 @@
+use crate::modules::auth::routes::auth_routes;
+use crate::modules::novel::routes::novel_routes;
+use crate::modules::reader::routes::reader_routes;
+use crate::modules::translation::routes::translation_routes;
+use crate::state::AppState;
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, StatusCode, header};
 use axum::http::header::HeaderName;
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tower::ServiceBuilder;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
-use crate::state::AppState;
-use crate::modules::auth::routes::auth_routes;
-use crate::modules::novel::routes::novel_routes;
-use crate::modules::reader::routes::reader_routes;
-use crate::modules::translation::routes::translation_routes;
 
 mod health {
-    use axum::extract::State;
-    use axum::response::Response;
     use crate::error::ApiResponse;
     use crate::state::AppState;
+    use axum::extract::State;
+    use axum::response::Response;
     use serde_json::json;
 
     pub async fn health_check(State(_state): State<AppState>) -> Response {
@@ -67,9 +67,11 @@ pub fn build_router(state: AppState) -> Router {
                 HeaderName::from_static("x-requested-with"),
             ])
     } else {
-        let origin: axum::http::HeaderValue =
-            state.config.app_base_url.parse()
-                .expect("APP_BASE_URL must be a valid URL for CORS");
+        let origin: axum::http::HeaderValue = state
+            .config
+            .app_base_url
+            .parse()
+            .expect("APP_BASE_URL must be a valid URL for CORS");
         CorsLayer::new()
             .allow_origin(origin)
             .allow_methods([
@@ -104,7 +106,14 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     router
-        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::middleware::rate_limit::rate_limit_middleware))
-        .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()).layer(cors))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::rate_limit::rate_limit_middleware,
+        ))
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_http())
+                .layer(cors),
+        )
         .with_state(state)
 }

@@ -178,7 +178,7 @@ elab-rs/
 - `version` (INTEGER)
 - `updated_at` (INTEGER)
 
-#### `translation_segments`
+#### `translation_results`
 - `id` (TEXT, pk)
 - `user_id` (TEXT)
 - `novel_id` (TEXT)
@@ -200,20 +200,22 @@ elab-rs/
 - `id` (TEXT, pk)
 - `user_id` (TEXT)
 - `novel_id` (TEXT)
-- `start_idx` (INTEGER)
-- `end_idx` (INTEGER)
-- `batch_chars` (INTEGER)
-- `concurrency` (INTEGER)
-- `status` (TEXT: `queued|running|done|failed|cancelled`)
-- `progress` (REAL)
-- `error_message` (TEXT, nullable)
+- `status` (TEXT: `queued|running|retrying|done|failed|cancelled`)
+- `retry_count` (INTEGER)
+- `max_retries` (INTEGER)
+- `last_error_message` (TEXT, nullable)
+- `job_kind` (TEXT: `prefetch_chapters|retranslate_sections`)
+- `workset_json` (TEXT, JSON 字符串数组，当前 attempt 待处理目标集)
+- `attempt_total` (INTEGER)
+- `attempt_done` (INTEGER)
+- `last_error_code` (TEXT, nullable, 结构化错误码)
 - `created_at` (INTEGER)
 - `updated_at` (INTEGER)
 
 ### 4.2 关键索引
 - `novels(user_id, created_at desc)`
 - `chapters_or_pages(novel_id, idx)`
-- `translation_segments(cache_key)` unique
+- `translation_results(cache_key)` unique
 - `translation_jobs(user_id, status, created_at desc)`
 - `email_verification_codes(email, purpose, created_at desc)`
 
@@ -372,7 +374,7 @@ translate(request: TranslationRequest) -> TranslationResponse
 
 ### 6.5 失败与重试
 - 网络/限流错误：指数退避，最多 3 次。
-- 业务错误：直接失败，写 `translation_jobs.error_message`。
+- 业务错误：直接失败，写 `translation_jobs.last_error_message` 和 `last_error_code`。
 - 超时：单段超时可配置（默认 20s）。
 
 ---
@@ -381,7 +383,7 @@ translate(request: TranslationRequest) -> TranslationResponse
 
 ### 7.1 双层缓存
 - L1：进程内内存缓存（LRU + TTL），命中优先返回。
-- L2：SQLite 持久缓存（`translation_segments`），跨重启可复用。
+- L2：SQLite 持久缓存（`translation_results`），跨重启可复用。
 
 ### 7.2 缓存键
 缓存键组成：
@@ -397,11 +399,10 @@ book/chapter/range + source_text_hash + model + prompt_version + glossary_versio
 4. 成功写 L2，再回填 L1。
 
 ### 7.4 预翻译机制
-- 触发时机：用户阅读当前段后，异步预取后续 N 段。
-- 配置项：
-  - `PREFETCH_SEGMENTS_AHEAD`（默认 3）
-  - `PREFETCH_BATCH_CHARS`（默认 1200）
-  - `PREFETCH_CONCURRENCY`（默认 2）
+- 触发时机：用户阅读当前段后，异步预取后续 N 章。
+- 配置项（TOML）：
+  - `prefetch_window_size`（默认 3）
+  - `prefetch_concurrency`（默认 2）
 - 任务进入 `translation_jobs`，前端轮询进度。
 
 ### 7.5 防缓存击穿

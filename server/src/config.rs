@@ -34,10 +34,9 @@ pub struct Config {
     pub cache_l1_capacity: usize,
     pub cache_l1_ttl_seconds: u64,
     pub cache_l1_enabled: bool,
-    pub section_split_chars: i32,
+    pub section_split_target_scalar_count: i32,
     pub prefetch_window_size: i32,
     pub prefetch_segments_ahead: i32,
-    pub prefetch_batch_chars: i32,
     pub prefetch_concurrency: i32,
     pub upload_max_mb: u64,
     pub rate_limit_login_per_min: u32,
@@ -188,10 +187,9 @@ impl Config {
             cache_l1_capacity: raw.cache_l1_capacity,
             cache_l1_ttl_seconds: raw.cache_l1_ttl_seconds,
             cache_l1_enabled: raw.cache_l1_enabled,
-            section_split_chars: raw.section_split_chars,
+            section_split_target_scalar_count: raw.section_split_target_scalar_count,
             prefetch_window_size: raw.prefetch_window_size,
             prefetch_segments_ahead: raw.prefetch_segments_ahead,
-            prefetch_batch_chars: raw.prefetch_batch_chars,
             prefetch_concurrency: raw.prefetch_concurrency,
             upload_max_mb: raw.upload_max_mb,
             rate_limit_login_per_min: raw.rate_limit_login_per_min,
@@ -229,7 +227,9 @@ impl Config {
     }
 
     pub fn smtp_configured(&self) -> bool {
-        !self.smtp_host.is_empty() && !self.smtp_username.is_empty() && !self.smtp_password.is_empty()
+        !self.smtp_host.is_empty()
+            && !self.smtp_username.is_empty()
+            && !self.smtp_password.is_empty()
     }
 
     fn default_locations() -> Vec<PathBuf> {
@@ -292,14 +292,12 @@ struct RawConfig {
     cache_l1_ttl_seconds: u64,
     #[serde(default = "default_true")]
     cache_l1_enabled: bool,
-    #[serde(default = "default_section_split_chars")]
-    section_split_chars: i32,
+    #[serde(default = "default_section_split_target_scalar_count")]
+    section_split_target_scalar_count: i32,
     #[serde(default = "default_prefetch_window_size")]
     prefetch_window_size: i32,
     #[serde(default = "default_prefetch_segments_ahead")]
     prefetch_segments_ahead: i32,
-    #[serde(default = "default_prefetch_batch_chars")]
-    prefetch_batch_chars: i32,
     #[serde(default = "default_prefetch_concurrency")]
     prefetch_concurrency: i32,
     #[serde(default = "default_upload_max_mb")]
@@ -364,36 +362,99 @@ struct RawModelConfig {
     extra_params: Option<toml::Value>,
 }
 
-fn default_log_level() -> String { "info".into() }
-fn default_app_host() -> String { "0.0.0.0".into() }
-fn default_app_port() -> u16 { 8080 }
-fn default_app_base_url() -> String { "http://localhost:8080".into() }
-fn default_database_url() -> String { "sqlite:./data/app.db?mode=rwc".into() }
-fn default_upload_dir() -> String { "./data/uploads".into() }
-fn default_cover_dir() -> String { "./data/covers".into() }
-fn default_session_secret() -> String { "replace-me-with-a-secure-random-string".into() }
-fn default_session_ttl_seconds() -> i64 { 2_592_000 }
-fn default_auth_verify_code_ttl_seconds() -> i64 { 600 }
-fn default_auth_verify_code_resend_cooldown_seconds() -> i64 { 60 }
-fn default_auth_verify_code_max_attempts() -> i32 { 5 }
-fn default_smtp_port() -> u16 { 587 }
-fn default_cache_l1_capacity() -> usize { 2000 }
-fn default_cache_l1_ttl_seconds() -> u64 { 86400 }
-fn default_section_split_chars() -> i32 { 1200 }
-fn default_prefetch_window_size() -> i32 { 3 }
-fn default_prefetch_segments_ahead() -> i32 { 3 }
-fn default_prefetch_batch_chars() -> i32 { 1200 }
-fn default_prefetch_concurrency() -> i32 { 2 }
-fn default_upload_max_mb() -> u64 { 50 }
-fn default_rate_limit_login_per_min() -> u32 { 10 }
-fn default_rate_limit_upload_per_min() -> u32 { 20 }
-fn default_rate_limit_translate_per_min() -> u32 { 60 }
-fn default_translation_target_language() -> String { "Chinese Simplified".into() }
-fn default_llm_rate_limit_per_min() -> u32 { 60 }
-fn default_llm_rate_limit_burst() -> u32 { 10 }
-fn default_llm_max_concurrency() -> u32 { 2 }
-fn default_llm_active_provider() -> String { "default".into() }
-fn default_openai_timeout_seconds() -> u64 { 20 }
-fn default_temperature() -> f32 { 0.3 }
-fn default_true() -> bool { true }
-fn default_false() -> bool { false }
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_app_host() -> String {
+    "0.0.0.0".into()
+}
+fn default_app_port() -> u16 {
+    8080
+}
+fn default_app_base_url() -> String {
+    "http://localhost:8080".into()
+}
+fn default_database_url() -> String {
+    "sqlite:./data/app.db?mode=rwc".into()
+}
+fn default_upload_dir() -> String {
+    "./data/uploads".into()
+}
+fn default_cover_dir() -> String {
+    "./data/covers".into()
+}
+fn default_session_secret() -> String {
+    "replace-me-with-a-secure-random-string".into()
+}
+fn default_session_ttl_seconds() -> i64 {
+    2_592_000
+}
+fn default_auth_verify_code_ttl_seconds() -> i64 {
+    600
+}
+fn default_auth_verify_code_resend_cooldown_seconds() -> i64 {
+    60
+}
+fn default_auth_verify_code_max_attempts() -> i32 {
+    5
+}
+fn default_smtp_port() -> u16 {
+    587
+}
+fn default_cache_l1_capacity() -> usize {
+    2000
+}
+fn default_cache_l1_ttl_seconds() -> u64 {
+    86400
+}
+fn default_section_split_target_scalar_count() -> i32 {
+    1200
+}
+fn default_prefetch_window_size() -> i32 {
+    3
+}
+fn default_prefetch_segments_ahead() -> i32 {
+    3
+}
+fn default_prefetch_concurrency() -> i32 {
+    2
+}
+fn default_upload_max_mb() -> u64 {
+    50
+}
+fn default_rate_limit_login_per_min() -> u32 {
+    10
+}
+fn default_rate_limit_upload_per_min() -> u32 {
+    20
+}
+fn default_rate_limit_translate_per_min() -> u32 {
+    60
+}
+fn default_translation_target_language() -> String {
+    "Chinese Simplified".into()
+}
+fn default_llm_rate_limit_per_min() -> u32 {
+    60
+}
+fn default_llm_rate_limit_burst() -> u32 {
+    10
+}
+fn default_llm_max_concurrency() -> u32 {
+    2
+}
+fn default_llm_active_provider() -> String {
+    "default".into()
+}
+fn default_openai_timeout_seconds() -> u64 {
+    20
+}
+fn default_temperature() -> f32 {
+    0.3
+}
+fn default_true() -> bool {
+    true
+}
+fn default_false() -> bool {
+    false
+}

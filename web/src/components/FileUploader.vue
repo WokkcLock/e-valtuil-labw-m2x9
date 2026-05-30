@@ -3,7 +3,7 @@
     <input
       ref="fileInput"
       type="file"
-      accept=".epub,.pdf"
+      accept=".epub"
       style="display: none"
       @change="handleFileSelect"
     />

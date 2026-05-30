@@ -7,13 +7,13 @@
     <ul class="toc-list">
       <li
         v-for="item in toc"
-        :key="item.idx"
+        :key="item.novel_index"
         class="toc-item"
-        :class="{ active: item.idx === currentIdx }"
-        @click="$emit('select', item.idx)"
+        :class="{ active: item.novel_index === currentIdx }"
+        @click="$emit('select', item.novel_index)"
       >
-        <span class="toc-idx">{{ item.idx + 1 }}</span>
-        <span class="toc-title">{{ item.title || `Chapter ${item.idx + 1}` }}</span>
+        <span class="toc-idx">{{ item.novel_index + 1 }}</span>
+        <span class="toc-title">{{ item.title || `Chapter ${item.novel_index + 1}` }}</span>
       </li>
     </ul>
   </aside>

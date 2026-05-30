@@ -1,16 +1,16 @@
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "chapters_or_pages")]
+#[sea_orm(table_name = "chapters")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
     pub novel_id: String,
-    pub idx: i64,
+    pub novel_index: i64,
     pub title: Option<String>,
     pub source_text: String,
     pub source_text_hash: String,
-    pub char_count: i64,
+    pub source_text_scalar_count: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

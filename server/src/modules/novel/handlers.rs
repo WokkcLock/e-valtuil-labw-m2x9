@@ -1,13 +1,16 @@
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::audit::{log_audit, AuditEntry};
+use crate::audit::{AuditEntry, log_audit};
 use crate::entities;
-use crate::error::{AppError, AppResult, ApiResponse};
+use crate::error::{ApiResponse, AppError, AppResult};
 use crate::modules::auth::middleware::AuthUser;
 use crate::modules::translation::splitter::split_by_sentences;
 use crate::state::AppState;
@@ -23,13 +26,13 @@ pub struct ListNovelsQuery {
     pub per_page: Option<i64>,
 }
 
-/// 上传小说文件（EPUB/PDF）并解析入库。
+/// 上传小说文件（EPUB）并解析入库。
 ///
 /// 处理流程：
 /// 1. 从 multipart 表单中提取 `file` 字段，校验扩展名和文件大小
 /// 2. 将原始文件持久化到用户专属目录
 /// 3. 调用解析器提取标题、作者、封面和章节内容
-/// 4. 写入 `novels` 表及对应的 `chapters_or_pages` 记录
+/// 4. 写入 `novels` 表及对应的 `chapters` 记录
 /// 5. 记录审计日志
 pub async fn upload_novel(
     State(state): State<AppState>,
@@ -40,18 +43,23 @@ pub async fn upload_novel(
     // 从 multipart 中提取 file 字段
     let mut uploaded_file: Option<(String, String, Vec<u8>)> = None;
 
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
-        AppError::BadRequest(format!("multipart error: {}", e))
-    })? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("multipart error: {}", e)))?
+    {
+        // multipart key
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             let filename = field.file_name().unwrap_or("unknown").to_string();
 
             if !storage::is_allowed_extension(&filename) {
-                return Err(AppError::BadRequest("only epub and pdf files are allowed".into()));
+                return Err(AppError::BadRequest("only epub files are allowed".into()));
             }
 
-            let data = field.bytes().await
+            let data = field
+                .bytes()
+                .await
                 .map_err(|e| AppError::BadRequest(format!("failed to read file: {}", e)))?;
 
             let max_bytes = state.config.upload_max_mb * 1024 * 1024;
@@ -70,11 +78,8 @@ pub async fn upload_novel(
 
     // 将原始文件保存到磁盘
     storage::ensure_user_dir(&state.config.upload_dir, &auth_user.user.id)?;
-    let storage_path = storage::generate_storage_path(
-        &state.config.upload_dir,
-        &auth_user.user.id,
-        &extension,
-    );
+    let storage_path =
+        storage::generate_storage_path(&state.config.upload_dir, &auth_user.user.id, &extension);
 
     std::fs::write(&storage_path, &file_data)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to write file: {}", e)))?;
@@ -114,10 +119,10 @@ pub async fn upload_novel(
     };
     novel_model.insert(&state.db).await?;
 
-    // 逐章写入 chapters_or_pages 表，同时计算原文哈希用于变更检测
+    // 逐章写入 chapters 表，同时计算原文哈希用于变更检测
     let mut chapter_ids: Vec<String> = Vec::new();
     for (i, chapter) in parse_result.chapters.iter().enumerate() {
-        let chapter_id = format!("cp_{}", Uuid::now_v7());
+        let chapter_id = format!("ch_{}", Uuid::now_v7());
         chapter_ids.push(chapter_id.clone());
         let source_text_hash = {
             use sha2::{Digest, Sha256};
@@ -126,35 +131,35 @@ pub async fn upload_novel(
             hex::encode(hasher.finalize())
         };
 
-        let ch = entities::chapters_or_pages::ActiveModel {
+        let ch = entities::chapters::ActiveModel {
             id: Set(chapter_id),
             novel_id: Set(novel_id.clone()),
-            idx: Set(i as i64),
+            novel_index: Set(i as i64),
             title: Set(chapter.title.clone()),
             source_text: Set(chapter.source_text.clone()),
             source_text_hash: Set(source_text_hash),
-            char_count: Set(chapter.source_text.len() as i64),
+            source_text_scalar_count: Set(chapter.source_text.chars().count() as i64),
         };
         ch.insert(&state.db).await?;
     }
 
-    // Create sections for each chapter
-    let section_target = state.config.section_split_chars as usize;
+    // Create chapter sections for each chapter
+    let section_target_scalar_count = state.config.section_split_target_scalar_count as usize;
     for (i, chapter) in parse_result.chapters.iter().enumerate() {
         let chapter_id = &chapter_ids[i];
-        let splits = split_by_sentences(&chapter.source_text, section_target);
+        let splits = split_by_sentences(&chapter.source_text, section_target_scalar_count);
 
         for (j, split) in splits.into_iter().enumerate() {
-            let section = entities::sections::ActiveModel {
+            let split_scalar_count = split.source_text.chars().count() as i64;
+            let section = entities::chapter_sections::ActiveModel {
                 id: Set(format!("s_{}", Uuid::now_v7())),
                 chapter_id: Set(chapter_id.clone()),
                 novel_id: Set(novel_id.clone()),
-                idx: Set(j as i64),
-                source_start: Set(split.source_start as i64),
-                source_end: Set(split.source_end as i64),
+                chapter_index: Set(j as i64),
+                source_text_scalar_start: Set(split.source_text_scalar_start as i64),
+                source_text_scalar_end: Set(split.source_text_scalar_end as i64),
                 source_text: Set(split.source_text),
-                char_count: Set((split.source_end - split.source_start) as i64),
-                parent_id: Set(None),
+                source_text_scalar_count: Set(split_scalar_count),
                 status: Set("active".to_string()),
                 created_at: Set(now),
             };
@@ -162,24 +167,26 @@ pub async fn upload_novel(
         }
     }
 
-    // Auto-queue translation for chapter 1 (idx 0)
+    // Auto-queue translation for chapter 1
     if !chapter_ids.is_empty() {
+        let first_chapter_id = chapter_ids[0].clone();
+        let target_ids = vec![first_chapter_id];
         let job_id = format!("tj_{}", Uuid::now_v7());
         let job = entities::translation_jobs::ActiveModel {
             id: Set(job_id),
             user_id: Set(auth_user.user.id.clone()),
             novel_id: Set(novel_id.clone()),
-            start_idx: Set(0),
-            end_idx: Set(0),
-            batch_chars: Set(state.config.section_split_chars as i64),
-            concurrency: Set(state.config.prefetch_concurrency as i64),
             status: Set("queued".to_string()),
-            progress: Set(0.0),
             retry_count: Set(0),
             max_retries: Set(3),
-            error_message: Set(None),
+            last_error_message: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
+            job_kind: Set("prefetch_chapters".to_string()),
+            workset_json: Set(serde_json::to_string(&target_ids).unwrap()),
+            attempt_total: Set(1),
+            attempt_done: Set(0),
+            last_error_code: Set(None),
         };
         job.insert(&state.db).await?;
     }
@@ -201,9 +208,15 @@ pub async fn upload_novel(
                 model_cfg.temperature,
                 &model_cfg.extra_params,
                 Some(&limiter),
-            ).await {
-                Ok(lang) => tracing::info!(novel = %novel_id, source_language = %lang, "language detection completed"),
-                Err(e) => tracing::warn!(novel = %novel_id, error = ?e, "language detection failed"),
+            )
+            .await
+            {
+                Ok(lang) => {
+                    tracing::info!(novel = %novel_id, source_language = %lang, "language detection completed")
+                }
+                Err(e) => {
+                    tracing::warn!(novel = %novel_id, error = ?e, "language detection failed")
+                }
             }
         });
     }
@@ -294,9 +307,9 @@ pub async fn delete_novel(
 
     // Business-layer cascade: delete all dependent records before the novel itself.
 
-    // Delete translation_segments by novel_id
-    entities::translation_segments::Entity::delete_many()
-        .filter(entities::translation_segments::Column::NovelId.eq(&novel_id))
+    // Delete translation_results by novel_id
+    entities::translation_results::Entity::delete_many()
+        .filter(entities::translation_results::Column::NovelId.eq(&novel_id))
         .exec(&state.db)
         .await?;
 
@@ -313,8 +326,8 @@ pub async fn delete_novel(
         .await?;
 
     // Get chapter IDs, then delete sections by chapter_id
-    let chapter_ids: Vec<String> = entities::chapters_or_pages::Entity::find()
-        .filter(entities::chapters_or_pages::Column::NovelId.eq(&novel_id))
+    let chapter_ids: Vec<String> = entities::chapters::Entity::find()
+        .filter(entities::chapters::Column::NovelId.eq(&novel_id))
         .all(&state.db)
         .await?
         .iter()
@@ -322,15 +335,15 @@ pub async fn delete_novel(
         .collect();
 
     if !chapter_ids.is_empty() {
-        entities::sections::Entity::delete_many()
-            .filter(entities::sections::Column::ChapterId.is_in(chapter_ids))
+        entities::chapter_sections::Entity::delete_many()
+            .filter(entities::chapter_sections::Column::ChapterId.is_in(chapter_ids))
             .exec(&state.db)
             .await?;
     }
 
-    // Delete chapters_or_pages by novel_id
-    entities::chapters_or_pages::Entity::delete_many()
-        .filter(entities::chapters_or_pages::Column::NovelId.eq(&novel_id))
+    // Delete chapters by novel_id
+    entities::chapters::Entity::delete_many()
+        .filter(entities::chapters::Column::NovelId.eq(&novel_id))
         .exec(&state.db)
         .await?;
 
@@ -341,7 +354,10 @@ pub async fn delete_novel(
         .await?;
 
     // Invalidate translation cache for this novel
-    state.translation_cache.invalidate_by_novel(&novel_id).await?;
+    state
+        .translation_cache
+        .invalidate_by_novel(&novel_id)
+        .await?;
 
     entities::novels::Entity::delete_by_id(&novel_id)
         .exec(&state.db)
@@ -376,7 +392,6 @@ pub async fn download_novel(
 
     let content_type = match novel.format.as_str() {
         "epub" => "application/epub+zip",
-        "pdf" => "application/pdf",
         _ => "application/octet-stream",
     };
 
@@ -384,7 +399,10 @@ pub async fn download_novel(
     let response = axum::response::Response::builder()
         .status(200)
         .header("Content-Type", content_type)
-        .header("Content-Disposition", format!("attachment; filename=\"{}\"", novel.source_filename))
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{}\"", novel.source_filename),
+        )
         .body(body)
         .unwrap();
 
@@ -398,7 +416,9 @@ pub async fn get_cover(
 ) -> AppResult<Response> {
     let novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
 
-    let cover_path = novel.cover_path.ok_or_else(|| AppError::NotFound("no_cover".into()))?;
+    let cover_path = novel
+        .cover_path
+        .ok_or_else(|| AppError::NotFound("no_cover".into()))?;
 
     let data = std::fs::read(&cover_path)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to read cover: {}", e)))?;
@@ -432,8 +452,14 @@ pub async fn move_to_folder(
 
     let now = chrono::Utc::now().timestamp();
     entities::novels::Entity::update_many()
-        .col_expr(entities::novels::Column::FolderId, sea_orm::sea_query::Expr::value(req.folder_id.clone()))
-        .col_expr(entities::novels::Column::UpdatedAt, sea_orm::sea_query::Expr::value(now))
+        .col_expr(
+            entities::novels::Column::FolderId,
+            sea_orm::sea_query::Expr::value(req.folder_id.clone()),
+        )
+        .col_expr(
+            entities::novels::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(now),
+        )
         .filter(entities::novels::Column::Id.eq(&novel_id))
         .exec(&state.db)
         .await?;
@@ -504,8 +530,14 @@ pub async fn delete_folder(
     // Business-layer cascade: set novels.folder_id = NULL for novels in this folder
     let now = chrono::Utc::now().timestamp();
     entities::novels::Entity::update_many()
-        .col_expr(entities::novels::Column::FolderId, sea_orm::sea_query::Expr::value(None::<String>))
-        .col_expr(entities::novels::Column::UpdatedAt, sea_orm::sea_query::Expr::value(now))
+        .col_expr(
+            entities::novels::Column::FolderId,
+            sea_orm::sea_query::Expr::value(None::<String>),
+        )
+        .col_expr(
+            entities::novels::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(now),
+        )
         .filter(entities::novels::Column::FolderId.eq(&folder_id))
         .exec(&state.db)
         .await?;

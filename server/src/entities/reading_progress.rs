@@ -7,8 +7,8 @@ pub struct Model {
     pub id: String,
     pub user_id: String,
     pub novel_id: String,
-    pub chapter_or_page_idx: i64,
-    pub offset_in_segment: i64,
+    pub chapter_idx: i64,
+    pub scroll_y: i64,
     pub updated_at: i64,
 }
 

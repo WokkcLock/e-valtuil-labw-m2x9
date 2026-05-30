@@ -4,20 +4,20 @@ use elab_server::state::AppState;
 #[allow(unused_imports)]
 use elab_server::modules;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() > 1 && args[1] == "admin" {
-        run_admin_cli(&args).await;
+        // Admin CLI doesn't need tokio runtime for tracing init
+        let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+        rt.block_on(run_admin_cli(&args));
         return;
     }
 
     // Load config file first (backend-config.toml)
-    let cfg = elab_server::config::Config::load()
-        .expect("failed to load backend config");
+    let cfg = elab_server::config::Config::load().expect("failed to load backend config");
 
-    // Init tracing
+    // Init tracing — must be before tokio::runtime to get local UTC offset
     // LOG_LEVEL values: trace, debug, info, warn, error
     // - trace: full request/response body (verbose)
     // - debug: request summary (url, model, direction, char counts, status)
@@ -30,6 +30,10 @@ async fn main() {
         tracing_subscriber::EnvFilter::new(format!("elab_server={log_level},tower_http=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
+        .with_timer(
+            tracing_subscriber::fmt::time::OffsetTime::local_rfc_3339()
+                .expect("could not get local utc offset"),
+        )
         .init();
     tracing::info!(
         log_level = %log_level,
@@ -37,16 +41,28 @@ async fn main() {
     );
     tracing::info!("config loaded");
     tracing::info!("  host={}, port={}", cfg.app_host, cfg.app_port);
-    tracing::info!("  base_url={}, cors_any={}", cfg.app_base_url, cfg.app_cors_allow_any);
+    tracing::info!(
+        "  base_url={}, cors_any={}",
+        cfg.app_base_url,
+        cfg.app_cors_allow_any
+    );
     tracing::info!("  db={}", cfg.database_url);
-    tracing::info!("  upload_dir={}, cover_dir={}", cfg.upload_dir, cfg.cover_dir);
+    tracing::info!(
+        "  upload_dir={}, cover_dir={}",
+        cfg.upload_dir,
+        cfg.cover_dir
+    );
     tracing::info!(
         "  llm_provider={}, model={}",
         cfg.llm_active_provider,
         cfg.active_provider().default_model
     );
-    tracing::info!("  cache_l1_enabled={}, section_split_chars={}, prefetch_window={}",
-        cfg.cache_l1_enabled, cfg.section_split_chars, cfg.prefetch_window_size);
+    tracing::info!(
+        "  cache_l1_enabled={}, section_split_target_scalar_count={}, prefetch_window={}",
+        cfg.cache_l1_enabled,
+        cfg.section_split_target_scalar_count,
+        cfg.prefetch_window_size
+    );
 
     tracing::debug!("debug log");
     tracing::trace!("trace log");
@@ -55,50 +71,61 @@ async fn main() {
     std::fs::create_dir_all(&cfg.upload_dir).expect("failed to create upload dir");
     std::fs::create_dir_all(&cfg.cover_dir).expect("failed to create cover dir");
 
-    // Init database
-    let db = elab_server::db::init_db(&cfg.database_url)
-        .await
-        .expect("failed to initialize database");
+    // Init tokio runtime after tracing (local_rfc_3339 needs single-threaded context)
+    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    rt.block_on(async move {
+        // Init database
+        let db = elab_server::db::init_db(&cfg.database_url)
+            .await
+            .expect("failed to initialize database");
 
-    let state = AppState::new(db, cfg.clone());
+        let state = AppState::new(db, cfg.clone());
 
-    // Spawn translation worker
-    {
-        let worker_db = state.db.clone();
-        let worker_cache = (*state.translation_cache).clone();
-        let worker_config = (*state.config).clone();
-        let worker_limiter = state.llm_rate_limiter.clone();
-        let worker_cancel = state.cancel_token.clone();
-        tokio::spawn(async move {
-            crate::modules::translation::jobs::run_worker(worker_db, worker_cache, worker_config, worker_limiter, worker_cancel).await;
-        });
-    }
+        // Spawn translation worker
+        {
+            let worker_db = state.db.clone();
+            let worker_cache = (*state.translation_cache).clone();
+            let worker_config = (*state.config).clone();
+            let worker_limiter = state.llm_rate_limiter.clone();
+            let worker_cancel = state.cancel_token.clone();
+            tokio::spawn(async move {
+                crate::modules::translation::jobs::run_worker(
+                    worker_db,
+                    worker_cache,
+                    worker_config,
+                    worker_limiter,
+                    worker_cancel,
+                )
+                .await;
+            });
+        }
 
-    // Build router
-    let router = elab_server::app::build_router(state.clone());
+        // Build router
+        let router = elab_server::app::build_router(state.clone());
 
-    // Graceful shutdown on Ctrl+C
-    {
-        let ctrl_cancel = state.cancel_token.clone();
-        tokio::spawn(async move {
-            tokio::signal::ctrl_c().await.ok();
-            tracing::info!("received shutdown signal");
-            ctrl_cancel.cancel();
-        });
-    }
+        // Graceful shutdown on Ctrl+C
+        {
+            let ctrl_cancel = state.cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::signal::ctrl_c().await.ok();
+                tracing::info!("received shutdown signal");
+                ctrl_cancel.cancel();
+            });
+        }
 
-    // Start server
-    let addr = format!("{}:{}", cfg.app_host, cfg.app_port);
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    tracing::info!("server listening on {}", addr);
+        // Start server
+        let addr = format!("{}:{}", cfg.app_host, cfg.app_port);
+        let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+        tracing::info!("server listening on {}", addr);
 
-    let shutdown_token = state.cancel_token.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown_token.cancelled().await;
-        })
-        .await
-        .unwrap();
+        let shutdown_token = state.cancel_token.clone();
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                shutdown_token.cancelled().await;
+            })
+            .await
+            .unwrap();
+    });
 }
 
 async fn run_admin_cli(args: &[String]) {
@@ -112,7 +139,9 @@ async fn run_admin_cli(args: &[String]) {
     match args[2].as_str() {
         "user" => {
             if args.len() < 4 || args[3] != "create" {
-                eprintln!("Usage: elab-server admin user create --email <email> --password <password>");
+                eprintln!(
+                    "Usage: elab-server admin user create --email <email> --password <password>"
+                );
                 std::process::exit(1);
             }
 
@@ -142,8 +171,7 @@ async fn run_admin_cli(args: &[String]) {
                 std::process::exit(1);
             }
 
-            let cfg = elab_server::config::Config::load()
-                .expect("failed to load backend config");
+            let cfg = elab_server::config::Config::load().expect("failed to load backend config");
             let db = elab_server::db::init_db(&cfg.database_url)
                 .await
                 .expect("failed to initialize database");

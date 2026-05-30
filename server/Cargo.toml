@@ -30,7 +30,8 @@ rand = "0.9"
 # Utils
 uuid = { version = "1", features = ["v7", "serde"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "time", "local-time"] }
+time = { version = "0.3", features = ["local-offset"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
 hex = "0.4"
@@ -39,7 +40,6 @@ futures = "0.3"
 # File parsing
 epub = "2"
 html2text = "0.14"
-pdf-extract = "0.7"
 
 # HTTP client (for translation API)
 reqwest = { version = "0.12", features = ["json"] }

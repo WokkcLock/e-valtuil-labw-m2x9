@@ -13,9 +13,7 @@ pub async fn init_db(database_url: &str) -> Result<DatabaseConnection, sqlx::Err
         .connect_with(options)
         .await?;
 
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
 
     let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
 

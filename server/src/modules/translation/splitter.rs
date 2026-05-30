@@ -1,187 +1,96 @@
 /// Result of splitting text into a section
 #[derive(Debug, Clone)]
 pub struct SplitSection {
-    pub source_start: usize,
-    pub source_end: usize,
+    /// Unicode scalar start offset in chapter text
+    pub source_text_scalar_start: usize,
+    /// Unicode scalar end offset in chapter text
+    pub source_text_scalar_end: usize,
     pub source_text: String,
 }
 
-/// Split text into sections at sentence boundaries.
-/// `target_chars` is the target character count (not bytes).
-/// Split points only occur at sentence-ending characters.
-pub fn split_by_sentences(text: &str, target_chars: usize) -> Vec<SplitSection> {
-    if text.is_empty() || target_chars == 0 {
+pub fn count_unicode_scalars(text: &str) -> usize {
+    text.chars().count()
+}
+
+pub fn scalar_offset_to_byte_index(text: &str, scalar_offset: usize) -> usize {
+    if scalar_offset == 0 {
+        return 0;
+    }
+
+    let mut seen = 0usize;
+    for (byte_idx, _) in text.char_indices() {
+        if seen == scalar_offset {
+            return byte_idx;
+        }
+        seen += 1;
+    }
+
+    text.len()
+}
+
+pub fn slice_by_scalar_range(text: &str, start_scalar: usize, end_scalar: usize) -> String {
+    let total = count_unicode_scalars(text);
+    let start = start_scalar.min(total);
+    let end = end_scalar.min(total).max(start);
+    let start_byte = scalar_offset_to_byte_index(text, start);
+    let end_byte = scalar_offset_to_byte_index(text, end);
+    text[start_byte..end_byte].to_string()
+}
+
+/// 将文本按句子边界切分为多个段落。
+/// `target_scalar_count` 是目标 Unicode scalar 数量，不是 UTF-8 字节数。
+/// 仅在句末标点处切分，避免切断句子。
+pub fn split_by_sentences(text: &str, target_scalar_count: usize) -> Vec<SplitSection> {
+    let total_scalars = count_unicode_scalars(text);
+    // 空文本或目标为 0 时，整体作为一个段落返回
+    if text.is_empty() || target_scalar_count == 0 {
         return vec![SplitSection {
-            source_start: 0,
-            source_end: text.len(),
+            source_text_scalar_start: 0,
+            source_text_scalar_end: total_scalars,
             source_text: text.to_string(),
         }];
     }
 
+    // 句末标点：中日文和英文的句号、叹号、问号
     let sentence_endings = ['。', '！', '？', '!', '?', '.'];
     let mut sections = Vec::new();
-    let mut section_start = 0usize;
-    let mut current_len = 0usize;
+    let mut section_start_scalar = 0usize; // 当前段落起始 Unicode scalar 偏移
+    let mut section_start_byte = 0usize; // 当前段落起始字节偏移
+    let mut current_scalar_count = 0usize; // 当前段落已累积的 Unicode scalar 数
 
-    for (byte_pos, char) in text.char_indices() {
-        current_len += 1;
+    for (scalar_idx, (byte_pos, ch)) in text.char_indices().enumerate() {
+        current_scalar_count += 1;
+        let end_scalar = scalar_idx + 1;
 
-        if sentence_endings.contains(&char) {
-            let next_pos = byte_pos + char.len_utf8();
-            if current_len >= target_chars || next_pos == text.len() {
-                let segment_text = text[section_start..next_pos].to_string();
+        // 遇到句末标点时判断是否需要切分
+        if sentence_endings.contains(&ch) {
+            let next_bytes_pos = byte_pos + ch.len_utf8();
+            // 已达到目标字符数，或者已到文本末尾 → 在此切分
+            if current_scalar_count >= target_scalar_count || next_bytes_pos == text.len() {
+                let segment_text = text[section_start_byte..next_bytes_pos].to_string();
                 sections.push(SplitSection {
-                    source_start: section_start,
-                    source_end: next_pos,
+                    source_text_scalar_start: section_start_scalar,
+                    source_text_scalar_end: end_scalar,
                     source_text: segment_text,
                 });
-                section_start = next_pos;
-                current_len = 0;
+                section_start_scalar = end_scalar;
+                section_start_byte = next_bytes_pos;
+                current_scalar_count = 0;
             }
         }
     }
 
-    // Remaining text goes into the last section
-    if section_start < text.len() {
-        let segment_text = text[section_start..].to_string();
+    // 剩余文本（末尾没有句末标点的部分）归入最后一个段落
+    if section_start_scalar < total_scalars {
+        let segment_text = text[section_start_byte..].to_string();
         sections.push(SplitSection {
-            source_start: section_start,
-            source_end: text.len(),
+            source_text_scalar_start: section_start_scalar,
+            source_text_scalar_end: total_scalars,
             source_text: segment_text,
         });
     }
 
     sections
-}
-
-/// Find indices of all active sections that overlap with selection [sel_start, sel_end).
-/// `sections` must be sorted by source_start ascending.
-pub fn find_overlapping_sections(
-    sections: &[(usize, usize)], // (source_start, source_end)
-    sel_start: usize,
-    sel_end: usize,
-) -> Vec<usize> {
-    sections
-        .iter()
-        .enumerate()
-        .filter(|&(_, &(start, end))| start < sel_end && end > sel_start)
-        .map(|(i, _)| i)
-        .collect()
-}
-
-/// Result of planning a split
-#[derive(Debug, Clone)]
-pub enum SplitPlan {
-    /// Selection within a single section
-    SingleSection {
-        left: Option<SplitSection>,
-        mid: SplitSection,
-        right: Option<SplitSection>,
-    },
-    /// Selection spanning multiple sections
-    MultiSection {
-        first_left: Option<SplitSection>,
-        mid: SplitSection,
-        last_right: Option<SplitSection>,
-        /// Number of fully-covered middle sections
-        full_count: usize,
-    },
-}
-
-/// Plan how to split sections given a text selection.
-/// `sections` must be sorted by source_start ascending, non-overlapping.
-/// `full_text` is the complete chapter source text.
-pub fn plan_split(
-    sections: &[(usize, usize, &str)], // (source_start, source_end, source_text)
-    sel_start: usize,
-    sel_end: usize,
-    full_text: &str,
-) -> SplitPlan {
-    // Snap to valid UTF-8 boundaries
-    let sel_start = full_text.floor_char_boundary(sel_start);
-    let sel_end = full_text.ceil_char_boundary(sel_end.min(full_text.len()));
-
-    let overlapping: Vec<_> = sections
-        .iter()
-        .enumerate()
-        .filter(|&(_, &(start, end, _))| start < sel_end && end > sel_start)
-        .collect();
-
-    if overlapping.len() <= 1 {
-        let &(idx, &(sec_start, sec_end, _)) = overlapping.first().unwrap_or(&(0, &(0, full_text.len(), "")));
-        let _ = idx;
-
-        let left = if sel_start > sec_start {
-            Some(SplitSection {
-                source_start: sec_start,
-                source_end: sel_start,
-                source_text: full_text[sec_start..sel_start].to_string(),
-            })
-        } else {
-            None
-        };
-
-        let mid = SplitSection {
-            source_start: sel_start,
-            source_end: sel_end,
-            source_text: full_text[sel_start..sel_end].to_string(),
-        };
-
-        let right = if sel_end < sec_end {
-            Some(SplitSection {
-                source_start: sel_end,
-                source_end: sec_end,
-                source_text: full_text[sel_end..sec_end].to_string(),
-            })
-        } else {
-            None
-        };
-
-        SplitPlan::SingleSection { left, mid, right }
-    } else {
-        let &(_, &(first_start, first_end, _)) = overlapping.first().unwrap();
-        let &(_, &(last_start, last_end, _)) = overlapping.last().unwrap();
-        let _ = (first_end, last_start);
-
-        let first_left = if sel_start > first_start {
-            Some(SplitSection {
-                source_start: first_start,
-                source_end: sel_start,
-                source_text: full_text[first_start..sel_start].to_string(),
-            })
-        } else {
-            None
-        };
-
-        let mid = SplitSection {
-            source_start: sel_start,
-            source_end: sel_end,
-            source_text: full_text[sel_start..sel_end].to_string(),
-        };
-
-        let last_right = if sel_end < last_end {
-            Some(SplitSection {
-                source_start: sel_end,
-                source_end: last_end,
-                source_text: full_text[sel_end..last_end].to_string(),
-            })
-        } else {
-            None
-        };
-
-        let full_count = if overlapping.len() > 2 {
-            overlapping.len() - 2
-        } else {
-            0
-        };
-
-        SplitPlan::MultiSection {
-            first_left,
-            mid,
-            last_right,
-            full_count,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -196,9 +105,12 @@ mod tests {
         // All sections concatenated should equal the original text
         let joined: String = sections.iter().map(|s| s.source_text.as_str()).collect();
         assert_eq!(joined, text);
-        // Each section's byte offsets should be correct
+        // Each section's char offsets should be correct
         for s in &sections {
-            assert_eq!(s.source_text, text[s.source_start..s.source_end]);
+            assert_eq!(
+                s.source_text,
+                slice_by_scalar_range(text, s.source_text_scalar_start, s.source_text_scalar_end)
+            );
         }
     }
 
@@ -218,16 +130,15 @@ mod tests {
     }
 
     #[test]
-    fn test_find_overlapping() {
-        let sections = vec![(0, 100), (100, 200), (200, 300)];
-        let result = find_overlapping_sections(&sections, 50, 150);
-        assert_eq!(result, vec![0, 1]);
-    }
-
-    #[test]
-    fn test_find_overlapping_single() {
-        let sections = vec![(0, 100), (100, 200)];
-        let result = find_overlapping_sections(&sections, 30, 80);
-        assert_eq!(result, vec![0]);
+    fn test_split_unicode_offsets() {
+        let text = "你a好。b。";
+        let sections = split_by_sentences(text, 3);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].source_text_scalar_start, 0);
+        assert_eq!(sections[0].source_text_scalar_end, 4);
+        assert_eq!(sections[0].source_text, "你a好。");
+        assert_eq!(sections[1].source_text_scalar_start, 4);
+        assert_eq!(sections[1].source_text_scalar_end, 6);
+        assert_eq!(sections[1].source_text, "b。");
     }
 }

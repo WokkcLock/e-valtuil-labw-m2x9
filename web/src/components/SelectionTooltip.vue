@@ -15,32 +15,30 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue'
 
-const props = defineProps<{
-  novelId: string
-  chapterId: string
-  chapterSourceText: string
-}>()
-
 const emit = defineEmits<{
-  retranslateSelection: [start: number, end: number]
+  retranslateSections: [sectionIds: string[]]
 }>()
 
 const visible = ref(false)
 const tooltipTop = ref(0)
 const tooltipLeft = ref(0)
-const selectionStart = ref(0)
-const selectionEnd = ref(0)
+const selectedSectionIds = ref<string[]>([])
+
+function hideTooltip() {
+  visible.value = false
+  selectedSectionIds.value = []
+}
 
 function handleMouseUp() {
   const sel = window.getSelection()
   if (!sel || sel.isCollapsed || !sel.rangeCount) {
-    visible.value = false
+    hideTooltip()
     return
   }
 
   const text = sel.toString().trim()
-  if (text.length < 20) {
-    visible.value = false
+  if (text.length === 0) {
+    hideTooltip()
     return
   }
 
@@ -50,28 +48,22 @@ function handleMouseUp() {
     : range.commonAncestorContainer.parentElement
 
   if (!container) {
-    visible.value = false
+    hideTooltip()
     return
   }
 
   const sectionsContainer = container.closest('.sections-container') as HTMLElement | null
   if (!sectionsContainer) {
-    visible.value = false
+    hideTooltip()
     return
   }
 
-  const charStart = getCharOffset(sectionsContainer, range.startContainer, range.startOffset)
-  const charEnd = getCharOffset(sectionsContainer, range.endContainer, range.endOffset)
-
-  if (charStart < 0 || charEnd < 0) {
-    visible.value = false
+  const sectionIds = getSelectedSectionIds(sectionsContainer, range)
+  if (sectionIds.length === 0) {
+    hideTooltip()
     return
   }
-
-  const textBeforeStart = props.chapterSourceText.slice(0, charStart)
-  const textBeforeEnd = props.chapterSourceText.slice(0, charEnd)
-  selectionStart.value = new TextEncoder().encode(textBeforeStart).length
-  selectionEnd.value = new TextEncoder().encode(textBeforeEnd).length
+  selectedSectionIds.value = sectionIds
 
   const rect = range.getBoundingClientRect()
   tooltipTop.value = rect.top + window.scrollY - 40
@@ -79,30 +71,31 @@ function handleMouseUp() {
   visible.value = true
 }
 
-function getCharOffset(root: HTMLElement, node: Node, offset: number): number {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-  let charCount = 0
-  let current: Node | null
-
-  while ((current = walker.nextNode())) {
-    if (current === node) {
-      return charCount + offset
-    }
-    charCount += (current.textContent?.length ?? 0)
+function getSelectedSectionIds(root: HTMLElement, range: Range): string[] {
+  const blocks = Array.from(
+    root.querySelectorAll<HTMLElement>('.section-block[data-section-id]'),
+  )
+  const ids: string[] = []
+  for (const block of blocks) {
+    if (!range.intersectsNode(block)) continue
+    const id = block.dataset.sectionId
+    if (id) ids.push(id)
   }
-  return -1
+  return ids
 }
 
 function handleRetranslate() {
-  emit('retranslateSelection', selectionStart.value, selectionEnd.value)
-  visible.value = false
+  if (selectedSectionIds.value.length > 0) {
+    emit('retranslateSections', selectedSectionIds.value)
+  }
+  hideTooltip()
   window.getSelection()?.removeAllRanges()
 }
 
 function handleMouseDown(e: MouseEvent) {
   const target = e.target as HTMLElement
   if (!target.closest('.selection-tooltip')) {
-    visible.value = false
+    hideTooltip()
   }
 }
 

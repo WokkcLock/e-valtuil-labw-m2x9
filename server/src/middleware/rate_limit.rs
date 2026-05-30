@@ -152,10 +152,7 @@ pub async fn rate_limit_middleware(
     if let Some(group) = classify_path(&path) {
         let ip = extract_client_ip(req.headers());
 
-        let allowed = state
-            .rate_limiter
-            .check(&ip, group)
-            .await;
+        let allowed = state.rate_limiter.check(&ip, group).await;
 
         if !allowed {
             let body = json!({
@@ -184,7 +181,10 @@ mod tests {
             classify_path("/api/v1/auth/register"),
             Some(RateLimitGroup::Auth)
         );
-        assert_eq!(classify_path("/api/v1/auth/login/"), Some(RateLimitGroup::Auth));
+        assert_eq!(
+            classify_path("/api/v1/auth/login/"),
+            Some(RateLimitGroup::Auth)
+        );
     }
 
     #[test]
@@ -206,7 +206,7 @@ mod tests {
             Some(RateLimitGroup::Translate)
         );
         assert_eq!(
-            classify_path("/api/v1/translation/segments"),
+            classify_path("/api/v1/translation/sections/status"),
             Some(RateLimitGroup::Translate)
         );
     }

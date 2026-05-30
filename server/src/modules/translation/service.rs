@@ -1,12 +1,15 @@
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect,
+};
 use sha2::{Digest, Sha256};
 
-use crate::entities;
-use crate::error::{AppError, AppResult};
 use super::cache::TranslationCache;
 use super::models::*;
 use super::providers::TranslateProvider;
+use crate::entities;
+use crate::error::{AppError, AppResult};
 
 const PROMPT_VERSION: i64 = 2;
 
@@ -38,7 +41,12 @@ impl<'a> TranslationService<'a> {
         cache: &'a TranslationCache,
         provider: &'a dyn TranslateProvider,
     ) -> Self {
-        Self { db, cache, provider, llm_limiter: None }
+        Self {
+            db,
+            cache,
+            provider,
+            llm_limiter: None,
+        }
     }
 
     pub fn with_limiter(mut self, limiter: &'a super::rate_limiter::SharedLlmRateLimiter) -> Self {
@@ -50,7 +58,7 @@ impl<'a> TranslationService<'a> {
     /// Translates a section, with optional cache bypass for retranslate.
     pub async fn translate_section(
         &self,
-        section: &entities::sections::Model,
+        section: &entities::chapter_sections::Model,
         user_id: &str,
         force_refresh: bool,
         model: &str,
@@ -92,8 +100,8 @@ impl<'a> TranslationService<'a> {
         tracing::info!(
             section = %section.id,
             chapter = %section.chapter_id,
-            idx = section.idx,
-            chars = section.source_text.len(),
+            chapter_index = section.chapter_index,
+            source_scalar_count = section.source_text.chars().count(),
             force_refresh,
             "translating section",
         );
@@ -110,7 +118,7 @@ impl<'a> TranslationService<'a> {
             section = %section.id,
             glossary_version,
             glossary_entries = !glossary_text.is_empty(),
-            context_chars = context_before.len(),
+            context_scalar_count = context_before.chars().count(),
             "translation context prepared",
         );
 
@@ -132,7 +140,7 @@ impl<'a> TranslationService<'a> {
         // 记录翻译完成信息，包括翻译结果的字符数
         tracing::info!(
             section = %section.id,
-            result_chars = provider_response.translated_text.len(),
+            result_scalar_count = provider_response.translated_text.chars().count(),
             "translation completed",
         );
 
@@ -159,41 +167,41 @@ impl<'a> TranslationService<'a> {
         })
     }
 
-    /// Build context before for a section (last 500 chars of previous section in same chapter)
+    /// Build context before for a section (last 500 Unicode scalars of previous section in same chapter)
     async fn build_context_before_for_section(
         &self,
-        section: &entities::sections::Model,
+        section: &entities::chapter_sections::Model,
     ) -> AppResult<String> {
         // First section in chapter: get tail of previous chapter's last section
-        if section.idx == 0 {
+        if section.chapter_index == 0 {
             // Find previous chapter
-            let chapter = entities::chapters_or_pages::Entity::find_by_id(&section.chapter_id)
+            let chapter = entities::chapters::Entity::find_by_id(&section.chapter_id)
                 .one(self.db)
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
 
-            let chapter_idx = match chapter {
-                Some(c) => c.idx,
+            let chapter_index = match chapter {
+                Some(c) => c.novel_index,
                 None => return Ok(String::new()),
             };
 
-            if chapter_idx == 0 {
+            if chapter_index == 0 {
                 return Ok(String::new());
             }
 
             // Get last section of previous chapter
-            let prev_chapter = entities::chapters_or_pages::Entity::find()
-                .filter(entities::chapters_or_pages::Column::NovelId.eq(&section.novel_id))
-                .filter(entities::chapters_or_pages::Column::Idx.eq(chapter_idx - 1))
+            let prev_chapter = entities::chapters::Entity::find()
+                .filter(entities::chapters::Column::NovelId.eq(&section.novel_id))
+                .filter(entities::chapters::Column::NovelIndex.eq(chapter_index - 1))
                 .one(self.db)
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
 
             if let Some(prev_ch) = prev_chapter {
-                let last_section = entities::sections::Entity::find()
-                    .filter(entities::sections::Column::ChapterId.eq(&prev_ch.id))
-                    .filter(entities::sections::Column::Status.eq("active"))
-                    .order_by_desc(entities::sections::Column::Idx)
+                let last_section = entities::chapter_sections::Entity::find()
+                    .filter(entities::chapter_sections::Column::ChapterId.eq(&prev_ch.id))
+                    .filter(entities::chapter_sections::Column::Status.eq("active"))
+                    .order_by_desc(entities::chapter_sections::Column::ChapterIndex)
                     .one(self.db)
                     .await
                     .map_err(|e| AppError::Internal(e.into()))?;
@@ -201,9 +209,11 @@ impl<'a> TranslationService<'a> {
                 return Ok(last_section
                     .map(|s| {
                         let text = s.source_text;
-                        let start = text.len().saturating_sub(500);
-                        let start = text.ceil_char_boundary(start);
-                        text[start..].to_string()
+                        let total_scalars = text.chars().count();
+                        let start_scalar = total_scalars.saturating_sub(500);
+                        let start_byte =
+                            super::splitter::scalar_offset_to_byte_index(&text, start_scalar);
+                        text[start_byte..].to_string()
                     })
                     .unwrap_or_default());
             }
@@ -211,10 +221,10 @@ impl<'a> TranslationService<'a> {
         }
 
         // Get previous section in same chapter
-        let prev_section = entities::sections::Entity::find()
-            .filter(entities::sections::Column::ChapterId.eq(&section.chapter_id))
-            .filter(entities::sections::Column::Idx.eq(section.idx - 1))
-            .filter(entities::sections::Column::Status.eq("active"))
+        let prev_section = entities::chapter_sections::Entity::find()
+            .filter(entities::chapter_sections::Column::ChapterId.eq(&section.chapter_id))
+            .filter(entities::chapter_sections::Column::ChapterIndex.eq(section.chapter_index - 1))
+            .filter(entities::chapter_sections::Column::Status.eq("active"))
             .one(self.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
@@ -222,9 +232,10 @@ impl<'a> TranslationService<'a> {
         Ok(prev_section
             .map(|s| {
                 let text = s.source_text;
-                let start = text.len().saturating_sub(500);
-                let start = text.ceil_char_boundary(start);
-                text[start..].to_string()
+                let total_scalars = text.chars().count();
+                let start_scalar = total_scalars.saturating_sub(500);
+                let start_byte = super::splitter::scalar_offset_to_byte_index(&text, start_scalar);
+                text[start_byte..].to_string()
             })
             .unwrap_or_default())
     }
@@ -252,7 +263,12 @@ impl<'a> TranslationService<'a> {
                     if attempts >= max_attempts {
                         return Err(e);
                     }
-                    tracing::warn!("translation attempt {} failed: {}, retrying in {:?}", attempts, e, delay);
+                    tracing::warn!(
+                        "translation attempt {} failed: {}, retrying in {:?}",
+                        attempts,
+                        e,
+                        delay
+                    );
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                 }
@@ -260,11 +276,7 @@ impl<'a> TranslationService<'a> {
         }
     }
 
-    async fn build_glossary_text(
-        &self,
-        user_id: &str,
-        novel_id: &str,
-    ) -> AppResult<String> {
+    async fn build_glossary_text(&self, user_id: &str, novel_id: &str) -> AppResult<String> {
         let entries = entities::translation_glossary::Entity::find()
             .filter(entities::translation_glossary::Column::UserId.eq(user_id))
             .filter(
@@ -288,7 +300,6 @@ impl<'a> TranslationService<'a> {
 
         Ok(lines.join("\n"))
     }
-
 }
 
 fn compute_source_hash(text: &str) -> String {
@@ -340,7 +351,7 @@ pub async fn compute_glossary_version(
     i64::from_str_radix(&hash[..8], 16).unwrap_or(1)
 }
 
-/// Detect the source language of a novel by sampling text from its sections.
+/// Detect the source language of a novel by sampling text from its chapter sections.
 /// Uses the LLM to identify the language.
 pub async fn detect_novel_language(
     db: &DatabaseConnection,
@@ -351,24 +362,34 @@ pub async fn detect_novel_language(
     extra_params: &serde_json::Value,
     limiter: Option<&super::rate_limiter::SharedLlmRateLimiter>,
 ) -> AppResult<String> {
-    // Get sections from the middle of the novel
-    let sections = entities::sections::Entity::find()
-        .filter(entities::sections::Column::NovelId.eq(novel_id))
-        .filter(entities::sections::Column::Status.eq("active"))
-        .order_by_asc(entities::sections::Column::Idx)
+    // COUNT → OFFSET/LIMIT: only load ~5 rows instead of all sections
+    let total = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::NovelId.eq(novel_id))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .count(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    if total == 0 {
+        return Ok("Unknown".to_string());
+    }
+
+    let mid = (total / 2) as u64;
+    let offset = mid.saturating_sub(2);
+
+    let sections = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::NovelId.eq(novel_id))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .offset(Some(offset))
+        .limit(Some(5))
         .all(db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    if sections.is_empty() {
-        return Ok("Unknown".to_string());
-    }
-
-    // Sample from middle sections (~500 chars)
-    let mid = sections.len() / 2;
     let mut sample = String::new();
-    for sec in sections.iter().skip(mid.saturating_sub(2)).take(5) {
-        if sample.len() >= 500 {
+    for sec in &sections {
+        if sample.chars().count() >= 500 {
             break;
         }
         sample.push_str(&sec.source_text);
@@ -379,7 +400,11 @@ pub async fn detect_novel_language(
         return Ok("Unknown".to_string());
     }
 
-    tracing::info!(novel = %novel_id, sample_chars = sample.len(), "detecting source language");
+    tracing::info!(
+        novel = %novel_id,
+        sample_scalar_count = sample.chars().count(),
+        "detecting source language"
+    );
 
     let request = super::models::ProviderRequest {
         source_text: sample,
@@ -410,10 +435,7 @@ pub async fn detect_novel_language(
             entities::novels::Column::SourceLanguage,
             Expr::value(detected.clone()),
         )
-        .col_expr(
-            entities::novels::Column::UpdatedAt,
-            Expr::value(now),
-        )
+        .col_expr(entities::novels::Column::UpdatedAt, Expr::value(now))
         .filter(entities::novels::Column::Id.eq(novel_id))
         .exec(db)
         .await

@@ -51,7 +51,7 @@
 
       <div v-if="reader.loading" class="loading">Loading...</div>
       <article
-        v-else-if="reader.currentSegment"
+        v-else-if="reader.currentChapter"
         class="reader-text"
         :style="{
           fontSize: settings.fontSize + 'px',
@@ -59,8 +59,8 @@
           maxWidth: settings.maxLineWidth + 'px',
         }"
       >
-        <h3 v-if="reader.currentSegment.title" class="segment-title">
-          {{ reader.currentSegment.title }}
+        <h3 v-if="reader.currentChapter.title" class="chapter-title">
+          {{ reader.currentChapter.title }}
         </h3>
         <div class="sections-container" v-if="translationStore.enabled && translationStore.sortedSections.length > 0">
           <SectionRenderer
@@ -71,17 +71,14 @@
             @retranslate="handleRetranslateSection"
           />
         </div>
-        <div class="segment-body" v-else>
-          {{ reader.currentSegment.source_text }}
+        <div class="chapter-body" v-else>
+          {{ reader.currentChapter.source_text }}
         </div>
       </article>
 
       <SelectionTooltip
-        v-if="translationStore.enabled && reader.currentSegment"
-        :novelId="reader.novelId"
-        :chapterId="reader.currentSegment.id"
-        :chapterSourceText="reader.currentSegment.source_text"
-        @retranslateSelection="handleRetranslateSelection"
+        v-if="translationStore.enabled && reader.currentChapter"
+        @retranslateSections="handleRetranslateSections"
       />
 
       <div class="reader-nav">
@@ -90,10 +87,10 @@
           :disabled="reader.currentIdx <= 0"
           @click="navigate(-1)"
         >← Previous</button>
-        <span class="nav-info">{{ reader.currentIdx + 1 }} / {{ reader.totalSegments() }}</span>
+        <span class="nav-info">{{ reader.currentIdx + 1 }} / {{ reader.totalChapters() }}</span>
         <button
           class="btn-secondary"
-          :disabled="reader.currentIdx >= reader.totalSegments() - 1"
+          :disabled="reader.currentIdx >= reader.totalChapters() - 1"
           @click="navigate(1)"
         >Next →</button>
       </div>
@@ -190,7 +187,7 @@ function cancelLangEdit() {
 }
 
 async function handleTocSelect(idx: number) {
-  await reader.loadSegment(idx)
+  await reader.loadChapter(idx)
   tocOpen.value = false
   window.scrollTo(0, 0)
   await loadTranslationData()
@@ -198,27 +195,27 @@ async function handleTocSelect(idx: number) {
 
 async function navigate(delta: number) {
   await reader.saveProgress()
-  if (delta > 0) await reader.nextSegment()
-  else await reader.prevSegment()
+  if (delta > 0) await reader.nextChapter()
+  else await reader.prevChapter()
   window.scrollTo(0, 0)
   await loadTranslationData()
 }
 
 async function handleToggleTranslation() {
   translationStore.toggle()
-  if (translationStore.enabled && reader.currentSegment) {
+  if (translationStore.enabled && reader.currentChapter) {
     await loadTranslationData()
     await translationStore.loadStaleCount(reader.novelId)
   }
 }
 
 async function loadTranslationData() {
-  if (!translationStore.enabled || !reader.currentSegment) return
+  if (!translationStore.enabled || !reader.currentChapter) return
   try {
     await translationStore.loadChapterSections(
       reader.novelId,
-      reader.currentSegment.id,
-      reader.currentSegment.source_text,
+      reader.currentChapter.id,
+      reader.currentChapter.source_text,
     )
   } catch {
     // Translation data unavailable, reader still works in source-only mode
@@ -227,18 +224,16 @@ async function loadTranslationData() {
 
 async function handleRetranslateSection(sectionId: string) {
   await translationStore.retranslateSection(reader.novelId, sectionId)
-  translationStore.startPolling(reader.novelId, reader.currentSegment!.id)
+  translationStore.startPolling(reader.novelId, reader.currentChapter!.id)
 }
 
-async function handleRetranslateSelection(start: number, end: number) {
-  if (!reader.currentSegment) return
-  await translationStore.retranslateSelection(
+async function handleRetranslateSections(sectionIds: string[]) {
+  if (!reader.currentChapter) return
+  await translationStore.retranslateSections(
     reader.novelId,
-    reader.currentSegment.id,
-    start,
-    end,
+    sectionIds,
   )
-  translationStore.startPolling(reader.novelId, reader.currentSegment!.id)
+  translationStore.startPolling(reader.novelId, reader.currentChapter!.id)
 }
 
 onMounted(async () => {
@@ -290,7 +285,7 @@ onUnmounted(() => {
   position: relative;
 }
 
-.segment-title {
+.chapter-title {
   font-size: 1.3em;
   margin-bottom: 16px;
   padding-bottom: 8px;
@@ -301,7 +296,7 @@ onUnmounted(() => {
   position: relative;
 }
 
-.segment-body {
+.chapter-body {
   white-space: pre-wrap;
   word-break: break-word;
 }

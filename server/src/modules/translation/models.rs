@@ -22,8 +22,8 @@ pub struct TranslationSegment {
     pub created_at: i64,
 }
 
-impl From<entities::translation_segments::Model> for TranslationSegment {
-    fn from(m: entities::translation_segments::Model) -> Self {
+impl From<entities::translation_results::Model> for TranslationSegment {
+    fn from(m: entities::translation_results::Model) -> Self {
         Self {
             id: m.id,
             user_id: m.user_id,
@@ -50,15 +50,15 @@ pub struct TranslationJob {
     pub id: String,
     pub user_id: String,
     pub novel_id: String,
-    pub start_idx: i64,
-    pub end_idx: i64,
-    pub batch_chars: i64,
-    pub concurrency: i64,
+    pub job_kind: String,
+    pub workset_json: String,
+    pub attempt_total: i64,
+    pub attempt_done: i64,
     pub status: String,
-    pub progress: f64,
     pub retry_count: i64,
     pub max_retries: i64,
-    pub error_message: Option<String>,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -69,15 +69,15 @@ impl From<entities::translation_jobs::Model> for TranslationJob {
             id: m.id,
             user_id: m.user_id,
             novel_id: m.novel_id,
-            start_idx: m.start_idx,
-            end_idx: m.end_idx,
-            batch_chars: m.batch_chars,
-            concurrency: m.concurrency,
+            job_kind: m.job_kind,
+            workset_json: m.workset_json,
+            attempt_total: m.attempt_total,
+            attempt_done: m.attempt_done,
             status: m.status,
-            progress: m.progress,
             retry_count: m.retry_count,
             max_retries: m.max_retries,
-            error_message: m.error_message,
+            last_error_code: m.last_error_code,
+            last_error_message: m.last_error_message,
             created_at: m.created_at,
             updated_at: m.updated_at,
         }
@@ -155,10 +155,7 @@ impl CacheKey {
         use sha2::{Digest, Sha256};
         let raw = format!(
             "{}/{}/{}/{}",
-            self.section_id,
-            self.source_text_hash,
-            self.prompt_version,
-            self.direction,
+            self.section_id, self.source_text_hash, self.prompt_version, self.direction,
         );
         let mut hasher = Sha256::new();
         hasher.update(raw.as_bytes());
@@ -171,8 +168,8 @@ impl CacheKey {
 #[derive(Debug, Deserialize)]
 pub struct PrefetchRequest {
     pub novel_id: String,
-    pub start_idx: Option<i64>,
-    pub end_idx: Option<i64>,
+    pub chapter_start_index: Option<i64>,
+    pub chapter_end_index: Option<i64>,
     pub target_lang: Option<String>,
     pub model: Option<String>,
 }
@@ -188,12 +185,10 @@ pub struct PrefetchResponse {
 #[derive(Debug, Deserialize)]
 pub struct RetranslateRequest {
     pub novel_id: String,
-    /// Mode A: section shortcut button
-    pub section_id: Option<String>,
-    /// Mode B: text selection
+    /// Mode A: batch retranslate by section ids
+    pub section_ids: Option<Vec<String>>,
+    /// Mode B: retranslate all active sections in a chapter
     pub chapter_id: Option<String>,
-    pub selection_start: Option<i64>,
-    pub selection_end: Option<i64>,
     pub model: Option<String>,
 }
 
@@ -210,22 +205,33 @@ pub struct JobStatusResponse {
     pub job_id: String,
     pub status: String,
     pub progress: f64,
+    pub attempt_total: i64,
+    pub attempt_done: i64,
     pub retry_count: i64,
     pub max_retries: i64,
-    pub error: Option<String>,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 impl From<TranslationJob> for JobStatusResponse {
     fn from(j: TranslationJob) -> Self {
+        let progress = if j.attempt_total > 0 {
+            j.attempt_done as f64 / j.attempt_total as f64
+        } else {
+            0.0
+        };
         Self {
             job_id: j.id,
             status: j.status,
-            progress: j.progress,
+            progress,
+            attempt_total: j.attempt_total,
+            attempt_done: j.attempt_done,
             retry_count: j.retry_count,
             max_retries: j.max_retries,
-            error: j.error_message,
+            last_error_code: j.last_error_code,
+            last_error_message: j.last_error_message,
             created_at: j.created_at,
             updated_at: j.updated_at,
         }
@@ -256,8 +262,8 @@ pub struct UpdateGlossaryRequest {
 #[derive(Debug, Serialize)]
 pub struct SectionInfo {
     pub id: String,
-    pub idx: i64,
-    pub char_count: i64,
+    pub chapter_index: i64,
+    pub source_text_scalar_count: i64,
     pub translation_status: String, // "ready" | "translating" | "none"
 }
 
@@ -301,7 +307,7 @@ pub struct SectionTranslationItem {
 pub struct StaleSectionItem {
     pub section_id: String,
     pub chapter_id: String,
-    pub chapter_idx: i64,
+    pub chapter_index: i64,
     pub glossary_version: i64,
 }
 

@@ -1,13 +1,16 @@
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter,
+    QueryOrder, QuerySelect,
+};
 use uuid::Uuid;
 
-use crate::entities;
-use crate::error::{AppError, AppResult, ApiResponse};
-use crate::state::AppState;
 use crate::audit::{AuditEntry, log_audit};
+use crate::entities;
+use crate::error::{ApiResponse, AppError, AppResult};
+use crate::state::AppState;
 
 use super::models::*;
 use super::session;
@@ -48,7 +51,9 @@ pub async fn register_send_code(
         .await?;
 
     if recent.is_some() {
-        return Err(AppError::BadRequest("code_sent_recently_please_wait".into()));
+        return Err(AppError::BadRequest(
+            "code_sent_recently_please_wait".into(),
+        ));
     }
 
     let code = generate_verification_code();
@@ -206,12 +211,8 @@ pub async fn login(
         return Err(AppError::Unauthorized);
     }
 
-    let sess = session::create_session(
-        &state.db,
-        &user.id,
-        state.config.session_ttl_seconds,
-    )
-    .await?;
+    let sess =
+        session::create_session(&state.db, &user.id, state.config.session_ttl_seconds).await?;
 
     let cookie = session::build_session_cookie(
         &sess.id,
@@ -239,10 +240,7 @@ pub async fn login(
     Ok(response)
 }
 
-pub async fn logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Response> {
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
     if let Some(session_id) = session::extract_session_id(&headers) {
         session::delete_session(&state.db, &session_id).await.ok();
     }
@@ -257,8 +255,7 @@ pub async fn get_session_info(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let session_id = session::extract_session_id(&headers)
-        .ok_or(AppError::Unauthorized)?;
+    let session_id = session::extract_session_id(&headers).ok_or(AppError::Unauthorized)?;
 
     let sess = session::get_session(&state.db, &session_id)
         .await?
@@ -281,7 +278,12 @@ fn extract_ip(headers: &HeaderMap) -> Option<String> {
         .or_else(|| headers.get("x-real-ip"))
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
-        .or_else(|| headers.get("remote-addr").and_then(|v| v.to_str().ok()).map(|s| s.to_string()))
+        .or_else(|| {
+            headers
+                .get("remote-addr")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        })
 }
 
 fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
@@ -291,11 +293,7 @@ fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-async fn send_verification_email(
-    state: &AppState,
-    email: &str,
-    code: &str,
-) -> AppResult<()> {
+async fn send_verification_email(state: &AppState, email: &str, code: &str) -> AppResult<()> {
     if !state.config.smtp_configured() {
         if state.config.auth_registration_enabled {
             return Err(AppError::BadRequest("email_service_not_configured".into()));
@@ -314,19 +312,20 @@ async fn send_verification_email(
 
     let email_msg = Message::builder()
         .from(
-            state.config.smtp_from.parse().map_err(|e| {
-                AppError::Internal(anyhow::anyhow!("invalid smtp_from: {}", e))
-            })?,
+            state
+                .config
+                .smtp_from
+                .parse()
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("invalid smtp_from: {}", e)))?,
         )
-        .to(email.parse().map_err(|e| {
-            AppError::Internal(anyhow::anyhow!("invalid recipient email: {}", e))
-        })?)
+        .to(email
+            .parse()
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("invalid recipient email: {}", e)))?)
         .subject("Your Verification Code")
         .header(ContentType::TEXT_PLAIN)
         .body(format!(
             "Your verification code is: {}\n\nThis code expires in {} seconds.",
-            code,
-            state.config.auth_verify_code_ttl_seconds,
+            code, state.config.auth_verify_code_ttl_seconds,
         ))
         .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to build email: {}", e)))?;
 
@@ -355,9 +354,7 @@ async fn send_verification_email(
     Ok(())
 }
 
-pub async fn get_public_config(
-    State(state): State<AppState>,
-) -> AppResult<Response> {
+pub async fn get_public_config(State(state): State<AppState>) -> AppResult<Response> {
     Ok(ApiResponse::success_with(serde_json::json!({
         "registration_enabled": state.config.auth_registration_enabled,
     })))

@@ -4,11 +4,15 @@ import { translationApi } from '../api/translation'
 
 export interface SectionData {
   id: string
-  idx: number
-  charCount: number
+  chapterIndex: number
+  sourceTextScalarCount: number
   status: 'ready' | 'translating' | 'none'
   translatedText: string | null
   sourceText: string
+}
+
+function sliceByUnicodeScalars(chars: string[], start: number, end: number): string {
+  return chars.slice(start, end).join('')
 }
 
 export const useTranslationStore = defineStore('translation', () => {
@@ -19,7 +23,7 @@ export const useTranslationStore = defineStore('translation', () => {
   const _dismissedBanner = ref(false)
 
   const sortedSections = computed(() =>
-    Array.from(sections.value.values()).sort((a, b) => a.idx - b.idx),
+    Array.from(sections.value.values()).sort((a, b) => a.chapterIndex - b.chapterIndex),
   )
 
   const allReady = computed(() => {
@@ -59,20 +63,25 @@ export const useTranslationStore = defineStore('translation', () => {
       ids.push(s.id)
       sections.value.set(s.id, {
         id: s.id,
-        idx: s.idx,
-        charCount: s.char_count,
+        idx: s.chapter_index,
+        sourceTextScalarCount: s.source_text_scalar_count,
         status: s.translation_status,
         translatedText: null,
         sourceText: '',
       })
     }
 
-    // Compute source texts by accumulating char_count offsets
-    const sorted = Array.from(sections.value.values()).sort((a, b) => a.idx - b.idx)
+    // Compute source texts by accumulating Unicode scalar offsets
+    const sorted = Array.from(sections.value.values()).sort((a, b) => a.chapterIndex - b.chapterIndex)
+    const chapterChars = Array.from(chapterSourceText)
     let offset = 0
     for (const sec of sorted) {
-      sec.sourceText = chapterSourceText.slice(offset, offset + sec.charCount)
-      offset += sec.charCount
+      sec.sourceText = sliceByUnicodeScalars(
+        chapterChars,
+        offset,
+        offset + sec.sourceTextScalarCount,
+      )
+      offset += sec.sourceTextScalarCount
     }
 
     if (ids.length > 0) {
@@ -124,22 +133,19 @@ export const useTranslationStore = defineStore('translation', () => {
   async function retranslateSection(novelId: string, sectionId: string) {
     const res = await translationApi.retranslate({
       novel_id: novelId,
-      section_id: sectionId,
+      section_ids: [sectionId],
     })
     markTranslating(res.data.affected_section_ids)
   }
 
-  async function retranslateSelection(
+  async function retranslateSections(
     novelId: string,
-    chapterId: string,
-    start: number,
-    end: number,
+    sectionIds: string[],
   ) {
+    if (sectionIds.length === 0) return
     const res = await translationApi.retranslate({
       novel_id: novelId,
-      chapter_id: chapterId,
-      selection_start: start,
-      selection_end: end,
+      section_ids: sectionIds,
     })
     markTranslating(res.data.affected_section_ids)
   }
@@ -168,7 +174,7 @@ export const useTranslationStore = defineStore('translation', () => {
       const res = await translationApi.getStaleSections(novelId)
       const ids = res.data.stale_sections.map((s) => s.section_id)
       for (const id of ids) {
-        await translationApi.retranslate({ novel_id: novelId, section_id: id })
+        await translationApi.retranslate({ novel_id: novelId, section_ids: [id] })
         markTranslating([id])
       }
     } catch {
@@ -193,7 +199,7 @@ export const useTranslationStore = defineStore('translation', () => {
     startPolling,
     stopPolling,
     retranslateSection,
-    retranslateSelection,
+    retranslateSections,
     loadStaleCount,
     retranslateAllStale,
     dismissBanner,

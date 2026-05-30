@@ -55,26 +55,26 @@ impl From<crate::entities::folders::Model> for Folder {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ChapterOrPage {
+pub struct Chapter {
     pub id: String,
     pub novel_id: String,
-    pub idx: i64,
+    pub novel_index: i64,
     pub title: Option<String>,
     pub source_text: String,
     pub source_text_hash: String,
-    pub char_count: i64,
+    pub source_text_scalar_count: i64,
 }
 
-impl From<crate::entities::chapters_or_pages::Model> for ChapterOrPage {
-    fn from(m: crate::entities::chapters_or_pages::Model) -> Self {
+impl From<crate::entities::chapters::Model> for Chapter {
+    fn from(m: crate::entities::chapters::Model) -> Self {
         Self {
             id: m.id,
             novel_id: m.novel_id,
-            idx: m.idx,
+            novel_index: m.novel_index,
             title: m.title,
             source_text: m.source_text,
             source_text_hash: m.source_text_hash,
-            char_count: m.char_count,
+            source_text_scalar_count: m.source_text_scalar_count,
         }
     }
 }

@@ -4,11 +4,11 @@ use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
 use sea_orm::QueryFilter;
 
+use super::models::User;
+use super::session;
 use crate::entities;
 use crate::error::AppError;
 use crate::state::AppState;
-use super::models::User;
-use super::session;
 
 #[derive(Debug, Clone)]
 pub struct AuthUser {
@@ -25,8 +25,7 @@ impl FromRequestParts<AppState> for AuthUser {
     ) -> Result<Self, Self::Rejection> {
         let headers = parts.headers.clone();
 
-        let session_id = session::extract_session_id(&headers)
-            .ok_or(AppError::Unauthorized)?;
+        let session_id = session::extract_session_id(&headers).ok_or(AppError::Unauthorized)?;
 
         let sess = session::get_session(&state.db, &session_id)
             .await

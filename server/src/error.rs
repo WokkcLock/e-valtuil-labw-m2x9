@@ -93,11 +93,7 @@ impl IntoResponse for AppError {
             }
             AppError::Io(e) => {
                 tracing::error!("io error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    50002,
-                    "io_error".into(),
-                )
+                (StatusCode::INTERNAL_SERVER_ERROR, 50002, "io_error".into())
             }
         };
 

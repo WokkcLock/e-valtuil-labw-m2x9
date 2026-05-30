@@ -35,12 +35,16 @@ docker compose logs -f app                  # 查看日志
 
 **后端运行时配置从 `server/backend-config.toml` 读取**（TOML 格式），不再使用 `.env`。`.env` 仅用于 docker compose 编排变量（端口、UID、镜像源、bootstrap 用户）。搜索顺序：`BACKEND_CONFIG_PATH` 环境变量 → `./backend-config.toml` → `./server/backend-config.toml`。
 
+### Logging: 本地时区
+
+`main()` 是同步函数，tracing 在 tokio runtime 创建前初始化（`OffsetTime::local_rfc_3339()` 需要单线程环境获取本地 UTC 偏移量）。日志时间戳显示为本地时间。
+
 ### Backend (`server/src/`)
 
 ```
-main.rs          → 入口：web server 或 admin CLI 分支；启动时 spawn 翻译 worker
+main.rs          → 同步入口：tracing 初始化 → tokio runtime → web server / admin CLI 分支；启动时 spawn 翻译 worker
 app.rs           → build_router(): /api/v1 路由 + SPA fallback + CORS + rate limit middleware
-config.rs        → Config struct (48 项参数)，从 TOML 反序列化，含多 LLM provider 配置
+config.rs        → Config struct (从 TOML 反序列化)，含多 LLM provider 配置
 state.rs         → AppState: Db + Arc<Config> + TranslationCache + RateLimiter + CancellationToken
 error.rs         → AppError enum → ApiResponse<T> 统一 JSON 响应 { code, message, data }
 db/mod.rs        → SQLite (WAL, FK enabled) + sqlx::migrate! 自动迁移
@@ -57,7 +61,7 @@ modules/
     providers/   → TranslateProvider trait + openai_chat/openai_responses 实现
     service.rs   → 翻译编排、重试、glossary 上下文注入
     cache.rs     → L1 moka 内存缓存 + 数据库持久化
-    jobs.rs      → 后台翻译 worker (tokio::spawn)
+    jobs.rs      → 后台翻译 worker (tokio::spawn)，含 retry 逻辑
     splitter.rs  → 文本分段逻辑
     rate_limiter.rs → LLM 调用专用限流 (信号量 + 令牌桶)
 ```
@@ -71,7 +75,40 @@ modules/
 
 ### Database
 
-SQLite (WAL mode)。18 个 migration 文件在 `server/migrations/`（启动自动运行）。核心表：users, novels, chapters_or_pages, sections, reading_progress, translation_segments, translation_jobs, translation_glossary, sessions, audit_logs, folders。ORM 层使用 Sea-ORM，迁移层使用 sqlx。
+SQLite (WAL mode)。28 个 migration 文件在 `server/migrations/`（启动自动运行）。核心表：users, novels, chapters, chapter_sections, reading_progress, translation_results, translation_jobs, translation_glossary, sessions, audit_logs, folders。ORM 层使用 Sea-ORM，迁移层使用 sqlx。
+
+### Translation Job 状态机
+
+```
+queued → running → done
+                 → retrying → (Worker 重新 claim，回到 running)
+                 → failed (retry_count >= max_retries)
+```
+
+- `retrying` 状态的 job 会被 Worker 的 `claim_next()` 重新拾取
+- 重试判定基于 `failed_ids` 集合：attempt 结束后收集失败目标 ID，非空且 `retry_count < max_retries` 则原地替换 `workset_json` 为失败子集并标记 `retrying`
+
+**任务类型（job_kind）：**
+- `prefetch_chapters`：`workset_json` 存储 chapter_id 列表，Worker 按章节展开翻译
+- `retranslate_sections`：`workset_json` 存储 section_id 列表，Worker 直接翻译指定 section
+
+**进度追踪：** `attempt_done`/`attempt_total`（整型，每轮 attempt 从 0 开始），对外进度比例由 API 层计算。
+
+**Retry 收敛：** attempt 结束后 `workset_json` 原地替换为失败子集，`attempt_total` 收缩，避免重试时重跑已成功目标。
+
+### Translation Dispatch（翻译调度触发点）
+
+翻译不直接调用 LLM，而是写入 `translation_jobs` 表后由后台 Worker 消费。触发入队的场景：
+
+| 用户操作 | 接口 | 触发方式 |
+|---------|------|---------|
+| 上传小说 | `POST /novels/upload` | 自动入队第一章 + 异步语言检测 |
+| 手动预取 | `POST /translation/prefetch` | 入队指定范围 |
+| 阅读进度上报 | `PUT /novels/{id}/progress` | 自动入队后续 `prefetch_window_size` 章 |
+| 手动重译 | `POST /translation/retranslate` | 失效缓存后入队 |
+| 语言检测 | `POST /novels/{id}/detect-language` | **唯一直接同步调 LLM**（不经 Worker） |
+
+Worker 每 2s 轮询 `queued/retrying` 状态的 job，解析 `workset_json`，按 `job_kind` 分支执行：`prefetch_chapters` 按章节展开 section 粒度并发翻译，`retranslate_sections` 直接翻译目标 section。attempt 结束后收集失败 ID，`workset_json` 原地替换为失败子集实现 retry 收敛。翻译结果写入双层缓存（L1 moka + L2 SQLite）。
 
 ### Frontend (`web/src/`)
 

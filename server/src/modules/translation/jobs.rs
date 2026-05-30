@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -58,8 +58,14 @@ impl JobQueue {
 
         // Step 2: atomically claim (status guard prevents double-claim)
         let result = entities::translation_jobs::Entity::update_many()
-            .col_expr(entities::translation_jobs::Column::Status, Expr::value("running"))
-            .col_expr(entities::translation_jobs::Column::UpdatedAt, Expr::value(now))
+            .col_expr(
+                entities::translation_jobs::Column::Status,
+                Expr::value("running"),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::UpdatedAt,
+                Expr::value(now),
+            )
             .filter(entities::translation_jobs::Column::Id.is_in(&ids))
             .filter(entities::translation_jobs::Column::Status.is_in(["queued", "retrying"]))
             .exec(db)
@@ -83,7 +89,11 @@ impl JobQueue {
             jobs.push_back(job);
         }
 
-        tracing::debug!(claimed = claimed_count, buffered = jobs.len(), "job queue refilled");
+        tracing::debug!(
+            claimed = claimed_count,
+            buffered = jobs.len(),
+            "job queue refilled"
+        );
         Ok(claimed_count)
     }
 
@@ -120,6 +130,9 @@ pub async fn run_worker(
 ) {
     tracing::info!("translation worker started");
 
+    // 启动时恢复上次异常退出遗留的 running job（Ctrl-C 等场景）
+    recover_running_jobs(&db).await;
+
     let queue = JobQueue::new(JOB_BATCH_SIZE);
 
     loop {
@@ -138,6 +151,505 @@ pub async fn run_worker(
     }
 }
 
+async fn poll_and_execute(
+    db: &DatabaseConnection,
+    cache: &TranslationCache,
+    config: &Config,
+    llm_limiter: &SharedLlmRateLimiter,
+    queue: &JobQueue,
+) -> Result<(), sea_orm::DbErr> {
+    let job = match queue.claim_next(db).await? {
+        Some(j) => j,
+        None => return Ok(()),
+    };
+
+    tracing::info!(
+        "worker claimed job {} (kind={}) for novel {}",
+        job.id,
+        job.job_kind,
+        job.novel_id
+    );
+
+    // Parse workset
+    let target_ids: Vec<String> = match serde_json::from_str(&job.workset_json) {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::error!(job = %job.id, "invalid workset_json: {:?}", e);
+            finish_job(
+                db,
+                &job.id,
+                "failed",
+                0,
+                Some(&format!("invalid workset_json: {}", e)),
+                Some("invalid_workset_json"),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if target_ids.is_empty() {
+        finish_job(db, &job.id, "done", 0, None, None).await?;
+        return Ok(());
+    }
+
+    // Resolve source language
+    let source_lang = match entities::novels::Entity::find_by_id(&job.novel_id)
+        .one(db)
+        .await?
+    {
+        Some(novel) => novel
+            .source_language
+            .unwrap_or_else(|| "auto-detect".to_string()),
+        None => "auto-detect".to_string(),
+    };
+
+    let max_concurrent = config.prefetch_concurrency.max(1) as usize;
+    let provider_cfg = config.active_provider().clone();
+    let resolved_model = config.resolve_model_config(None);
+    let model = resolved_model.model;
+    let temperature = resolved_model.temperature;
+    let target_lang = config.translation_target_language.clone();
+    let extra_params = resolved_model.extra_params.clone();
+
+    tracing::info!(
+        job = %job.id,
+        kind = %job.job_kind,
+        target_count = target_ids.len(),
+        source_lang = %source_lang,
+        target_lang = %target_lang,
+        model = %model,
+        max_concurrent,
+        "job execution started",
+    );
+
+    match job.job_kind.as_str() {
+        "prefetch_chapters" => {
+            execute_prefetch_chapters(
+                db,
+                cache,
+                llm_limiter,
+                &job,
+                &target_ids,
+                &source_lang,
+                &target_lang,
+                &model,
+                temperature,
+                &extra_params,
+                &provider_cfg,
+                max_concurrent,
+            )
+            .await?;
+        }
+        "retranslate_sections" => {
+            execute_retranslate_sections(
+                db,
+                cache,
+                llm_limiter,
+                &job,
+                &target_ids,
+                &source_lang,
+                &target_lang,
+                &model,
+                temperature,
+                &extra_params,
+                &provider_cfg,
+                max_concurrent,
+            )
+            .await?;
+        }
+        other => {
+            tracing::error!(job = %job.id, kind = %other, "unknown job_kind");
+            finish_job(
+                db,
+                &job.id,
+                "failed",
+                0,
+                Some(&format!("unknown job_kind: {}", other)),
+                Some("unknown_job_kind"),
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn execute_prefetch_chapters(
+    db: &DatabaseConnection,
+    cache: &TranslationCache,
+    llm_limiter: &SharedLlmRateLimiter,
+    job: &entities::translation_jobs::Model,
+    chapter_ids: &[String],
+    source_lang: &str,
+    target_lang: &str,
+    model: &str,
+    temperature: f32,
+    extra_params: &serde_json::Value,
+    provider_cfg: &crate::config::LlmProviderConfig,
+    max_concurrent: usize,
+) -> Result<(), sea_orm::DbErr> {
+    let total = chapter_ids.len() as i64;
+    let mut attempt_done: i64 = 0;
+    let mut failed_ids: Vec<String> = Vec::new();
+    let mut last_error: Option<String> = None;
+
+    for chapter_id in chapter_ids {
+        let sections = entities::chapter_sections::Entity::find()
+            .filter(entities::chapter_sections::Column::ChapterId.eq(chapter_id))
+            .filter(entities::chapter_sections::Column::Status.eq("active"))
+            .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+            .all(db)
+            .await?;
+
+        let mut chapter_failed = false;
+
+        if !sections.is_empty() {
+            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+            let mut tasks = tokio::task::JoinSet::new();
+
+            for sec in sections {
+                let permit = semaphore.clone().acquire_owned().await.unwrap();
+                let db_clone = db.clone();
+                let cache_clone = cache.clone();
+                let user_id = job.user_id.clone();
+                let model = model.to_string();
+                let provider_cfg = provider_cfg.clone();
+                let temperature = temperature;
+                let source_lang = source_lang.to_string();
+                let target_lang = target_lang.to_string();
+                let extra_params = extra_params.clone();
+                let limiter_clone = llm_limiter.clone();
+
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let provider = build_provider(&provider_cfg);
+                    let service =
+                        TranslationService::new(&db_clone, &cache_clone, provider.as_ref())
+                            .with_limiter(&limiter_clone);
+                    let result = service
+                        .translate_section(
+                            &sec,
+                            &user_id,
+                            false,
+                            &model,
+                            temperature,
+                            &source_lang,
+                            &target_lang,
+                            &extra_params,
+                        )
+                        .await;
+                    (sec.id, result)
+                });
+            }
+
+            while let Some(res) = tasks.join_next().await {
+                match res {
+                    Ok((_sec_id, result)) => {
+                        if let Err(e) = result {
+                            chapter_failed = true;
+                            last_error = Some(format!("{:?}", e));
+                            tracing::warn!(
+                                "worker translate error for section {}: {:?}",
+                                _sec_id,
+                                e
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        chapter_failed = true;
+                        last_error = Some(format!("task join error: {:?}", e));
+                    }
+                }
+            }
+        }
+
+        if chapter_failed {
+            failed_ids.push(chapter_id.clone());
+        }
+
+        attempt_done += 1;
+        update_progress(db, &job.id, attempt_done).await?;
+
+        tracing::debug!(
+            job = %job.id,
+            attempt_done,
+            total,
+            progress = format!("{:.0}%", attempt_done as f64 / total as f64 * 100.0),
+            "chapter done",
+        );
+    }
+
+    finalize_job(db, job, attempt_done, total, &failed_ids, last_error).await
+}
+
+async fn execute_retranslate_sections(
+    db: &DatabaseConnection,
+    cache: &TranslationCache,
+    llm_limiter: &SharedLlmRateLimiter,
+    job: &entities::translation_jobs::Model,
+    section_ids: &[String],
+    source_lang: &str,
+    target_lang: &str,
+    model: &str,
+    temperature: f32,
+    extra_params: &serde_json::Value,
+    provider_cfg: &crate::config::LlmProviderConfig,
+    max_concurrent: usize,
+) -> Result<(), sea_orm::DbErr> {
+    let total = section_ids.len() as i64;
+
+    let sections = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::NovelId.eq(&job.novel_id))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .filter(entities::chapter_sections::Column::Id.is_in(section_ids.iter().cloned()))
+        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .all(db)
+        .await?;
+
+    // Detect requested targets that are no longer resolvable as active sections.
+    // These IDs must be treated as failures instead of being silently dropped.
+    let requested: HashSet<String> = section_ids.iter().cloned().collect();
+    let found: HashSet<String> = sections.iter().map(|s| s.id.clone()).collect();
+
+    let mut failed_ids: Vec<String> = section_ids
+        .iter()
+        .filter(|id| !found.contains(*id))
+        .cloned()
+        .collect();
+    let mut last_error: Option<String> = None;
+
+    if !failed_ids.is_empty() {
+        tracing::warn!(
+            job = %job.id,
+            missing_count = failed_ids.len(),
+            requested_count = requested.len(),
+            found_count = found.len(),
+            "retranslate targets missing or inactive"
+        );
+        last_error = Some(format!(
+            "missing_or_inactive_sections: {}",
+            failed_ids.join(",")
+        ));
+    }
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut attempt_done: i64 = 0;
+
+    for sec in sections {
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let db_clone = db.clone();
+        let cache_clone = cache.clone();
+        let user_id = job.user_id.clone();
+        let model = model.to_string();
+        let provider_cfg = provider_cfg.clone();
+        let temperature = temperature;
+        let source_lang = source_lang.to_string();
+        let target_lang = target_lang.to_string();
+        let extra_params = extra_params.clone();
+        let limiter_clone = llm_limiter.clone();
+
+        tasks.spawn(async move {
+            let _permit = permit;
+            let provider = build_provider(&provider_cfg);
+            let service = TranslationService::new(&db_clone, &cache_clone, provider.as_ref())
+                .with_limiter(&limiter_clone);
+            let result = service
+                .translate_section(
+                    &sec,
+                    &user_id,
+                    true,
+                    &model,
+                    temperature,
+                    &source_lang,
+                    &target_lang,
+                    &extra_params,
+                )
+                .await;
+            (sec.id, result)
+        });
+    }
+
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok((sec_id, result)) => {
+                if let Err(e) = result {
+                    failed_ids.push(sec_id.clone());
+                    last_error = Some(format!("{:?}", e));
+                    tracing::warn!("retranslate error for section {}: {:?}", sec_id, e);
+                }
+            }
+            Err(e) => {
+                // Conservative: on join error, treat all targets as failed
+                failed_ids = section_ids.to_vec();
+                last_error = Some(format!("task join error: {:?}", e));
+            }
+        }
+        attempt_done += 1;
+        update_progress(db, &job.id, attempt_done).await?;
+    }
+
+    finalize_job(db, job, attempt_done, total, &failed_ids, last_error).await
+}
+
+async fn update_progress(
+    db: &DatabaseConnection,
+    job_id: &str,
+    attempt_done: i64,
+) -> Result<(), sea_orm::DbErr> {
+    let now = chrono::Utc::now().timestamp();
+    entities::translation_jobs::Entity::update_many()
+        .col_expr(
+            entities::translation_jobs::Column::AttemptDone,
+            Expr::value(attempt_done),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::UpdatedAt,
+            Expr::value(now),
+        )
+        .filter(entities::translation_jobs::Column::Id.eq(job_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+async fn finish_job(
+    db: &DatabaseConnection,
+    job_id: &str,
+    status: &str,
+    attempt_done: i64,
+    error: Option<&str>,
+    error_code: Option<&str>,
+) -> Result<(), sea_orm::DbErr> {
+    let now = chrono::Utc::now().timestamp();
+    entities::translation_jobs::Entity::update_many()
+        .col_expr(
+            entities::translation_jobs::Column::Status,
+            Expr::value(status),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::AttemptDone,
+            Expr::value(attempt_done),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::LastErrorMessage,
+            Expr::value(error.map(|s| s.to_string())),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::LastErrorCode,
+            Expr::value(error_code.map(|s| s.to_string())),
+        )
+        .col_expr(
+            entities::translation_jobs::Column::UpdatedAt,
+            Expr::value(now),
+        )
+        .filter(entities::translation_jobs::Column::Id.eq(job_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Retry convergence: if failed_ids is non-empty and retries remain,
+/// atomically replace workset_json with the failed subset.
+async fn finalize_job(
+    db: &DatabaseConnection,
+    job: &entities::translation_jobs::Model,
+    attempt_done: i64,
+    total: i64,
+    failed_ids: &[String],
+    last_error: Option<String>,
+) -> Result<(), sea_orm::DbErr> {
+    if failed_ids.is_empty() {
+        finish_job(db, &job.id, "done", total, None, None).await?;
+        tracing::info!(
+            job = %job.id,
+            kind = %job.job_kind,
+            status = "done",
+            attempt_done = total,
+            total,
+            "job finished",
+        );
+        return Ok(());
+    }
+
+    if job.retry_count < job.max_retries {
+        let new_retry_count = job.retry_count + 1;
+        let new_workset = serde_json::to_string(&failed_ids).unwrap();
+        let new_attempt_total = failed_ids.len() as i64;
+        let now = chrono::Utc::now().timestamp();
+
+        entities::translation_jobs::Entity::update_many()
+            .col_expr(
+                entities::translation_jobs::Column::Status,
+                Expr::value("retrying"),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::WorksetJson,
+                Expr::value(new_workset),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::AttemptTotal,
+                Expr::value(new_attempt_total),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::AttemptDone,
+                Expr::value(0_i64),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::RetryCount,
+                Expr::value(new_retry_count),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::LastErrorMessage,
+                Expr::value(last_error.clone()),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::LastErrorCode,
+                Expr::value("provider_request_failed"),
+            )
+            .col_expr(
+                entities::translation_jobs::Column::UpdatedAt,
+                Expr::value(now),
+            )
+            .filter(entities::translation_jobs::Column::Id.eq(&job.id))
+            .exec(db)
+            .await?;
+
+        tracing::info!(
+            job = %job.id,
+            kind = %job.job_kind,
+            status = "retrying",
+            failed_count = failed_ids.len(),
+            new_workset_size = new_attempt_total,
+            retry_count = new_retry_count,
+            "job retrying with converged workset",
+        );
+    } else {
+        finish_job(
+            db,
+            &job.id,
+            "failed",
+            attempt_done,
+            last_error.as_deref(),
+            Some("retry_exhausted"),
+        )
+        .await?;
+        tracing::info!(
+            job = %job.id,
+            kind = %job.job_kind,
+            status = "failed",
+            attempt_done,
+            total,
+            failed_count = failed_ids.len(),
+            retry_count = job.retry_count,
+            "job exhausted retries",
+        );
+    }
+
+    Ok(())
+}
+
 async fn recover_running_jobs(db: &DatabaseConnection) {
     let now = chrono::Utc::now().timestamp();
     let result = entities::translation_jobs::Entity::update_many()
@@ -146,8 +658,8 @@ async fn recover_running_jobs(db: &DatabaseConnection) {
             Expr::value("queued"),
         )
         .col_expr(
-            entities::translation_jobs::Column::Progress,
-            Expr::value(0.0_f64),
+            entities::translation_jobs::Column::AttemptDone,
+            Expr::value(0_i64),
         )
         .col_expr(
             entities::translation_jobs::Column::UpdatedAt,
@@ -168,289 +680,4 @@ async fn recover_running_jobs(db: &DatabaseConnection) {
         }
         Err(e) => tracing::error!("failed to recover jobs: {:?}", e),
     }
-}
-
-async fn poll_and_execute(
-    db: &DatabaseConnection,
-    cache: &TranslationCache,
-    config: &Config,
-    llm_limiter: &SharedLlmRateLimiter,
-    queue: &JobQueue,
-) -> Result<(), sea_orm::DbErr> {
-    // 从队列中尝试获取下一个待处理的翻译任务
-    let job = match queue.claim_next(db).await? {
-        Some(j) => j,
-        None => return Ok(()), // 没有待处理的任务，直接返回
-    };
-
-    tracing::info!("worker claimed job {} for novel {}", job.id, job.novel_id);
-
-    // 查询小说信息，解析源语言（如果小说不存在或未设置源语言，则默认为自动检测）
-    let source_lang = match entities::novels::Entity::find_by_id(&job.novel_id)
-        .one(db)
-        .await?
-    {
-        Some(novel) => novel.source_language.unwrap_or_else(|| "auto-detect".to_string()),
-        None => "auto-detect".to_string(),
-    };
-
-    // 打印当前任务的详细参数信息
-    tracing::info!(
-        job = %job.id,
-        novel = %job.novel_id,
-        source_lang = %source_lang,
-        target_lang = %config.translation_target_language,
-        chapter_range = %format!("{}..{}", job.start_idx, if job.end_idx < 0 { "end".to_string() } else { job.end_idx.to_string() }),
-        "job details",
-    );
-
-    // 构建章节查询：按小说ID筛选，并根据任务的起止索引范围进行过滤
-    let mut query = entities::chapters_or_pages::Entity::find()
-        .filter(entities::chapters_or_pages::Column::NovelId.eq(&job.novel_id));
-
-    // 如果起始索引大于0，则只查询 >= start_idx 的章节
-    if job.start_idx > 0 {
-        query = query.filter(entities::chapters_or_pages::Column::Idx.gte(job.start_idx));
-    }
-    // 如果结束索引 >= 0，则只查询 <= end_idx 的章节（-1 表示到末尾）
-    if job.end_idx >= 0 {
-        query = query.filter(entities::chapters_or_pages::Column::Idx.lte(job.end_idx));
-    }
-
-    // 按索引升序获取所有目标章节
-    let chapters = query
-        .order_by_asc(entities::chapters_or_pages::Column::Idx)
-        .all(db)
-        .await?;
-
-    // 计算总章节数，如果没有章节则直接标记任务完成
-    let total = chapters.len() as f64;
-    if total == 0.0 {
-        finish_job(db, &job.id, "done", 1.0, None).await?;
-        return Ok(());
-    }
-
-    // 从配置中解析并发数、模型、温度、目标语言等参数
-    let max_concurrent = config.prefetch_concurrency.max(1) as usize; // 最大并发数，至少为1
-    let provider_cfg = config.active_provider().clone(); // 当前激活的LLM提供商配置
-    let resolved_model = config.resolve_model_config(None); // 解析模型配置（未指定时使用默认）
-    let model = resolved_model.model; // 模型名称
-    let temperature = resolved_model.temperature; // 生成温度
-    let target_lang = config.translation_target_language.clone(); // 目标翻译语言
-    let extra_params = resolved_model.extra_params.clone(); // 额外的模型参数
-
-    tracing::info!(
-        job = %job.id,
-        max_concurrent,
-        model = %model,
-        "section concurrency limit",
-    );
-
-    // 已完成的章节数和最后一次错误信息
-    let mut completed = 0usize;
-    let mut last_error: Option<String> = None;
-
-    // 遍历每个章节进行翻译
-    for chapter in &chapters {
-        tracing::debug!(
-            job = %job.id,
-            chapter_idx = chapter.idx,
-            chapter_title = %chapter.title.as_deref().unwrap_or("(untitled)"),
-            "processing chapter",
-        );
-
-        // 查询当前章节下所有状态为 "active" 的段落（sections），按索引升序排列
-        let chapter_sections = entities::sections::Entity::find()
-            .filter(entities::sections::Column::ChapterId.eq(&chapter.id))
-            .filter(entities::sections::Column::Status.eq("active"))
-            .order_by_asc(entities::sections::Column::Idx)
-            .all(db)
-            .await?;
-
-        tracing::debug!(
-            job = %job.id,
-            chapter_idx = chapter.idx,
-            section_count = chapter_sections.len(),
-            "chapter sections loaded",
-        );
-
-        // 使用信号量控制段落翻译的并发数，避免同时发起过多请求
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
-        let mut tasks = tokio::task::JoinSet::new();
-
-        // 为每个段落创建异步翻译任务
-        for sec in chapter_sections {
-            // 获取信号量许可（如果已达并发上限则会等待）
-            let permit = semaphore.clone().acquire_owned().await.unwrap();
-            // 克隆必要的变量，因为异步任务需要 'static 生命周期
-            let db_clone = db.clone();
-            let cache_clone = cache.clone();
-            let user_id = job.user_id.clone();
-            let model = model.clone();
-            let provider_cfg = provider_cfg.clone();
-            let temperature = temperature;
-            let source_lang = source_lang.clone();
-            let target_lang = target_lang.clone();
-            let extra_params = extra_params.clone();
-            let limiter_clone = llm_limiter.clone();
-
-            // 生成异步翻译任务
-            tasks.spawn(async move {
-                let _permit = permit; // 持有许可直到任务完成
-                // 根据提供商配置构建翻译提供者实例
-                let provider = build_provider(&provider_cfg);
-                // 创建翻译服务实例并设置速率限制器
-                let service = TranslationService::new(&db_clone, &cache_clone, provider.as_ref())
-                    .with_limiter(&limiter_clone);
-                // 执行段落翻译
-                let result = service.translate_section(
-                    &sec, &user_id, false, &model,
-                    temperature, &source_lang, &target_lang, &extra_params,
-                ).await;
-                (sec.id, result) // 返回段落ID和翻译结果
-            });
-        }
-
-        // 等待当前章节的所有翻译任务完成，并收集错误信息
-        while let Some(res) = tasks.join_next().await {
-            match res {
-                Ok((sec_id, result)) => {
-                    if let Err(e) = result {
-                        // 记录翻译失败的最后一条错误（不会中断整个任务，继续翻译后续段落）
-                        last_error = Some(format!("{:?}", e));
-                        tracing::warn!("worker translate error for section {}: {:?}", sec_id, e);
-                    }
-                }
-                Err(e) => {
-                    // 任务Join错误（如 panic 或被取消）
-                    last_error = Some(format!("task join error: {:?}", e));
-                }
-            }
-        }
-
-        // 一个章节的所有段落翻译完成，更新计数和进度
-        completed += 1;
-        let progress = completed as f64 / total;
-        tracing::debug!(
-            job = %job.id,
-            chapter_idx = chapter.idx,
-            progress = format!("{:.0}%", progress * 100.0),
-            "chapter done",
-        );
-        // 将当前进度持久化到数据库
-        update_progress(db, &job.id, progress).await?;
-    }
-
-    // 所有章节处理完毕，判断最终状态
-    let (final_status, final_progress) = if completed == chapters.len() {
-        ("done", 1.0)
-    } else if job.retry_count < job.max_retries {
-        ("retrying", completed as f64 / total)
-    } else {
-        ("failed", completed as f64 / total)
-    };
-
-    // 将任务标记为最终状态
-    if final_status == "retrying" {
-        let new_retry_count = job.retry_count + 1;
-        finish_job_with_retry(db, &job.id, "retrying", final_progress, last_error, new_retry_count).await?;
-    } else {
-        finish_job(db, &job.id, final_status, final_progress, last_error).await?;
-    }
-
-    tracing::info!(
-        job = %job.id,
-        status = final_status,
-        progress = format!("{:.0}%", final_progress * 100.0),
-        retry_count = if final_status == "retrying" { job.retry_count + 1 } else { job.retry_count },
-        "job finished",
-    );
-    Ok(())
-}
-async fn update_progress(
-    db: &DatabaseConnection,
-    job_id: &str,
-    progress: f64,
-) -> Result<(), sea_orm::DbErr> {
-    let now = chrono::Utc::now().timestamp();
-    entities::translation_jobs::Entity::update_many()
-        .col_expr(
-            entities::translation_jobs::Column::Progress,
-            Expr::value(progress),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::UpdatedAt,
-            Expr::value(now),
-        )
-        .filter(entities::translation_jobs::Column::Id.eq(job_id))
-        .exec(db)
-        .await?;
-    Ok(())
-}
-
-async fn finish_job(
-    db: &DatabaseConnection,
-    job_id: &str,
-    status: &str,
-    progress: f64,
-    error: Option<String>,
-) -> Result<(), sea_orm::DbErr> {
-    let now = chrono::Utc::now().timestamp();
-    entities::translation_jobs::Entity::update_many()
-        .col_expr(
-            entities::translation_jobs::Column::Status,
-            Expr::value(status),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::Progress,
-            Expr::value(progress),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::ErrorMessage,
-            Expr::value(error),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::UpdatedAt,
-            Expr::value(now),
-        )
-        .filter(entities::translation_jobs::Column::Id.eq(job_id))
-        .exec(db)
-        .await?;
-    Ok(())
-}
-
-async fn finish_job_with_retry(
-    db: &DatabaseConnection,
-    job_id: &str,
-    status: &str,
-    progress: f64,
-    error: Option<String>,
-    retry_count: i64,
-) -> Result<(), sea_orm::DbErr> {
-    let now = chrono::Utc::now().timestamp();
-    entities::translation_jobs::Entity::update_many()
-        .col_expr(
-            entities::translation_jobs::Column::Status,
-            Expr::value(status),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::Progress,
-            Expr::value(progress),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::ErrorMessage,
-            Expr::value(error),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::RetryCount,
-            Expr::value(retry_count),
-        )
-        .col_expr(
-            entities::translation_jobs::Column::UpdatedAt,
-            Expr::value(now),
-        )
-        .filter(entities::translation_jobs::Column::Id.eq(job_id))
-        .exec(db)
-        .await?;
-    Ok(())
 }

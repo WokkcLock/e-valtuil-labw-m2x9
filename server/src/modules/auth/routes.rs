@@ -1,12 +1,15 @@
-use axum::routing::{get, post};
 use axum::Router;
+use axum::routing::{get, post};
 
-use crate::state::AppState;
 use super::handlers;
+use crate::state::AppState;
 
 pub fn auth_routes() -> Router<AppState> {
     Router::new()
-        .route("/auth/register/send-code", post(handlers::register_send_code))
+        .route(
+            "/auth/register/send-code",
+            post(handlers::register_send_code),
+        )
         .route("/auth/register", post(handlers::register))
         .route("/auth/login", post(handlers::login))
         .route("/auth/logout", post(handlers::logout))

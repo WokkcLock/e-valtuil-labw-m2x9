@@ -3,8 +3,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::error::AppError;
 use super::{ProviderRequest, ProviderResponse, TranslateProvider};
+use crate::error::AppError;
 
 #[derive(Debug, Clone)]
 pub struct OpenAIResponsesProvider {
@@ -56,7 +56,10 @@ struct ContentItem {
 
 #[async_trait]
 impl TranslateProvider for OpenAIResponsesProvider {
-    async fn translate(&self, request: ProviderRequest) -> crate::error::AppResult<ProviderResponse> {
+    async fn translate(
+        &self,
+        request: ProviderRequest,
+    ) -> crate::error::AppResult<ProviderResponse> {
         let instructions = format!(
             "{}\n\n{}\n\nDirection: {}",
             request.system_prompt,
@@ -71,7 +74,10 @@ impl TranslateProvider for OpenAIResponsesProvider {
         let input = if request.context_before.is_empty() {
             request.source_text
         } else {
-            format!("Previous context:\n{}\n\nTranslate:\n{}", request.context_before, request.source_text)
+            format!(
+                "Previous context:\n{}\n\nTranslate:\n{}",
+                request.context_before, request.source_text
+            )
         };
 
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
@@ -89,12 +95,18 @@ impl TranslateProvider for OpenAIResponsesProvider {
             })
             .send()
             .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("OpenAI Responses request failed: {}", e)))?;
+            .map_err(|e| {
+                AppError::Internal(anyhow::anyhow!("OpenAI Responses request failed: {}", e))
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Internal(anyhow::anyhow!("OpenAI Responses API error {}: {}", status, body)));
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "OpenAI Responses API error {}: {}",
+                status,
+                body
+            )));
         }
 
         let api_resp: ResponsesApiResponse = resp

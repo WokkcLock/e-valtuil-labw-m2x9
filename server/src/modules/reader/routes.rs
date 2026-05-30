@@ -1,13 +1,16 @@
-use axum::routing::{get, put};
 use axum::Router;
+use axum::routing::{get, put};
 
-use crate::state::AppState;
 use super::handlers;
+use crate::state::AppState;
 
 pub fn reader_routes() -> Router<AppState> {
     Router::new()
         .route("/novels/{novel_id}/toc", get(handlers::get_toc))
-        .route("/novels/{novel_id}/segments", get(handlers::get_segment))
+        .route("/novels/{novel_id}/chapters", get(handlers::get_chapter))
         .route("/novels/{novel_id}/progress", get(handlers::get_progress))
-        .route("/novels/{novel_id}/progress", put(handlers::update_progress))
+        .route(
+            "/novels/{novel_id}/progress",
+            put(handlers::update_progress),
+        )
 }

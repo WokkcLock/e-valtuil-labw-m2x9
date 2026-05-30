@@ -1,5 +1,5 @@
 use crate::entities;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, ActiveValue::Set};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
 
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
