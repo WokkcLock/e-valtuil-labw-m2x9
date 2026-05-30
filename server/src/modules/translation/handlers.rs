@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect,
+    QueryOrder,
 };
 
 use crate::entities;
@@ -148,32 +148,10 @@ pub async fn prefetch_translate(
     let chapter_start = req.chapter_start_index.unwrap_or(0);
     let chapter_end = req.chapter_end_index.unwrap_or(-1);
 
-    // Check for existing queued/running job (dedup)
-    let existing = entities::translation_jobs::Entity::find()
-        .filter(entities::translation_jobs::Column::UserId.eq(&auth_user.user.id))
-        .filter(entities::translation_jobs::Column::NovelId.eq(&req.novel_id))
-        .filter(
-            Condition::any()
-                .add(entities::translation_jobs::Column::Status.eq("queued"))
-                .add(entities::translation_jobs::Column::Status.eq("running"))
-                .add(entities::translation_jobs::Column::Status.eq("retrying")),
-        )
-        .order_by_desc(entities::translation_jobs::Column::CreatedAt)
-        .limit(1)
-        .one(&state.db)
-        .await?;
-
-    if let Some(job) = existing {
-        let job: TranslationJob = TranslationJob::from(job);
-        return Ok(crate::error::ApiResponse::success_with(PrefetchResponse {
-            job_id: job.id,
-            status: job.status,
-        }));
-    }
-
-    // Resolve chapter range to chapter IDs
+    // 查询指定范围内未预取的章节
     let mut chapter_query = entities::chapters::Entity::find()
-        .filter(entities::chapters::Column::NovelId.eq(&req.novel_id));
+        .filter(entities::chapters::Column::NovelId.eq(&req.novel_id))
+        .filter(entities::chapters::Column::IsPrefetch.eq(false));
     if chapter_start > 0 {
         chapter_query =
             chapter_query.filter(entities::chapters::Column::NovelIndex.gte(chapter_start));
@@ -190,10 +168,21 @@ pub async fn prefetch_translate(
     let target_ids: Vec<String> = chapters.into_iter().map(|c| c.id).collect();
     if target_ids.is_empty() {
         return Err(crate::error::AppError::BadRequest(
-            "no_chapters_in_range".into(),
+            "no_unprefetched_chapters_in_range".into(),
         ));
     }
 
+    // 标记候选章节为已入队预取
+    entities::chapters::Entity::update_many()
+        .col_expr(
+            entities::chapters::Column::IsPrefetch,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .filter(entities::chapters::Column::Id.is_in(&target_ids))
+        .exec(&state.db)
+        .await?;
+
+    // 创建 prefetch job
     let id = format!("tj_{}", uuid::Uuid::now_v7());
     let now = chrono::Utc::now().timestamp();
 

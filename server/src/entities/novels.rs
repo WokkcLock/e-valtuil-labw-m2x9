@@ -17,6 +17,7 @@ pub struct Model {
     pub source_language: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub all_prefetched: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

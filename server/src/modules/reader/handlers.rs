@@ -2,7 +2,8 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::Response;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 use uuid::Uuid;
 
@@ -176,40 +177,77 @@ async fn trigger_prefetch(
     window: i32,
 ) -> Result<(), AppError> {
     use sea_orm::ActiveModelTrait;
+    use sea_orm::sea_query::Expr;
 
-    // Check for existing queued/running job
-    let existing = entities::translation_jobs::Entity::find()
-        .filter(entities::translation_jobs::Column::UserId.eq(user_id))
-        .filter(entities::translation_jobs::Column::NovelId.eq(novel_id))
-        .filter(
-            Condition::any()
-                .add(entities::translation_jobs::Column::Status.eq("queued"))
-                .add(entities::translation_jobs::Column::Status.eq("running"))
-                .add(entities::translation_jobs::Column::Status.eq("retrying")),
-        )
+    // 1. 检查小说是否已全部预取完成
+    let novel = entities::novels::Entity::find_by_id(novel_id)
         .one(db)
-        .await?;
+        .await?
+        .ok_or_else(|| AppError::NotFound("novel_not_found".into()))?;
 
-    if existing.is_some() {
+    if novel.all_prefetched {
         return Ok(());
     }
 
-    // Resolve chapter range to IDs
-    let start = current_chapter_index + 1;
-    let end = current_chapter_index + window as i64;
-    let chapters = entities::chapters::Entity::find()
+    // 2. 查询未预取的候选章节（向后优先）
+    let window = window as i64;
+    let forward: Vec<entities::chapters::Model> = entities::chapters::Entity::find()
         .filter(entities::chapters::Column::NovelId.eq(novel_id))
-        .filter(entities::chapters::Column::NovelIndex.gte(start))
-        .filter(entities::chapters::Column::NovelIndex.lte(end))
+        .filter(entities::chapters::Column::NovelIndex.gt(current_chapter_index))
+        .filter(entities::chapters::Column::IsPrefetch.eq(false))
         .order_by_asc(entities::chapters::Column::NovelIndex)
+        .limit(Some(window as u64))
         .all(db)
         .await?;
 
-    let target_ids: Vec<String> = chapters.into_iter().map(|c| c.id).collect();
-    if target_ids.is_empty() {
+    let forward_count = forward.len() as i64;
+    let remaining = window - forward_count;
+
+    let backward: Vec<entities::chapters::Model> = if remaining > 0 {
+        entities::chapters::Entity::find()
+            .filter(entities::chapters::Column::NovelId.eq(novel_id))
+            .filter(entities::chapters::Column::NovelIndex.lte(current_chapter_index))
+            .filter(entities::chapters::Column::IsPrefetch.eq(false))
+            .order_by_desc(entities::chapters::Column::NovelIndex)
+            .limit(Some(remaining as u64))
+            .all(db)
+            .await?
+    } else {
+        Vec::new()
+    };
+
+    // 3. 合并候选（forward 正序在前，backward 反转后追加）
+    let mut candidates = forward;
+    let mut backward_sorted = backward;
+    backward_sorted.reverse();
+    candidates.extend(backward_sorted);
+
+    if candidates.is_empty() {
+        // 没有未预取的章节了，标记小说为全部预取完成
+        entities::novels::Entity::update_many()
+            .col_expr(
+                entities::novels::Column::AllPrefetched,
+                Expr::value(true),
+            )
+            .filter(entities::novels::Column::Id.eq(novel_id))
+            .exec(db)
+            .await?;
         return Ok(());
     }
 
+    let target_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
+
+    // 4. 标记候选章节为已入队预取
+    entities::chapters::Entity::update_many()
+        .col_expr(
+            entities::chapters::Column::IsPrefetch,
+            Expr::value(true),
+        )
+        .filter(entities::chapters::Column::Id.is_in(&target_ids))
+        .exec(db)
+        .await?;
+
+    // 5. 创建 prefetch job
     let now = chrono::Utc::now().timestamp();
     let job = entities::translation_jobs::ActiveModel {
         id: Set(format!("tj_{}", Uuid::new_v4())),

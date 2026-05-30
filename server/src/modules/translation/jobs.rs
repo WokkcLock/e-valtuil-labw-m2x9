@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -562,6 +562,7 @@ async fn finalize_job(
 ) -> Result<(), sea_orm::DbErr> {
     if failed_ids.is_empty() {
         finish_job(db, &job.id, "done", total, None, None).await?;
+        check_and_mark_all_prefetched(db, &job.novel_id).await?;
         tracing::info!(
             job = %job.id,
             kind = %job.job_kind,
@@ -680,4 +681,30 @@ async fn recover_running_jobs(db: &DatabaseConnection) {
         }
         Err(e) => tracing::error!("failed to recover jobs: {:?}", e),
     }
+}
+
+/// Job 完成后检查小说是否所有章节都已预取，若是则标记 all_prefetched = true
+async fn check_and_mark_all_prefetched(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> Result<(), sea_orm::DbErr> {
+    let remaining = entities::chapters::Entity::find()
+        .filter(entities::chapters::Column::NovelId.eq(novel_id))
+        .filter(entities::chapters::Column::IsPrefetch.eq(false))
+        .count(db)
+        .await?;
+
+    if remaining == 0 {
+        entities::novels::Entity::update_many()
+            .col_expr(
+                entities::novels::Column::AllPrefetched,
+                Expr::value(true),
+            )
+            .filter(entities::novels::Column::Id.eq(novel_id))
+            .exec(db)
+            .await?;
+        tracing::info!(novel = %novel_id, "all chapters prefetched");
+    }
+
+    Ok(())
 }

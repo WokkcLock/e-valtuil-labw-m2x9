@@ -116,6 +116,7 @@ pub async fn upload_novel(
         source_language: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
+        all_prefetched: Set(false),
     };
     novel_model.insert(&state.db).await?;
 
@@ -139,6 +140,7 @@ pub async fn upload_novel(
             source_text: Set(chapter.source_text.clone()),
             source_text_hash: Set(source_text_hash),
             source_text_scalar_count: Set(chapter.source_text.chars().count() as i64),
+            is_prefetch: Set(false),
         };
         ch.insert(&state.db).await?;
     }
@@ -170,7 +172,7 @@ pub async fn upload_novel(
     // Auto-queue translation for chapter 1
     if !chapter_ids.is_empty() {
         let first_chapter_id = chapter_ids[0].clone();
-        let target_ids = vec![first_chapter_id];
+        let target_ids = vec![first_chapter_id.clone()];
         let job_id = format!("tj_{}", Uuid::now_v7());
         let job = entities::translation_jobs::ActiveModel {
             id: Set(job_id),
@@ -189,6 +191,16 @@ pub async fn upload_novel(
             last_error_code: Set(None),
         };
         job.insert(&state.db).await?;
+
+        // Mark chapter 1 as prefetched
+        entities::chapters::Entity::update_many()
+            .col_expr(
+                entities::chapters::Column::IsPrefetch,
+                sea_orm::sea_query::Expr::value(true),
+            )
+            .filter(entities::chapters::Column::Id.eq(&first_chapter_id))
+            .exec(&state.db)
+            .await?;
     }
 
     // Async: detect source language
