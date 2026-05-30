@@ -4,6 +4,7 @@
       :toc="reader.toc"
       :currentIdx="reader.currentIdx"
       :isOpen="tocOpen"
+      :showTranslation="translationStore.enabled"
       @select="handleTocSelect"
       @close="tocOpen = false"
     />
@@ -39,10 +40,10 @@
           </template>
         </div>
         <button
-          class="btn-secondary"
+          class="btn-translation"
           :class="{ active: translationStore.enabled }"
           @click="handleToggleTranslation"
-        >译</button>
+        >{{ translationStore.enabled ? '译文' : '原文' }}</button>
       </div>
 
       <ProgressBar :percent="reader.progressPercent()" />
@@ -59,8 +60,8 @@
           maxWidth: settings.maxLineWidth + 'px',
         }"
       >
-        <h3 v-if="reader.currentChapter.title" class="chapter-title">
-          {{ reader.currentChapter.title }}
+        <h3 v-if="displayTitle" class="chapter-title">
+          {{ displayTitle }}
         </h3>
         <div class="sections-container" v-if="translationStore.enabled && translationStore.sortedSections.length > 0">
           <SectionRenderer
@@ -99,7 +100,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { useReaderStore } from '../stores/reader'
 import { useTranslationStore } from '../stores/translation'
@@ -119,6 +120,13 @@ const settings = useSettingsStore()
 
 const title = (route.query.title as string) || 'Untitled'
 const tocOpen = ref(false)
+
+const displayTitle = computed(() => {
+  const ch = reader.currentChapter
+  if (!ch) return null
+  if (translationStore.enabled && ch.translated_title) return ch.translated_title
+  return ch.title
+})
 
 // Source language state
 const sourceLanguage = ref<string | null>(null)
@@ -206,6 +214,16 @@ async function handleToggleTranslation() {
   if (translationStore.enabled && reader.currentChapter) {
     await loadTranslationData()
     await translationStore.loadStaleCount(reader.novelId)
+    await refreshCurrentTitle()
+    startTocRefresh()
+  } else {
+    stopTocRefresh()
+  }
+}
+
+async function refreshCurrentTitle() {
+  if (reader.currentChapter) {
+    await reader.loadChapter(reader.currentIdx)
   }
 }
 
@@ -236,15 +254,34 @@ async function handleRetranslateSections(sectionIds: string[]) {
   translationStore.startPolling(reader.novelId, reader.currentChapter!.id)
 }
 
+// 翻译模式下定期刷新 TOC（用于捕获后台 Worker 新翻译的章节标题）
+let tocRefreshTimer: ReturnType<typeof setInterval> | null = null
+
+function startTocRefresh() {
+  stopTocRefresh()
+  tocRefreshTimer = setInterval(() => {
+    reader.loadToc(reader.novelId, title)
+  }, 5000)
+}
+
+function stopTocRefresh() {
+  if (tocRefreshTimer) {
+    clearInterval(tocRefreshTimer)
+    tocRefreshTimer = null
+  }
+}
+
 onMounted(async () => {
   await reader.resumeReading(props.novelId, title)
   await Promise.all([loadTranslationData(), loadSourceLanguage()])
   saveTimer = setInterval(() => reader.saveProgress(), 3000)
+  if (translationStore.enabled) startTocRefresh()
 })
 
 onUnmounted(() => {
   reader.saveProgress()
   translationStore.stopPolling()
+  stopTocRefresh()
   if (saveTimer) clearInterval(saveTimer)
 })
 </script>
@@ -389,6 +426,33 @@ onUnmounted(() => {
 
 .lang-input:focus {
   border-color: var(--color-primary, #4a90d9);
+}
+
+.btn-translation {
+  background-color: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+  border: 1px solid var(--color-border);
+  padding: 4px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  transition: all 0.2s;
+  user-select: none;
+}
+
+.btn-translation:hover {
+  background-color: var(--color-border);
+  color: var(--color-text);
+}
+
+.btn-translation.active {
+  background-color: var(--color-primary);
+  color: #fff;
+  border-color: var(--color-primary);
+}
+
+.btn-translation.active:hover {
+  background-color: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
 }
 
 @media (min-width: 1024px) {

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub struct TocItem {
     pub novel_index: i64,
     pub title: Option<String>,
+    pub translated_title: Option<String>,
     pub source_text_scalar_count: i64,
 }
 
@@ -18,6 +19,7 @@ pub struct ChapterResponse {
     pub id: String,
     pub novel_index: i64,
     pub title: Option<String>,
+    pub translated_title: Option<String>,
     pub source_text: String,
     pub source_text_scalar_count: i64,
     pub total_chapters: i64,

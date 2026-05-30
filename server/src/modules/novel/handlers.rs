@@ -141,6 +141,7 @@ pub async fn upload_novel(
             source_text_hash: Set(source_text_hash),
             source_text_scalar_count: Set(chapter.source_text.chars().count() as i64),
             is_prefetch: Set(false),
+            translated_title: Set(None),
         };
         ch.insert(&state.db).await?;
     }

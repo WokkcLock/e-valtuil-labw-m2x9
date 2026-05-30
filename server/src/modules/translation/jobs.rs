@@ -295,6 +295,48 @@ async fn execute_prefetch_chapters(
     let mut last_error: Option<String> = None;
 
     for chapter_id in chapter_ids {
+        // 先翻译章节标题（轻量，快速完成；失败不阻塞 sections 翻译）
+        if let Some(chapter) = entities::chapters::Entity::find_by_id(chapter_id)
+            .one(db)
+            .await?
+        {
+            if let Some(ref title) = chapter.title {
+                let provider = build_provider(provider_cfg);
+                let service =
+                    TranslationService::new(db, cache, provider.as_ref())
+                        .with_limiter(llm_limiter);
+                match service
+                    .translate_title(
+                        title,
+                        source_lang,
+                        target_lang,
+                        model,
+                        temperature,
+                        extra_params,
+                    )
+                    .await
+                {
+                    Ok(translated) => {
+                        entities::chapters::Entity::update_many()
+                            .col_expr(
+                                entities::chapters::Column::TranslatedTitle,
+                                Expr::value(translated),
+                            )
+                            .filter(entities::chapters::Column::Id.eq(chapter_id))
+                            .exec(db)
+                            .await?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "worker translate title error for chapter {}: {:?}",
+                            chapter_id,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
         let sections = entities::chapter_sections::Entity::find()
             .filter(entities::chapter_sections::Column::ChapterId.eq(chapter_id))
             .filter(entities::chapter_sections::Column::Status.eq("active"))
@@ -411,6 +453,7 @@ async fn execute_retranslate_sections(
     // These IDs must be treated as failures instead of being silently dropped.
     let requested: HashSet<String> = section_ids.iter().cloned().collect();
     let found: HashSet<String> = sections.iter().map(|s| s.id.clone()).collect();
+    let chapter_ids: HashSet<String> = sections.iter().map(|s| s.chapter_id.clone()).collect();
 
     let mut failed_ids: Vec<String> = section_ids
         .iter()
@@ -431,6 +474,37 @@ async fn execute_retranslate_sections(
             "missing_or_inactive_sections: {}",
             failed_ids.join(",")
         ));
+    }
+
+    // 先重译涉及的章节标题
+    for ch_id in &chapter_ids {
+        if let Some(chapter) = entities::chapters::Entity::find_by_id(ch_id).one(db).await? {
+            if let Some(ref title) = chapter.title {
+                let provider = build_provider(provider_cfg);
+                let service = TranslationService::new(db, cache, provider.as_ref())
+                    .with_limiter(llm_limiter);
+                if let Ok(translated) = service
+                    .translate_title(
+                        title,
+                        source_lang,
+                        target_lang,
+                        model,
+                        temperature,
+                        extra_params,
+                    )
+                    .await
+                {
+                    entities::chapters::Entity::update_many()
+                        .col_expr(
+                            entities::chapters::Column::TranslatedTitle,
+                            Expr::value(translated),
+                        )
+                        .filter(entities::chapters::Column::Id.eq(ch_id))
+                        .exec(db)
+                        .await?;
+                }
+            }
+        }
     }
 
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));

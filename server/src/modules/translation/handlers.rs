@@ -525,6 +525,12 @@ pub async fn get_chapter_translation(
         return Err(crate::error::AppError::NotFound("no_sections_found".into()));
     }
 
+    // 获取章节标题翻译
+    let translated_title = entities::chapters::Entity::find_by_id(&chapter_id)
+        .one(&state.db)
+        .await?
+        .and_then(|ch| ch.translated_title);
+
     let mut section_translations = Vec::with_capacity(sections.len());
     let mut all_ready = true;
 
@@ -567,6 +573,7 @@ pub async fn get_chapter_translation(
 
     Ok(crate::error::ApiResponse::success_with(
         ChapterTranslationResponse {
+            translated_title,
             translated_text,
             sections: section_translations,
         },

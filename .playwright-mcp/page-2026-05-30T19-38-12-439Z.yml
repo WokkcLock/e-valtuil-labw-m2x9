@@ -1,0 +1,100 @@
+- generic [ref=e3]:
+  - navigation [ref=e16]:
+    - generic [ref=e17]:
+      - link "Elab Reader" [ref=e18] [cursor=pointer]:
+        - /url: /
+      - generic [ref=e19]:
+        - button "☾" [ref=e20] [cursor=pointer]
+        - link "⚙" [ref=e21] [cursor=pointer]:
+          - /url: /settings
+        - generic [ref=e22]: wiz@lec.com
+        - button "Logout" [ref=e23] [cursor=pointer]
+  - main [ref=e4]:
+    - generic [ref=e41]:
+      - complementary [ref=e42]:
+        - generic [ref=e43]:
+          - heading "Chapters" [level=3] [ref=e44]
+          - button "✕" [ref=e45] [cursor=pointer]
+        - list:
+          - listitem [ref=e46] [cursor=pointer]:
+            - generic [ref=e47]: "1"
+            - generic: 目次
+          - listitem [ref=e48] [cursor=pointer]:
+            - generic [ref=e49]: "2"
+            - generic: １話 今どき、ループとかやり直しとかずいぶんとありきたりで安っぽい展開でござるよね！
+          - listitem [ref=e50] [cursor=pointer]:
+            - generic [ref=e51]: "3"
+            - generic: ２話 総集編でもやるつもりかって感じなんでござるが！
+          - listitem [ref=e52] [cursor=pointer]:
+            - generic [ref=e53]: "4"
+            - generic: ３話 ＲＰＧでよくいる複数同時に倒さないと復活する系の奴だったんだよ
+          - listitem [ref=e54] [cursor=pointer]:
+            - generic [ref=e55]: "5"
+            - generic: ４話 どうせ異世界に行くためにトラックに突っ込むことに
+          - listitem [ref=e56] [cursor=pointer]:
+            - generic [ref=e57]: "6"
+            - generic: ５話 それはそれとしてもう一回死んでもらうしかないかな
+          - listitem [ref=e58] [cursor=pointer]:
+            - generic [ref=e59]: "7"
+            - generic: ６話 相変わらずのアンチヒロインムーブ
+          - listitem [ref=e60] [cursor=pointer]:
+            - generic [ref=e61]: "8"
+            - generic: ７話 だからって何でそんな知らない奴にあげなきゃいけないのかな？
+          - listitem [ref=e62] [cursor=pointer]:
+            - generic [ref=e63]: "9"
+            - generic: ８話 セイラがあふれた世界で、拙者だけが襲われない
+          - listitem [ref=e64] [cursor=pointer]:
+            - generic [ref=e65]: "10"
+            - generic: ９話 なにやら異世界転生モノの導入のような光景
+          - listitem [ref=e66] [cursor=pointer]:
+            - generic [ref=e67]: "11"
+            - generic: 10話 幕間 こんなに美しい女神様があなたに随伴するのよ？ 感涙するといいわ！
+          - listitem [ref=e68] [cursor=pointer]:
+            - generic [ref=e69]: "12"
+            - generic: 11話 なぜか世界中で認証に使えて偽造不可という超テクノロジーのギルドカード
+          - listitem [ref=e70] [cursor=pointer]:
+            - generic [ref=e71]: "13"
+            - generic: 12話 ここから先は君自身の目で確かめてほしい
+          - listitem [ref=e72] [cursor=pointer]:
+            - generic [ref=e73]: "14"
+            - generic: 13話 何でも倒せる人が何でこんなことになってんだろうね
+          - listitem [ref=e74] [cursor=pointer]:
+            - generic [ref=e75]: "15"
+            - generic: 14話 私、拷問についてはそれなりに経験がありますし
+          - listitem [ref=e76] [cursor=pointer]:
+            - generic [ref=e77]: "16"
+            - generic: 15話 ゲームとかだと簡単そうにやってるけど、植物の同定ってかなり難易度高い
+          - listitem [ref=e78] [cursor=pointer]:
+            - generic [ref=e79]: "17"
+            - generic: 16話 じゃあ二人の事情はわかったし、続きをしたいんならどうぞ
+          - listitem [ref=e80] [cursor=pointer]:
+            - generic [ref=e81]: "18"
+            - generic: 17話 全てにおいてモンスターならこんなもんでよかろうという舐めくさった感じ
+          - listitem [ref=e82] [cursor=pointer]:
+            - generic [ref=e83]: "19"
+            - generic: 18話 我こそが戦場の支配者！ その力をとくと目に焼き付けるがよいわぁ！
+          - listitem [ref=e84] [cursor=pointer]:
+            - generic [ref=e85]: "20"
+            - generic: 19話 幕間 拍子抜けだね。それとも何か企んでるのかな？
+          - listitem [ref=e86] [cursor=pointer]:
+            - generic [ref=e87]: "21"
+            - generic: 番外編 －書き下ろし－ 弟子
+          - listitem [ref=e88] [cursor=pointer]:
+            - generic [ref=e89]: "22"
+            - generic: 奥付
+      - generic [ref=e90]:
+        - generic [ref=e91]:
+          - button "☰" [ref=e92] [cursor=pointer]
+          - heading "即死チートが最強すぎて、異世界のやつらがまるで相手にならないんですが。 12 (アース・スターノベル)" [level=2] [ref=e93]
+          - generic [ref=e95]:
+            - text: Japanese
+            - button "✎" [ref=e96] [cursor=pointer]
+          - button "原文" [active] [ref=e116] [cursor=pointer]
+        - generic [ref=e101]: 5%
+        - article [ref=e110]:
+          - heading "目次" [level=3] [ref=e117]
+          - generic [ref=e118]: contents ACT1 １話 今どき、ループとかやり直しとかずいぶんとありきたりで安っぽい展開でござるよね！ ２話 総集編でもやるつもりかって感じなんでござるが！ ３話 ＲＰＧでよくいる複数同時に倒さないと復活する系の奴だったんだよ ４話 どうせ異世界に行くためにトラックに突っ込むことに ５話 それはそれとしてもう一回死んでもらうしかないかな ６話 相変わらずのアンチヒロインムーブ ７話 だからって何でそんな知らない奴にあげなきゃいけないのかな？ ８話 セイラがあふれた世界で、拙者だけが襲われない ９話 なにやら異世界転生モノの導入のような光景 10話 幕間 こんなに美しい女神様があなたに随伴するのよ？ 感涙するといいわ！ ACT2 11話 なぜか世界中で認証に使えて偽造不可という超テクノロジーのギルドカード 12話 ここから先は君自身の目で確かめてほしい 13話 何でも倒せる人が何でこんなことになってんだろうね 14話 私、拷問についてはそれなりに経験がありますし 15話 ゲームとかだと簡単そうにやってるけど、植物の同定ってかなり難易度高い 16話 じゃあ二人の事情はわかったし、続きをしたいんならどうぞ 17話 全てにおいてモンスターならこんなもんでよかろうという舐めくさった感じ 18話 我こそが戦場の支配者！ その力をとくと目に焼き付けるがよいわぁ！ 19話 幕間 拍子抜けだね。それとも何か企んでるのかな？ 番外編 －書き下ろし－ 弟子 特別書き下ろし 質問コーナー７
+        - generic [ref=e105]:
+          - button "← Previous" [disabled] [ref=e106] [cursor=pointer]
+          - generic [ref=e107]: 1 / 22
+          - button "Next →" [ref=e108] [cursor=pointer]

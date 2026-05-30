@@ -25,6 +25,7 @@ export interface SectionsStatusResponse {
 }
 
 export interface ChapterTranslationResponse {
+  translated_title: string | null
   translated_text: string
   sections: { id: string; translated_text: string }[]
 }

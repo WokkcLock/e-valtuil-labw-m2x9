@@ -3,6 +3,7 @@ import apiClient from './client'
 export interface TocItem {
   novel_index: number
   title: string | null
+  translated_title: string | null
   source_text_scalar_count: number
 }
 
@@ -10,6 +11,7 @@ export interface Chapter {
   id: string
   novel_index: number
   title: string | null
+  translated_title: string | null
   source_text: string
   source_text_scalar_count: number
   total_chapters: number

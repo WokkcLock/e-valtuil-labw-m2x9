@@ -13,7 +13,7 @@
         @click="$emit('select', item.novel_index)"
       >
         <span class="toc-idx">{{ item.novel_index + 1 }}</span>
-        <span class="toc-title">{{ item.title || `Chapter ${item.novel_index + 1}` }}</span>
+        <span class="toc-title">{{ (showTranslation && item.translated_title) || item.title || `Chapter ${item.novel_index + 1}` }}</span>
       </li>
     </ul>
   </aside>
@@ -26,6 +26,7 @@ defineProps<{
   toc: TocItem[]
   currentIdx: number
   isOpen: boolean
+  showTranslation: boolean
 }>()
 
 defineEmits<{ select: [idx: number]; close: [] }>()

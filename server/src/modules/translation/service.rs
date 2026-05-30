@@ -167,6 +167,37 @@ impl<'a> TranslationService<'a> {
         })
     }
 
+    /// Translate a chapter title. Uses a simple, focused prompt.
+    /// No cache/glossary/context — title translation is lightweight and idempotent.
+    pub async fn translate_title(
+        &self,
+        title: &str,
+        source_lang: &str,
+        target_lang: &str,
+        model: &str,
+        temperature: f32,
+        extra_params: &serde_json::Value,
+    ) -> AppResult<String> {
+        let system_prompt = format!(
+            "You are a professional translator. Translate the following chapter title from {} into {}. Output ONLY the translated title, nothing else.",
+            source_lang, target_lang,
+        );
+
+        let request = ProviderRequest {
+            source_text: title.to_string(),
+            direction: format!("{} -> {}", source_lang, target_lang),
+            model: model.to_string(),
+            temperature,
+            system_prompt,
+            glossary_text: String::new(),
+            context_before: String::new(),
+            extra_params: extra_params.clone(),
+        };
+
+        let response = self.call_with_retry(request).await?;
+        Ok(response.translated_text.trim().to_string())
+    }
+
     /// Build context before for a section (last 500 Unicode scalars of previous section in same chapter)
     async fn build_context_before_for_section(
         &self,

@@ -12,6 +12,7 @@ pub struct Model {
     pub source_text_hash: String,
     pub source_text_scalar_count: i64,
     pub is_prefetch: bool,
+    pub translated_title: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

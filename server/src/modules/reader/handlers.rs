@@ -32,6 +32,7 @@ pub async fn get_toc(
         .map(|c| TocItem {
             novel_index: c.novel_index,
             title: c.title,
+            translated_title: c.translated_title,
             source_text_scalar_count: c.source_text_scalar_count,
         })
         .collect();
@@ -68,6 +69,7 @@ pub async fn get_chapter(
         id: chapter.id,
         novel_index: chapter.novel_index,
         title: chapter.title,
+        translated_title: chapter.translated_title,
         source_text: chapter.source_text,
         source_text_scalar_count: chapter_scalar_count,
         total_chapters: total,

@@ -293,6 +293,7 @@ pub struct SectionsStatusResponse {
 
 #[derive(Debug, Serialize)]
 pub struct ChapterTranslationResponse {
+    pub translated_title: Option<String>,
     pub translated_text: String,
     pub sections: Vec<SectionTranslationItem>,
 }
