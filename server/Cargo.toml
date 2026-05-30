@@ -40,6 +40,7 @@ futures = "0.3"
 # File parsing
 epub = "2"
 html2text = "0.14"
+scraper = "0.22"
 
 # HTTP client (for translation API)
 reqwest = { version = "0.12", features = ["json"] }
