@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod cache;
 pub mod events;
 pub mod handlers;

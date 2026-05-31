@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
@@ -7,11 +7,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::entities;
+use crate::modules::translation::agent::{AgentConfig, create_default_agent};
 use crate::modules::translation::cache::TranslationCache;
+use crate::modules::translation::models::CacheKey;
 use crate::modules::translation::providers::build_provider;
 use crate::modules::translation::events::{EventBus, TranslationEvent, TranslationEventKind};
 use crate::modules::translation::rate_limiter::SharedLlmRateLimiter;
-use crate::modules::translation::service::TranslationService;
+use crate::modules::translation::service::{compute_glossary_version, compute_source_hash, PROMPT_VERSION};
 
 /// Number of jobs to prefetch from DB per batch.
 const JOB_BATCH_SIZE: usize = 10;
@@ -295,38 +297,150 @@ async fn execute_prefetch_chapters(
     max_concurrent: usize,
     event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
+    let _max_concurrent = max_concurrent; // kept for API compatibility; agent handles its own flow
     let total = chapter_ids.len() as i64;
     let mut attempt_done: i64 = 0;
     let mut failed_ids: Vec<String> = Vec::new();
     let mut last_error: Option<String> = None;
 
+    let direction = format!("{} -> {}", source_lang, target_lang);
+    let provider_name = {
+        let p = build_provider(provider_cfg);
+        p.name().to_string()
+    };
+
     for chapter_id in chapter_ids {
-        // 先翻译章节标题（轻量，快速完成；失败不阻塞 sections 翻译）
-        if let Some(chapter) = entities::chapters::Entity::find_by_id(chapter_id)
+        // Load chapter
+        let chapter = match entities::chapters::Entity::find_by_id(chapter_id)
             .one(db)
             .await?
         {
-            if let Some(ref title) = chapter.title {
-                let provider = build_provider(provider_cfg);
-                let service =
-                    TranslationService::new(db, cache, provider.as_ref())
-                        .with_limiter(llm_limiter);
-                match service
-                    .translate_title(
-                        title,
-                        source_lang,
-                        target_lang,
-                        model,
-                        temperature,
-                        extra_params,
-                    )
-                    .await
-                {
-                    Ok(translated) => {
+            Some(ch) => ch,
+            None => {
+                tracing::warn!(job = %job.id, "chapter {} not found, skipping", chapter_id);
+                failed_ids.push(chapter_id.clone());
+                attempt_done += 1;
+                update_progress(db, &job.id, attempt_done).await?;
+                event_bus.publish(TranslationEvent {
+                    novel_id: job.novel_id.clone(),
+                    kind: TranslationEventKind::JobProgress {
+                        job_id: job.id.clone(),
+                        done: attempt_done,
+                        total,
+                    },
+                });
+                continue;
+            }
+        };
+
+        // Load sections
+        let sections = entities::chapter_sections::Entity::find()
+            .filter(entities::chapter_sections::Column::ChapterId.eq(chapter_id))
+            .filter(entities::chapter_sections::Column::Status.eq("active"))
+            .order_by_asc(entities::chapter_sections::Column::SectionIdx)
+            .all(db)
+            .await?;
+
+        // Build inputs map: check cache for each section, skip cached ones
+        let mut inputs: HashMap<String, String> = HashMap::new();
+        for sec in &sections {
+            let source_hash = compute_source_hash(&sec.source_text);
+            let cache_key = CacheKey {
+                section_id: sec.id.clone(),
+                source_text_hash: source_hash,
+                prompt_version: PROMPT_VERSION,
+                direction: direction.clone(),
+            };
+            if let Some(_cached) = cache.get(&cache_key).await {
+                // Already cached — publish completion event
+                event_bus.publish(TranslationEvent {
+                    novel_id: job.novel_id.clone(),
+                    kind: TranslationEventKind::SectionCompleted {
+                        section_id: sec.id.clone(),
+                        chapter_id: chapter_id.clone(),
+                    },
+                });
+            } else {
+                inputs.insert(sec.id.clone(), sec.source_text.clone());
+            }
+        }
+
+        // Add title to inputs if present and not yet translated
+        if let Some(ref title) = chapter.title {
+            if chapter.translated_title.is_none() {
+                inputs.insert(chapter_id.clone(), title.clone());
+            }
+        }
+
+        let mut chapter_failed = false;
+
+        if !inputs.is_empty() {
+            // Acquire rate limiter permit
+            let _permit = llm_limiter.acquire().await;
+
+            // Create agent
+            let agent_config = AgentConfig {
+                db: db.clone(),
+                user_id: job.user_id.clone(),
+                novel_id: job.novel_id.clone(),
+                provider: build_provider(provider_cfg),
+                model: model.to_string(),
+                temperature,
+                extra_params: extra_params.clone(),
+            };
+            let agent = create_default_agent(agent_config);
+
+            // Call agent.translate
+            match agent.translate(inputs, source_lang, target_lang).await {
+                Ok(results) => {
+                    // Compute glossary version once per chapter
+                    let glossary_version =
+                        compute_glossary_version(db, &job.user_id, &job.novel_id).await;
+
+                    // Write cache for section results
+                    for sec in &sections {
+                        if let Some(translated) = results.get(&sec.id) {
+                            let source_hash = compute_source_hash(&sec.source_text);
+                            let cache_key = CacheKey {
+                                section_id: sec.id.clone(),
+                                source_text_hash: source_hash,
+                                prompt_version: PROMPT_VERSION,
+                                direction: direction.clone(),
+                            };
+                            if let Err(e) = cache
+                                .put(
+                                    &cache_key,
+                                    &job.user_id,
+                                    &job.novel_id,
+                                    &provider_name,
+                                    model,
+                                    glossary_version,
+                                    translated.clone(),
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    "worker cache write error for section {}: {:?}",
+                                    sec.id,
+                                    e
+                                );
+                            }
+                            event_bus.publish(TranslationEvent {
+                                novel_id: job.novel_id.clone(),
+                                kind: TranslationEventKind::SectionCompleted {
+                                    section_id: sec.id.clone(),
+                                    chapter_id: chapter_id.clone(),
+                                },
+                            });
+                        }
+                    }
+
+                    // Write translated title
+                    if let Some(translated_title) = results.get(chapter_id) {
                         entities::chapters::Entity::update_many()
                             .col_expr(
                                 entities::chapters::Column::TranslatedTitle,
-                                Expr::value(translated),
+                                Expr::value(translated_title.clone()),
                             )
                             .filter(entities::chapters::Column::Id.eq(chapter_id))
                             .exec(db)
@@ -338,91 +452,15 @@ async fn execute_prefetch_chapters(
                             },
                         });
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "worker translate title error for chapter {}: {:?}",
-                            chapter_id,
-                            e
-                        );
-                    }
                 }
-            }
-        }
-
-        let sections = entities::chapter_sections::Entity::find()
-            .filter(entities::chapter_sections::Column::ChapterId.eq(chapter_id))
-            .filter(entities::chapter_sections::Column::Status.eq("active"))
-            .order_by_asc(entities::chapter_sections::Column::SectionIdx)
-            .all(db)
-            .await?;
-
-        let mut chapter_failed = false;
-
-        if !sections.is_empty() {
-            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
-            let mut tasks = tokio::task::JoinSet::new();
-
-            for sec in sections {
-                let permit = semaphore.clone().acquire_owned().await.unwrap();
-                let db_clone = db.clone();
-                let cache_clone = cache.clone();
-                let user_id = job.user_id.clone();
-                let model = model.to_string();
-                let provider_cfg = provider_cfg.clone();
-                let temperature = temperature;
-                let source_lang = source_lang.to_string();
-                let target_lang = target_lang.to_string();
-                let extra_params = extra_params.clone();
-                let limiter_clone = llm_limiter.clone();
-
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let provider = build_provider(&provider_cfg);
-                    let service =
-                        TranslationService::new(&db_clone, &cache_clone, provider.as_ref())
-                            .with_limiter(&limiter_clone);
-                    let result = service
-                        .translate_section(
-                            &sec,
-                            &user_id,
-                            false,
-                            &model,
-                            temperature,
-                            &source_lang,
-                            &target_lang,
-                            &extra_params,
-                        )
-                        .await;
-                    (sec.id, result)
-                });
-            }
-
-            while let Some(res) = tasks.join_next().await {
-                match res {
-                    Ok((_sec_id, result)) => {
-                        if result.is_ok() {
-                            event_bus.publish(TranslationEvent {
-                                novel_id: job.novel_id.clone(),
-                                kind: TranslationEventKind::SectionCompleted {
-                                    section_id: _sec_id.clone(),
-                                    chapter_id: chapter_id.clone(),
-                                },
-                            });
-                        }
-                        if let Err(e) = result {
-                            chapter_failed = true;
-                            last_error = Some(format!("{:?}", e));
-                            tracing::warn!(
-                                "worker translate error for section {}: {:?}",
-                                _sec_id,
-                                e
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        chapter_failed = true;
-                        last_error = Some(format!("task join error: {:?}", e));
-                    }
+                Err(e) => {
+                    chapter_failed = true;
+                    last_error = Some(format!("{:?}", e));
+                    tracing::warn!(
+                        "worker agent translate error for chapter {}: {:?}",
+                        chapter_id,
+                        e
+                    );
                 }
             }
         }
@@ -466,11 +504,17 @@ async fn execute_retranslate_sections(
     temperature: f32,
     extra_params: &serde_json::Value,
     provider_cfg: &crate::config::LlmProviderConfig,
-    max_concurrent: usize,
+    _max_concurrent: usize,
     event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
+    let direction = format!("{} -> {}", source_lang, target_lang);
+    let provider_name = {
+        let p = build_provider(provider_cfg);
+        p.name().to_string()
+    };
     let total = section_ids.len() as i64;
 
+    // 1. Load sections from DB by section_ids
     let sections = entities::chapter_sections::Entity::find()
         .filter(entities::chapter_sections::Column::NovelId.eq(&job.novel_id))
         .filter(entities::chapter_sections::Column::Status.eq("active"))
@@ -479,8 +523,7 @@ async fn execute_retranslate_sections(
         .all(db)
         .await?;
 
-    // Detect requested targets that are no longer resolvable as active sections.
-    // These IDs must be treated as failures instead of being silently dropped.
+    // 2. Check for missing/inactive sections -> add to failed_ids
     let requested: HashSet<String> = section_ids.iter().cloned().collect();
     let found: HashSet<String> = sections.iter().map(|s| s.id.clone()).collect();
     let chapter_ids: HashSet<String> = sections.iter().map(|s| s.chapter_id.clone()).collect();
@@ -506,120 +549,130 @@ async fn execute_retranslate_sections(
         ));
     }
 
-    // 先重译涉及的章节标题
+    // 3. Build inputs map (NO cache check for retranslate — always force fresh translation)
+    let mut inputs: HashMap<String, String> = HashMap::new();
+    for sec in &sections {
+        inputs.insert(sec.id.clone(), sec.source_text.clone());
+    }
+
+    // Add titles for all chapters that contain these sections
     for ch_id in &chapter_ids {
         if let Some(chapter) = entities::chapters::Entity::find_by_id(ch_id).one(db).await? {
             if let Some(ref title) = chapter.title {
-                let provider = build_provider(provider_cfg);
-                let service = TranslationService::new(db, cache, provider.as_ref())
-                    .with_limiter(llm_limiter);
-                if let Ok(translated) = service
-                    .translate_title(
-                        title,
-                        source_lang,
-                        target_lang,
-                        model,
-                        temperature,
-                        extra_params,
-                    )
-                    .await
-                {
-                    entities::chapters::Entity::update_many()
-                        .col_expr(
-                            entities::chapters::Column::TranslatedTitle,
-                            Expr::value(translated),
-                        )
-                        .filter(entities::chapters::Column::Id.eq(ch_id))
-                        .exec(db)
-                        .await?;
-                    event_bus.publish(TranslationEvent {
-                        novel_id: job.novel_id.clone(),
-                        kind: TranslationEventKind::TitleCompleted {
-                            chapter_id: ch_id.clone(),
-                        },
-                    });
-                }
+                inputs.insert(ch_id.clone(), title.clone());
             }
         }
     }
 
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
-    let mut tasks = tokio::task::JoinSet::new();
+    // 4. Translate via agent
     let mut attempt_done: i64 = 0;
-    // 构建 section_id → chapter_id 映射，供事件发布使用
-    let section_chapter_map: std::collections::HashMap<String, String> =
+    let section_chapter_map: HashMap<String, String> =
         sections.iter().map(|s| (s.id.clone(), s.chapter_id.clone())).collect();
 
-    for sec in sections {
-        let permit = semaphore.clone().acquire_owned().await.unwrap();
-        let db_clone = db.clone();
-        let cache_clone = cache.clone();
-        let user_id = job.user_id.clone();
-        let model = model.to_string();
-        let provider_cfg = provider_cfg.clone();
-        let temperature = temperature;
-        let source_lang = source_lang.to_string();
-        let target_lang = target_lang.to_string();
-        let extra_params = extra_params.clone();
-        let limiter_clone = llm_limiter.clone();
+    if !inputs.is_empty() {
+        let _permit = llm_limiter.acquire().await;
 
-        tasks.spawn(async move {
-            let _permit = permit;
-            let provider = build_provider(&provider_cfg);
-            let service = TranslationService::new(&db_clone, &cache_clone, provider.as_ref())
-                .with_limiter(&limiter_clone);
-            let result = service
-                .translate_section(
-                    &sec,
-                    &user_id,
-                    true,
-                    &model,
-                    temperature,
-                    &source_lang,
-                    &target_lang,
-                    &extra_params,
-                )
-                .await;
-            (sec.id, result)
-        });
-    }
+        let agent_config = AgentConfig {
+            db: db.clone(),
+            user_id: job.user_id.clone(),
+            novel_id: job.novel_id.clone(),
+            provider: build_provider(provider_cfg),
+            model: model.to_string(),
+            temperature,
+            extra_params: extra_params.clone(),
+        };
+        let agent = create_default_agent(agent_config);
 
-    while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok((sec_id, result)) => {
-                if result.is_ok() {
+        match agent.translate(inputs, source_lang, target_lang).await {
+            Ok(results) => {
+                // 5a. Compute glossary version once
+                let glossary_version =
+                    compute_glossary_version(db, &job.user_id, &job.novel_id).await;
+
+                // 5b. Write cache for each section result & publish events
+                for sec in &sections {
+                    if let Some(translated) = results.get(&sec.id) {
+                        let source_hash = compute_source_hash(&sec.source_text);
+                        let cache_key = CacheKey {
+                            section_id: sec.id.clone(),
+                            source_text_hash: source_hash,
+                            prompt_version: PROMPT_VERSION,
+                            direction: direction.clone(),
+                        };
+                        if let Err(e) = cache
+                            .put(
+                                &cache_key,
+                                &job.user_id,
+                                &job.novel_id,
+                                &provider_name,
+                                model,
+                                glossary_version,
+                                translated.clone(),
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "worker cache write error for section {}: {:?}",
+                                sec.id,
+                                e
+                            );
+                        }
+
+                        event_bus.publish(TranslationEvent {
+                            novel_id: job.novel_id.clone(),
+                            kind: TranslationEventKind::SectionCompleted {
+                                section_id: sec.id.clone(),
+                                chapter_id: section_chapter_map.get(&sec.id).cloned().unwrap_or_default(),
+                            },
+                        });
+                    }
+                    // 5e. Progress per section (only for sections, not titles)
+                    attempt_done += 1;
+                    update_progress(db, &job.id, attempt_done).await?;
                     event_bus.publish(TranslationEvent {
                         novel_id: job.novel_id.clone(),
-                        kind: TranslationEventKind::SectionCompleted {
-                            section_id: sec_id.clone(),
-                            chapter_id: section_chapter_map.get(&sec_id).cloned().unwrap_or_default(),
+                        kind: TranslationEventKind::JobProgress {
+                            job_id: job.id.clone(),
+                            done: attempt_done,
+                            total,
                         },
                     });
                 }
-                if let Err(e) = result {
-                    failed_ids.push(sec_id.clone());
-                    last_error = Some(format!("{:?}", e));
-                    tracing::warn!("retranslate error for section {}: {:?}", sec_id, e);
+
+                // 5c. Update translated_title for each chapter
+                for ch_id in &chapter_ids {
+                    if let Some(translated_title) = results.get(ch_id) {
+                        entities::chapters::Entity::update_many()
+                            .col_expr(
+                                entities::chapters::Column::TranslatedTitle,
+                                Expr::value(translated_title.clone()),
+                            )
+                            .filter(entities::chapters::Column::Id.eq(ch_id))
+                            .exec(db)
+                            .await?;
+                        event_bus.publish(TranslationEvent {
+                            novel_id: job.novel_id.clone(),
+                            kind: TranslationEventKind::TitleCompleted {
+                                chapter_id: ch_id.clone(),
+                            },
+                        });
+                    }
                 }
             }
             Err(e) => {
-                // Conservative: on join error, treat all targets as failed
+                // 7. On failure: mark all section_ids as failed
                 failed_ids = section_ids.to_vec();
-                last_error = Some(format!("task join error: {:?}", e));
+                last_error = Some(format!("{:?}", e));
+                tracing::warn!(
+                    job = %job.id,
+                    "retranslate agent error: {:?}",
+                    e
+                );
             }
         }
-        attempt_done += 1;
-        update_progress(db, &job.id, attempt_done).await?;
-        event_bus.publish(TranslationEvent {
-            novel_id: job.novel_id.clone(),
-            kind: TranslationEventKind::JobProgress {
-                job_id: job.id.clone(),
-                done: attempt_done,
-                total,
-            },
-        });
     }
 
+    // 8. Finalize job
     finalize_job(db, job, attempt_done, total, &failed_ids, last_error, event_bus).await
 }
 

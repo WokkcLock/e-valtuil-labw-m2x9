@@ -11,9 +11,9 @@ use super::providers::TranslateProvider;
 use crate::entities;
 use crate::error::{AppError, AppResult};
 
-const PROMPT_VERSION: i64 = 2;
+pub const PROMPT_VERSION: i64 = 2;
 
-fn build_system_prompt(source_lang: &str, target_lang: &str) -> String {
+pub fn build_system_prompt(source_lang: &str, target_lang: &str) -> String {
     format!(
         r#"You are a professional literary translator. Translate the given text from {source_lang} into {target_lang} faithfully while preserving the style, tone, and nuance of the original work.
 
@@ -26,6 +26,107 @@ Rules:
         source_lang = source_lang,
         target_lang = target_lang,
     )
+}
+
+pub async fn build_glossary_text(
+    db: &DatabaseConnection,
+    user_id: &str,
+    novel_id: &str,
+) -> AppResult<String> {
+    let entries = entities::translation_glossary::Entity::find()
+        .filter(entities::translation_glossary::Column::UserId.eq(user_id))
+        .filter(
+            Condition::any()
+                .add(entities::translation_glossary::Column::NovelId.eq(novel_id))
+                .add(entities::translation_glossary::Column::NovelId.is_null()),
+        )
+        .order_by_desc(entities::translation_glossary::Column::NovelId)
+        .all(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    if entries.is_empty() {
+        return Ok(String::new());
+    }
+
+    let lines: Vec<String> = entries
+        .into_iter()
+        .map(|e| format!("- {} ({}) → {}", e.source_term, e.term_type, e.target_term))
+        .collect();
+
+    Ok(lines.join("\n"))
+}
+
+pub async fn build_context_before_for_section(
+    db: &DatabaseConnection,
+    section: &entities::chapter_sections::Model,
+) -> AppResult<String> {
+    // First section in chapter: get tail of previous chapter's last section
+    if section.section_idx == 0 {
+        // Find previous chapter
+        let chapter = entities::chapters::Entity::find_by_id(&section.chapter_id)
+            .one(db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        let chapter_idx = match chapter {
+            Some(c) => c.chapter_idx,
+            None => return Ok(String::new()),
+        };
+
+        if chapter_idx == 0 {
+            return Ok(String::new());
+        }
+
+        // Get last section of previous chapter
+        let prev_chapter = entities::chapters::Entity::find()
+            .filter(entities::chapters::Column::NovelId.eq(&section.novel_id))
+            .filter(entities::chapters::Column::ChapterIdx.eq(chapter_idx - 1))
+            .one(db)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        if let Some(prev_ch) = prev_chapter {
+            let last_section = entities::chapter_sections::Entity::find()
+                .filter(entities::chapter_sections::Column::ChapterId.eq(&prev_ch.id))
+                .filter(entities::chapter_sections::Column::Status.eq("active"))
+                .order_by_desc(entities::chapter_sections::Column::SectionIdx)
+                .one(db)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+
+            return Ok(last_section
+                .map(|s| {
+                    let text = s.source_text;
+                    let total_scalars = text.chars().count();
+                    let start_scalar = total_scalars.saturating_sub(500);
+                    let start_byte =
+                        super::splitter::scalar_offset_to_byte_index(&text, start_scalar);
+                    text[start_byte..].to_string()
+                })
+                .unwrap_or_default());
+        }
+        return Ok(String::new());
+    }
+
+    // Get previous section in same chapter
+    let prev_section = entities::chapter_sections::Entity::find()
+        .filter(entities::chapter_sections::Column::ChapterId.eq(&section.chapter_id))
+        .filter(entities::chapter_sections::Column::SectionIdx.eq(section.section_idx - 1))
+        .filter(entities::chapter_sections::Column::Status.eq("active"))
+        .one(db)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(prev_section
+        .map(|s| {
+            let text = s.source_text;
+            let total_scalars = text.chars().count();
+            let start_scalar = total_scalars.saturating_sub(500);
+            let start_byte = super::splitter::scalar_offset_to_byte_index(&text, start_scalar);
+            text[start_byte..].to_string()
+        })
+        .unwrap_or_default())
 }
 
 pub struct TranslationService<'a> {
@@ -54,6 +155,9 @@ impl<'a> TranslationService<'a> {
         self
     }
 
+    /// NOTE: Prefer using `AgentKind::translate()` via the agent module.
+    /// This method is retained for backward compatibility.
+    ///
     /// Section-based translation entry point.
     /// Translates a section, with optional cache bypass for retranslate.
     pub async fn translate_section(
@@ -167,6 +271,9 @@ impl<'a> TranslationService<'a> {
         })
     }
 
+    /// NOTE: Prefer using `AgentKind::translate()` via the agent module.
+    /// This method is retained for backward compatibility.
+    ///
     /// Translate a chapter title. Uses a simple, focused prompt.
     /// No cache/glossary/context — title translation is lightweight and idempotent.
     pub async fn translate_title(
@@ -198,77 +305,11 @@ impl<'a> TranslationService<'a> {
         Ok(response.translated_text.trim().to_string())
     }
 
-    /// Build context before for a section (last 500 Unicode scalars of previous section in same chapter)
     async fn build_context_before_for_section(
         &self,
         section: &entities::chapter_sections::Model,
     ) -> AppResult<String> {
-        // First section in chapter: get tail of previous chapter's last section
-        if section.section_idx == 0 {
-            // Find previous chapter
-            let chapter = entities::chapters::Entity::find_by_id(&section.chapter_id)
-                .one(self.db)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
-
-            let chapter_idx = match chapter {
-                Some(c) => c.chapter_idx,
-                None => return Ok(String::new()),
-            };
-
-            if chapter_idx == 0 {
-                return Ok(String::new());
-            }
-
-            // Get last section of previous chapter
-            let prev_chapter = entities::chapters::Entity::find()
-                .filter(entities::chapters::Column::NovelId.eq(&section.novel_id))
-                .filter(entities::chapters::Column::ChapterIdx.eq(chapter_idx - 1))
-                .one(self.db)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
-
-            if let Some(prev_ch) = prev_chapter {
-                let last_section = entities::chapter_sections::Entity::find()
-                    .filter(entities::chapter_sections::Column::ChapterId.eq(&prev_ch.id))
-                    .filter(entities::chapter_sections::Column::Status.eq("active"))
-                    .order_by_desc(entities::chapter_sections::Column::SectionIdx)
-                    .one(self.db)
-                    .await
-                    .map_err(|e| AppError::Internal(e.into()))?;
-
-                return Ok(last_section
-                    .map(|s| {
-                        let text = s.source_text;
-                        let total_scalars = text.chars().count();
-                        let start_scalar = total_scalars.saturating_sub(500);
-                        let start_byte =
-                            super::splitter::scalar_offset_to_byte_index(&text, start_scalar);
-                        text[start_byte..].to_string()
-                    })
-                    .unwrap_or_default());
-            }
-            return Ok(String::new());
-        }
-
-        // Get previous section in same chapter
-        let prev_section = entities::chapter_sections::Entity::find()
-            .filter(entities::chapter_sections::Column::ChapterId.eq(&section.chapter_id))
-            .filter(entities::chapter_sections::Column::SectionIdx.eq(section.section_idx - 1))
-            .filter(entities::chapter_sections::Column::Status.eq("active"))
-            .one(self.db)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-
-        Ok(prev_section
-            .map(|s| {
-                let text = s.source_text;
-                let total_scalars = text.chars().count();
-                let start_scalar = total_scalars.saturating_sub(500);
-                let start_byte = super::splitter::scalar_offset_to_byte_index(&text, start_scalar);
-                text[start_byte..].to_string()
-            })
-            .unwrap_or_default())
+        build_context_before_for_section(self.db, section).await
     }
 
     async fn call_with_retry(&self, request: ProviderRequest) -> AppResult<ProviderResponse> {
@@ -308,32 +349,11 @@ impl<'a> TranslationService<'a> {
     }
 
     async fn build_glossary_text(&self, user_id: &str, novel_id: &str) -> AppResult<String> {
-        let entries = entities::translation_glossary::Entity::find()
-            .filter(entities::translation_glossary::Column::UserId.eq(user_id))
-            .filter(
-                Condition::any()
-                    .add(entities::translation_glossary::Column::NovelId.eq(novel_id))
-                    .add(entities::translation_glossary::Column::NovelId.is_null()),
-            )
-            .order_by_desc(entities::translation_glossary::Column::NovelId)
-            .all(self.db)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-
-        if entries.is_empty() {
-            return Ok(String::new());
-        }
-
-        let lines: Vec<String> = entries
-            .into_iter()
-            .map(|e| format!("- {} ({}) → {}", e.source_term, e.term_type, e.target_term))
-            .collect();
-
-        Ok(lines.join("\n"))
+        build_glossary_text(self.db, user_id, novel_id).await
     }
 }
 
-fn compute_source_hash(text: &str) -> String {
+pub fn compute_source_hash(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     hex::encode(hasher.finalize())
