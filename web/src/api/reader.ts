@@ -1,7 +1,7 @@
 import apiClient from './client'
 
 export interface TocItem {
-  novel_index: number
+  chapter_idx: number
   title: string | null
   translated_title: string | null
   source_text_scalar_count: number
@@ -9,7 +9,7 @@ export interface TocItem {
 
 export interface Chapter {
   id: string
-  novel_index: number
+  chapter_idx: number
   title: string | null
   translated_title: string | null
   source_text: string
@@ -19,7 +19,7 @@ export interface Chapter {
 
 export interface Progress {
   novel_id: string
-  chapter_index: number
+  section_idx: number
   scroll_y: number
   updated_at: number | null
 }
@@ -30,7 +30,7 @@ export const readerApi = {
   },
 
   getChapter(novelId: string, novelIndex: number) {
-    return apiClient.get<Chapter>(`/novels/${novelId}/chapters`, { params: { novel_index: novelIndex } })
+    return apiClient.get<Chapter>(`/novels/${novelId}/chapters`, { params: { chapter_idx: novelIndex } })
   },
 
   getProgress(novelId: string) {
@@ -39,7 +39,7 @@ export const readerApi = {
 
   updateProgress(novelId: string, chapterIndex: number, scrollY: number) {
     return apiClient.put(`/novels/${novelId}/progress`, {
-      chapter_index: chapterIndex,
+      section_idx: chapterIndex,
       scroll_y: scrollY,
     })
   },

@@ -4,7 +4,7 @@ import apiClient from './client'
 
 export interface SectionInfo {
   id: string
-  chapter_index: number
+  section_idx: number
   source_text_scalar_count: number
   translation_status: 'ready' | 'translating' | 'none'
 }
@@ -33,7 +33,7 @@ export interface ChapterTranslationResponse {
 export interface StaleSectionItem {
   section_id: string
   chapter_id: string
-  chapter_index: number
+  chapter_idx: number
   glossary_version: number
 }
 

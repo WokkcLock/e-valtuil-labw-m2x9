@@ -135,7 +135,7 @@ pub async fn upload_novel(
         let ch = entities::chapters::ActiveModel {
             id: Set(chapter_id),
             novel_id: Set(novel_id.clone()),
-            novel_index: Set(i as i64),
+            chapter_idx: Set(i as i64),
             title: Set(chapter.title.clone()),
             source_text: Set(chapter.source_text.clone()),
             source_text_hash: Set(source_text_hash),
@@ -158,7 +158,7 @@ pub async fn upload_novel(
                 id: Set(format!("s_{}", Uuid::now_v7())),
                 chapter_id: Set(chapter_id.clone()),
                 novel_id: Set(novel_id.clone()),
-                chapter_index: Set(j as i64),
+                section_idx: Set(j as i64),
                 source_text_scalar_start: Set(split.source_text_scalar_start as i64),
                 source_text_scalar_end: Set(split.source_text_scalar_end as i64),
                 source_text: Set(split.source_text),

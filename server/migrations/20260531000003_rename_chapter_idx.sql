@@ -1,2 +1,2 @@
--- chapters.idx → novel_index
-ALTER TABLE chapters RENAME COLUMN idx TO novel_index;
+-- chapters.novel_index → idx
+ALTER TABLE chapters RENAME COLUMN novel_index TO idx;

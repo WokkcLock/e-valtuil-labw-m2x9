@@ -84,7 +84,7 @@ prefetch_translate(request { novel_id, chapter_start_index?, chapter_end_index? 
 ### 触发链路
 
 ```
-update_progress(request { chapter_index, scroll_y })
+update_progress(request { section_idx, scroll_y })
   ├── 1. 更新/插入 reading_progress 表 (UPSERT)
   └── 2. tokio::spawn → trigger_prefetch()
          ├── 去重检查：同 novel 是否有活跃 job

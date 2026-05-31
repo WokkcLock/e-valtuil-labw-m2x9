@@ -4,7 +4,7 @@ import { translationApi } from '../api/translation'
 
 export interface SectionData {
   id: string
-  chapterIndex: number
+  sectionIdx: number
   sourceTextScalarCount: number
   status: 'ready' | 'translating' | 'none'
   translatedText: string | null
@@ -39,7 +39,7 @@ export const useTranslationStore = defineStore('translation', () => {
   const _onJobCompleted = ref<((payload: JobCompletedEvent) => void) | null>(null)
 
   const sortedSections = computed(() =>
-    Array.from(sections.value.values()).sort((a, b) => a.chapterIndex - b.chapterIndex),
+    Array.from(sections.value.values()).sort((a, b) => a.sectionIdx - b.sectionIdx),
   )
 
   const allReady = computed(() => {
@@ -150,7 +150,7 @@ export const useTranslationStore = defineStore('translation', () => {
       ids.push(s.id)
       sections.value.set(s.id, {
         id: s.id,
-        chapterIndex: s.chapter_index,
+        sectionIdx: s.section_idx,
         sourceTextScalarCount: s.source_text_scalar_count,
         status: s.translation_status,
         translatedText: null,
@@ -158,7 +158,7 @@ export const useTranslationStore = defineStore('translation', () => {
       })
     }
 
-    const sorted = Array.from(sections.value.values()).sort((a, b) => a.chapterIndex - b.chapterIndex)
+    const sorted = Array.from(sections.value.values()).sort((a, b) => a.sectionIdx - b.sectionIdx)
     const chapterChars = Array.from(chapterSourceText)
     let offset = 0
     for (const sec of sorted) {

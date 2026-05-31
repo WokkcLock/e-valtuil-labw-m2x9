@@ -6,7 +6,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
     pub novel_id: String,
-    pub novel_index: i64,
+    #[sea_orm(column_name = "idx")]
+    pub chapter_idx: i64,
     pub title: Option<String>,
     pub source_text: String,
     pub source_text_hash: String,

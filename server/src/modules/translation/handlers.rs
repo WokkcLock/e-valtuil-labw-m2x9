@@ -159,14 +159,14 @@ pub async fn prefetch_translate(
         .filter(entities::chapters::Column::IsPrefetch.eq(false));
     if chapter_start > 0 {
         chapter_query =
-            chapter_query.filter(entities::chapters::Column::NovelIndex.gte(chapter_start));
+            chapter_query.filter(entities::chapters::Column::ChapterIdx.gte(chapter_start));
     }
     if chapter_end >= 0 {
         chapter_query =
-            chapter_query.filter(entities::chapters::Column::NovelIndex.lte(chapter_end));
+            chapter_query.filter(entities::chapters::Column::ChapterIdx.lte(chapter_end));
     }
     let chapters = chapter_query
-        .order_by_asc(entities::chapters::Column::NovelIndex)
+        .order_by_asc(entities::chapters::Column::ChapterIdx)
         .all(&state.db)
         .await?;
 
@@ -333,7 +333,7 @@ async fn load_active_sections_for_chapter(
         .filter(entities::chapter_sections::Column::ChapterId.eq(chapter_id))
         .filter(entities::chapter_sections::Column::NovelId.eq(novel_id))
         .filter(entities::chapter_sections::Column::Status.eq("active"))
-        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .order_by_asc(entities::chapter_sections::Column::SectionIdx)
         .all(db)
         .await?;
 
@@ -420,7 +420,7 @@ pub async fn get_sections(
     let sections = entities::chapter_sections::Entity::find()
         .filter(entities::chapter_sections::Column::ChapterId.eq(&chapter_id))
         .filter(entities::chapter_sections::Column::Status.eq("active"))
-        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .order_by_asc(entities::chapter_sections::Column::SectionIdx)
         .all(&state.db)
         .await?;
 
@@ -456,7 +456,7 @@ pub async fn get_sections(
 
         result.push(SectionInfo {
             id: sec.id.clone(),
-            chapter_index: sec.chapter_index,
+            section_idx: sec.section_idx,
             source_text_scalar_count: sec.source_text_scalar_count,
             translation_status,
         });
@@ -522,7 +522,7 @@ pub async fn get_chapter_translation(
     let sections = entities::chapter_sections::Entity::find()
         .filter(entities::chapter_sections::Column::ChapterId.eq(&chapter_id))
         .filter(entities::chapter_sections::Column::Status.eq("active"))
-        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .order_by_asc(entities::chapter_sections::Column::SectionIdx)
         .all(&state.db)
         .await?;
 
@@ -613,16 +613,16 @@ pub async fn stale_sections(
             .await?
         {
             // Look up chapter idx
-            let chapter_index = entities::chapters::Entity::find_by_id(&section.chapter_id)
+            let chapter_idx = entities::chapters::Entity::find_by_id(&section.chapter_id)
                 .one(&state.db)
                 .await?
-                .map(|c| c.novel_index)
+                .map(|c| c.chapter_idx)
                 .unwrap_or(0);
 
             stale.push(StaleSectionItem {
                 section_id: section.id,
                 chapter_id: section.chapter_id,
-                chapter_index,
+                chapter_idx,
                 glossary_version: seg.glossary_version,
             });
         }

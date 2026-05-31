@@ -58,7 +58,7 @@ impl From<crate::entities::folders::Model> for Folder {
 pub struct Chapter {
     pub id: String,
     pub novel_id: String,
-    pub novel_index: i64,
+    pub chapter_idx: i64,
     pub title: Option<String>,
     pub source_text: String,
     pub source_text_hash: String,
@@ -70,7 +70,7 @@ impl From<crate::entities::chapters::Model> for Chapter {
         Self {
             id: m.id,
             novel_id: m.novel_id,
-            novel_index: m.novel_index,
+            chapter_idx: m.chapter_idx,
             title: m.title,
             source_text: m.source_text,
             source_text_hash: m.source_text_hash,

@@ -45,7 +45,7 @@ docker compose logs -f app                  # 查看日志
 main.rs          → 同步入口：tracing 初始化 → tokio runtime → web server / admin CLI 分支；启动时 spawn 翻译 worker
 app.rs           → build_router(): /api/v1 路由 + SPA fallback + CORS + rate limit middleware
 config.rs        → Config struct (从 TOML 反序列化)，含多 LLM provider 配置
-state.rs         → AppState: Db + Arc<Config> + TranslationCache + RateLimiter + CancellationToken
+state.rs         → AppState: Db + Arc<Config> + TranslationCache + RateLimiter + CancellationToken + EventBus
 error.rs         → AppError enum → ApiResponse<T> 统一 JSON 响应 { code, message, data }
 db/mod.rs        → SQLite (WAL, FK enabled) + sqlx::migrate! 自动迁移
 entities/        → Sea-ORM 生成的实体（对应数据库表）
@@ -59,9 +59,10 @@ modules/
   reader/        → 阅读进度 CRUD、章节内容获取
   translation/   → AI 翻译核心（最复杂模块）
     providers/   → TranslateProvider trait + openai_chat/openai_responses 实现
-    service.rs   → 翻译编排、重试、glossary 上下文注入
+    service.rs   → 翻译编排、重试、glossary 上下文注入、标题翻译
     cache.rs     → L1 moka 内存缓存 + 数据库持久化
-    jobs.rs      → 后台翻译 worker (tokio::spawn)，含 retry 逻辑
+    events.rs    → EventBus (broadcast channel) + SSE 实时推送
+    jobs.rs      → 后台翻译 worker (tokio::spawn)，含 retry 逻辑，publish 事件到 EventBus
     splitter.rs  → 文本分段逻辑
     rate_limiter.rs → LLM 调用专用限流 (信号量 + 令牌桶)
 ```
@@ -75,7 +76,7 @@ modules/
 
 ### Database
 
-SQLite (WAL mode)。28 个 migration 文件在 `server/migrations/`（启动自动运行）。核心表：users, novels, chapters, chapter_sections, reading_progress, translation_results, translation_jobs, translation_glossary, sessions, audit_logs, folders。ORM 层使用 Sea-ORM，迁移层使用 sqlx。
+SQLite (WAL mode)。30 个 migration 文件在 `server/migrations/`（启动自动运行）。核心表：users, novels, chapters（含 translated_title）, chapter_sections, reading_progress, translation_results, translation_jobs, translation_glossary, sessions, audit_logs, folders。ORM 层使用 Sea-ORM，迁移层使用 sqlx。
 
 ### Translation Job 状态机
 
@@ -110,6 +111,14 @@ queued → running → done
 
 Worker 每 2s 轮询 `queued/retrying` 状态的 job，解析 `workset_json`，按 `job_kind` 分支执行：`prefetch_chapters` 按章节展开 section 粒度并发翻译，`retranslate_sections` 直接翻译目标 section。attempt 结束后收集失败 ID，`workset_json` 原地替换为失败子集实现 retry 收敛。翻译结果写入双层缓存（L1 moka + L2 SQLite）。
 
+### SSE 实时推送
+
+后端 `EventBus`（`tokio::sync::broadcast`, capacity=256）在 Worker 翻译完成 section/title、job 结束时发布事件。SSE 端点 `GET /api/v1/translation/events?novel_id=X` 按 novel_id 过滤推送给前端，需 cookie session 鉴权 + 归属校验。前端 `translation.ts` store 用 `EventSource` 监听，section_completed 刷新单个 section 状态，title_completed 刷新 TOC，job_completed/stream_reset 触发全量刷新。`refreshStatus` 保留 `translating` 状态不被覆盖（API 只返回 ready/none）。
+
+### 章节标题翻译
+
+`chapters.translated_title` 字段由 Worker 在 sections 翻译完成后调用 `TranslationService::translate_title()` 填充。API（get_toc、get_chapter、get_chapter_translation）返回此字段。前端翻译模式开启时，TOC 和章节标题优先显示翻译标题。
+
 ### Frontend (`web/src/`)
 
 ```
@@ -117,7 +126,7 @@ api/             → axios HTTP 客户端分模块 (auth, novels, reader, transl
 pages/           → LibraryPage, ReaderPage, LoginPage, RegisterPage, SettingsPage
 components/      → BookCard, FileUploader, NavBar, ProgressBar, SectionRenderer,
                    SelectionTooltip, StaleBanner, TocSidebar
-stores/          → Pinia stores: auth, library, reader, settings, translation
+stores/          → Pinia stores: auth, library, reader, settings, translation (SSE EventSource)
 router/          → Vue Router (history mode)
 styles/          → Tailwind CSS + CSS variables
 ```

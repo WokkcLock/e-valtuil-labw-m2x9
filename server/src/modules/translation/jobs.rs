@@ -352,7 +352,7 @@ async fn execute_prefetch_chapters(
         let sections = entities::chapter_sections::Entity::find()
             .filter(entities::chapter_sections::Column::ChapterId.eq(chapter_id))
             .filter(entities::chapter_sections::Column::Status.eq("active"))
-            .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+            .order_by_asc(entities::chapter_sections::Column::SectionIdx)
             .all(db)
             .await?;
 
@@ -475,7 +475,7 @@ async fn execute_retranslate_sections(
         .filter(entities::chapter_sections::Column::NovelId.eq(&job.novel_id))
         .filter(entities::chapter_sections::Column::Status.eq("active"))
         .filter(entities::chapter_sections::Column::Id.is_in(section_ids.iter().cloned()))
-        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .order_by_asc(entities::chapter_sections::Column::SectionIdx)
         .all(db)
         .await?;
 

@@ -100,7 +100,7 @@ impl<'a> TranslationService<'a> {
         tracing::info!(
             section = %section.id,
             chapter = %section.chapter_id,
-            chapter_index = section.chapter_index,
+            section_idx = section.section_idx,
             source_scalar_count = section.source_text.chars().count(),
             force_refresh,
             "translating section",
@@ -204,26 +204,26 @@ impl<'a> TranslationService<'a> {
         section: &entities::chapter_sections::Model,
     ) -> AppResult<String> {
         // First section in chapter: get tail of previous chapter's last section
-        if section.chapter_index == 0 {
+        if section.section_idx == 0 {
             // Find previous chapter
             let chapter = entities::chapters::Entity::find_by_id(&section.chapter_id)
                 .one(self.db)
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
 
-            let chapter_index = match chapter {
-                Some(c) => c.novel_index,
+            let chapter_idx = match chapter {
+                Some(c) => c.chapter_idx,
                 None => return Ok(String::new()),
             };
 
-            if chapter_index == 0 {
+            if chapter_idx == 0 {
                 return Ok(String::new());
             }
 
             // Get last section of previous chapter
             let prev_chapter = entities::chapters::Entity::find()
                 .filter(entities::chapters::Column::NovelId.eq(&section.novel_id))
-                .filter(entities::chapters::Column::NovelIndex.eq(chapter_index - 1))
+                .filter(entities::chapters::Column::ChapterIdx.eq(chapter_idx - 1))
                 .one(self.db)
                 .await
                 .map_err(|e| AppError::Internal(e.into()))?;
@@ -232,7 +232,7 @@ impl<'a> TranslationService<'a> {
                 let last_section = entities::chapter_sections::Entity::find()
                     .filter(entities::chapter_sections::Column::ChapterId.eq(&prev_ch.id))
                     .filter(entities::chapter_sections::Column::Status.eq("active"))
-                    .order_by_desc(entities::chapter_sections::Column::ChapterIndex)
+                    .order_by_desc(entities::chapter_sections::Column::SectionIdx)
                     .one(self.db)
                     .await
                     .map_err(|e| AppError::Internal(e.into()))?;
@@ -254,7 +254,7 @@ impl<'a> TranslationService<'a> {
         // Get previous section in same chapter
         let prev_section = entities::chapter_sections::Entity::find()
             .filter(entities::chapter_sections::Column::ChapterId.eq(&section.chapter_id))
-            .filter(entities::chapter_sections::Column::ChapterIndex.eq(section.chapter_index - 1))
+            .filter(entities::chapter_sections::Column::SectionIdx.eq(section.section_idx - 1))
             .filter(entities::chapter_sections::Column::Status.eq("active"))
             .one(self.db)
             .await
@@ -411,7 +411,7 @@ pub async fn detect_novel_language(
     let sections = entities::chapter_sections::Entity::find()
         .filter(entities::chapter_sections::Column::NovelId.eq(novel_id))
         .filter(entities::chapter_sections::Column::Status.eq("active"))
-        .order_by_asc(entities::chapter_sections::Column::ChapterIndex)
+        .order_by_asc(entities::chapter_sections::Column::SectionIdx)
         .offset(Some(offset))
         .limit(Some(5))
         .all(db)

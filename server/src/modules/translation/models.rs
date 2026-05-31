@@ -262,7 +262,7 @@ pub struct UpdateGlossaryRequest {
 #[derive(Debug, Serialize)]
 pub struct SectionInfo {
     pub id: String,
-    pub chapter_index: i64,
+    pub section_idx: i64,
     pub source_text_scalar_count: i64,
     pub translation_status: String, // "ready" | "translating" | "none"
 }
@@ -308,7 +308,7 @@ pub struct SectionTranslationItem {
 pub struct StaleSectionItem {
     pub section_id: String,
     pub chapter_id: String,
-    pub chapter_index: i64,
+    pub chapter_idx: i64,
     pub glossary_version: i64,
 }
 

@@ -23,14 +23,14 @@ pub async fn get_toc(
 
     let chapters = entities::chapters::Entity::find()
         .filter(entities::chapters::Column::NovelId.eq(&novel_id))
-        .order_by_asc(entities::chapters::Column::NovelIndex)
+        .order_by_asc(entities::chapters::Column::ChapterIdx)
         .all(&state.db)
         .await?;
 
     let items: Vec<TocItem> = chapters
         .into_iter()
         .map(|c| TocItem {
-            novel_index: c.novel_index,
+            chapter_idx: c.chapter_idx,
             title: c.title,
             translated_title: c.translated_title,
             source_text_scalar_count: c.source_text_scalar_count,
@@ -50,11 +50,11 @@ pub async fn get_chapter(
 ) -> AppResult<Response> {
     let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
 
-    let novel_index = query.novel_index.unwrap_or(0);
+    let chapter_idx = query.chapter_idx.unwrap_or(0);
 
     let chapter = entities::chapters::Entity::find()
         .filter(entities::chapters::Column::NovelId.eq(&novel_id))
-        .filter(entities::chapters::Column::NovelIndex.eq(novel_index))
+        .filter(entities::chapters::Column::ChapterIdx.eq(chapter_idx))
         .one(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("chapter_not_found".into()))?;
@@ -67,7 +67,7 @@ pub async fn get_chapter(
 
     Ok(ApiResponse::success_with(ChapterResponse {
         id: chapter.id,
-        novel_index: chapter.novel_index,
+        chapter_idx: chapter.chapter_idx,
         title: chapter.title,
         translated_title: chapter.translated_title,
         source_text: chapter.source_text,
@@ -92,13 +92,13 @@ pub async fn get_progress(
     match progress {
         Some(p) => Ok(ApiResponse::success_with(ProgressResponse {
             novel_id,
-            chapter_index: p.chapter_idx,
+            section_idx: p.chapter_idx,
             scroll_y: p.scroll_y,
             updated_at: Some(p.updated_at),
         })),
         None => Ok(ApiResponse::success_with(ProgressResponse {
             novel_id,
-            chapter_index: 0,
+            section_idx: 0,
             scroll_y: 0,
             updated_at: None,
         })),
@@ -119,7 +119,7 @@ pub async fn update_progress(
         .await?;
     let chapter_changed = previous_progress
         .as_ref()
-        .map(|progress| progress.chapter_idx != req.chapter_index)
+        .map(|progress| progress.chapter_idx != req.section_idx)
         .unwrap_or(true);
 
     let now = chrono::Utc::now().timestamp();
@@ -128,7 +128,7 @@ pub async fn update_progress(
         id: Set(format!("rp_{}", Uuid::now_v7())),
         user_id: Set(auth_user.user.id.clone()),
         novel_id: Set(novel_id.clone()),
-        chapter_idx: Set(req.chapter_index),
+        chapter_idx: Set(req.section_idx),
         scroll_y: Set(req.scroll_y),
         updated_at: Set(now),
     };
@@ -152,11 +152,11 @@ pub async fn update_progress(
         let db = state.db.clone();
         let user_id = auth_user.user.id.clone();
         let nid = novel_id;
-        let current_chapter_index = req.chapter_index;
+        let current_chapter_idx = req.section_idx;
         let window = state.config.prefetch_window_size;
 
         tokio::spawn(async move {
-            if let Err(e) = trigger_prefetch(&db, &user_id, &nid, current_chapter_index, window).await {
+            if let Err(e) = trigger_prefetch(&db, &user_id, &nid, current_chapter_idx, window).await {
                 tracing::warn!("prefetch trigger failed: {:?}", e);
             }
         });
@@ -183,7 +183,7 @@ async fn trigger_prefetch(
     db: &sea_orm::DatabaseConnection,
     user_id: &str,
     novel_id: &str,
-    current_chapter_index: i64,
+    current_chapter_idx: i64,
     window: i32,
 ) -> Result<(), AppError> {
     use sea_orm::ActiveModelTrait;
@@ -204,9 +204,9 @@ async fn trigger_prefetch(
     let window = window as i64;
     let forward: Vec<entities::chapters::Model> = entities::chapters::Entity::find()
         .filter(entities::chapters::Column::NovelId.eq(novel_id))
-        .filter(entities::chapters::Column::NovelIndex.gt(current_chapter_index))
+        .filter(entities::chapters::Column::ChapterIdx.gt(current_chapter_idx))
         .filter(entities::chapters::Column::IsPrefetch.eq(false))
-        .order_by_asc(entities::chapters::Column::NovelIndex)
+        .order_by_asc(entities::chapters::Column::ChapterIdx)
         .limit(Some(window as u64))
         .all(db)
         .await?;
@@ -217,9 +217,9 @@ async fn trigger_prefetch(
     let backward: Vec<entities::chapters::Model> = if remaining > 0 {
         entities::chapters::Entity::find()
             .filter(entities::chapters::Column::NovelId.eq(novel_id))
-            .filter(entities::chapters::Column::NovelIndex.lte(current_chapter_index))
+            .filter(entities::chapters::Column::ChapterIdx.lte(current_chapter_idx))
             .filter(entities::chapters::Column::IsPrefetch.eq(false))
-            .order_by_desc(entities::chapters::Column::NovelIndex)
+            .order_by_desc(entities::chapters::Column::ChapterIdx)
             .limit(Some(remaining as u64))
             .all(db)
             .await?

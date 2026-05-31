@@ -7,7 +7,8 @@ pub struct Model {
     pub id: String,
     pub chapter_id: String,
     pub novel_id: String,
-    pub chapter_index: i64,
+    #[sea_orm(column_name = "idx")]
+    pub section_idx: i64,
     pub source_text_scalar_start: i64,
     pub source_text_scalar_end: i64,
     pub source_text: String,

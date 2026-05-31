@@ -38,7 +38,7 @@ export const useReaderStore = defineStore('reader', () => {
       const res = await readerApi.getProgress(novelId.value)
       progress.value = res.data
       if (res.data.updated_at !== null) {
-        lastSavedChapterIndex.value = res.data.chapter_index
+        lastSavedChapterIndex.value = res.data.section_idx
         lastSavedScrollY.value = res.data.scroll_y
       } else {
         lastSavedChapterIndex.value = null
@@ -108,7 +108,7 @@ export const useReaderStore = defineStore('reader', () => {
   async function resumeReading(id: string, novelTitle: string) {
     await loadToc(id, novelTitle)
     await loadProgress()
-    const startIdx = progress.value?.chapter_index ?? 0
+    const startIdx = progress.value?.section_idx ?? 0
     const savedOffset = progress.value?.scroll_y ?? 0
     await loadChapter(startIdx)
 

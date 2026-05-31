@@ -41,7 +41,7 @@
        │               │──────────────────────│
        │               │ id (PK)              │
        │               │ novel_id (FK)        │
-       │               │ novel_index          │
+       │               │ idx                 │
        │               │ title                │
        │               │ source_text          │
        │               │ source_text_hash     │
@@ -54,7 +54,7 @@
        │               │ id (PK)              │
        │               │ chapter_id           │
        │               │ novel_id             │
-       │               │ chapter_index        │
+       │               │ idx                 │
        │               │ source_text_scalar_start │
        │               │ source_text_scalar_end   │
        │               │ source_text          │
@@ -185,13 +185,13 @@
 |---|---|---|---|
 | id | TEXT | PK | UUID v7 |
 | novel_id | TEXT | FK → novels(id) NOT NULL | 所属小说 |
-| novel_index | INTEGER | NOT NULL | 章节在小说中的序号（0-based） |
+| idx | INTEGER | NOT NULL | 章节在小说中的序号（0-based） |
 | title | TEXT | | 章节标题 |
 | source_text | TEXT | NOT NULL | 原文内容 |
 | source_text_hash | TEXT | NOT NULL | SHA256 哈希 |
 | source_text_scalar_count | INTEGER | NOT NULL | `source_text` 的 Unicode scalar 数量 |
 
-**索引：** `idx_chapters_novel_idx (novel_id, novel_index)`
+**索引：** `idx_chapters_novel_idx (novel_id, idx)`
 
 ### chapter_sections
 | 列 | 类型 | 约束 | 说明 |
@@ -199,7 +199,7 @@
 | id | TEXT | PK | UUID v7，前缀 `s_` |
 | chapter_id | TEXT | NOT NULL | 所属章节 |
 | novel_id | TEXT | NOT NULL | 所属小说 |
-| chapter_index | INTEGER | NOT NULL | section 在 chapter 内的序号（0-based） |
+| idx | INTEGER | NOT NULL | section 在 chapter 内的序号（0-based） |
 | source_text_scalar_start | INTEGER | NOT NULL | 在章节 `source_text` 中的起始 Unicode scalar 偏移 |
 | source_text_scalar_end | INTEGER | NOT NULL | 在章节 `source_text` 中的结束 Unicode scalar 偏移（exclusive） |
 | source_text | TEXT | NOT NULL | section 原文 |
@@ -207,7 +207,7 @@
 | status | TEXT | NOT NULL DEFAULT 'active' | active / replaced |
 | created_at | INTEGER | NOT NULL | 创建时间 |
 
-**索引：** `idx_chapter_sections_chapter_idx (chapter_id, chapter_index)`、`idx_chapter_sections_novel (novel_id)`
+**索引：** `idx_chapter_sections_chapter_idx (chapter_id, idx)`、`idx_chapter_sections_novel (novel_id)`
 
 ### reading_progress
 | 列 | 类型 | 约束 | 说明 |
