@@ -135,7 +135,10 @@ const editingLang = ref(false)
 const langInput = ref('')
 const langInputRef = ref<HTMLInputElement | null>(null)
 
-let saveTimer: ReturnType<typeof setInterval> | null = null
+const SAVE_DEBOUNCE_MS = 1000
+
+let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let progressDirty = false
 
 // --- Source language methods ---
 
@@ -195,29 +198,34 @@ function cancelLangEdit() {
 }
 
 async function handleTocSelect(idx: number) {
+  await flushProgressSave()
   await reader.loadChapter(idx)
   tocOpen.value = false
   window.scrollTo(0, 0)
   await loadTranslationData()
+  await reader.saveProgress()
 }
 
 async function navigate(delta: number) {
-  await reader.saveProgress()
+  await flushProgressSave()
   if (delta > 0) await reader.nextChapter()
   else await reader.prevChapter()
   window.scrollTo(0, 0)
   await loadTranslationData()
+  await reader.saveProgress()
 }
 
 async function handleToggleTranslation() {
   translationStore.toggle()
   if (translationStore.enabled && reader.currentChapter) {
+    bindTranslationRealtimeHandlers()
+    translationStore.connectSSE(reader.novelId)
     await loadTranslationData()
     await translationStore.loadStaleCount(reader.novelId)
     await refreshCurrentTitle()
-    startTocRefresh()
   } else {
-    stopTocRefresh()
+    translationStore.disconnectSSE()
+    unbindTranslationRealtimeHandlers()
   }
 }
 
@@ -225,6 +233,14 @@ async function refreshCurrentTitle() {
   if (reader.currentChapter) {
     await reader.loadChapter(reader.currentIdx)
   }
+}
+
+async function reloadCurrentTranslationSnapshot() {
+  await Promise.all([
+    reader.loadToc(reader.novelId, title),
+    refreshCurrentTitle(),
+  ])
+  await loadTranslationData()
 }
 
 async function loadTranslationData() {
@@ -240,9 +256,71 @@ async function loadTranslationData() {
   }
 }
 
+function clearSaveDebounce() {
+  if (saveDebounceTimer) {
+    clearTimeout(saveDebounceTimer)
+    saveDebounceTimer = null
+  }
+}
+
+function markProgressDirty() {
+  progressDirty = true
+  clearSaveDebounce()
+  saveDebounceTimer = setTimeout(() => {
+    void flushProgressSave()
+  }, SAVE_DEBOUNCE_MS)
+}
+
+async function flushProgressSave() {
+  clearSaveDebounce()
+  if (!progressDirty) return
+
+  progressDirty = false
+  try {
+    await reader.saveProgress()
+  } catch {
+    progressDirty = true
+  }
+}
+
+function handleWindowScroll() {
+  if (!reader.currentChapter) return
+  markProgressDirty()
+}
+
+function handlePageHide() {
+  void flushProgressSave()
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    void flushProgressSave()
+  }
+}
+
+function bindTranslationRealtimeHandlers() {
+  translationStore.setOnTitleCompleted((payload) => {
+    void reader.loadToc(reader.novelId, title)
+    if (reader.currentChapter?.id === payload.chapter_id) {
+      void refreshCurrentTitle()
+    }
+  })
+  translationStore.setOnStreamReset(() => {
+    void reloadCurrentTranslationSnapshot()
+  })
+  translationStore.setOnJobCompleted(() => {
+    void reloadCurrentTranslationSnapshot()
+  })
+}
+
+function unbindTranslationRealtimeHandlers() {
+  translationStore.setOnTitleCompleted(null)
+  translationStore.setOnStreamReset(null)
+  translationStore.setOnJobCompleted(null)
+}
+
 async function handleRetranslateSection(sectionId: string) {
   await translationStore.retranslateSection(reader.novelId, sectionId)
-  translationStore.startPolling(reader.novelId, reader.currentChapter!.id)
 }
 
 async function handleRetranslateSections(sectionIds: string[]) {
@@ -251,38 +329,32 @@ async function handleRetranslateSections(sectionIds: string[]) {
     reader.novelId,
     sectionIds,
   )
-  translationStore.startPolling(reader.novelId, reader.currentChapter!.id)
-}
-
-// 翻译模式下定期刷新 TOC（用于捕获后台 Worker 新翻译的章节标题）
-let tocRefreshTimer: ReturnType<typeof setInterval> | null = null
-
-function startTocRefresh() {
-  stopTocRefresh()
-  tocRefreshTimer = setInterval(() => {
-    reader.loadToc(reader.novelId, title)
-  }, 5000)
-}
-
-function stopTocRefresh() {
-  if (tocRefreshTimer) {
-    clearInterval(tocRefreshTimer)
-    tocRefreshTimer = null
-  }
 }
 
 onMounted(async () => {
   await reader.resumeReading(props.novelId, title)
   await Promise.all([loadTranslationData(), loadSourceLanguage()])
-  saveTimer = setInterval(() => reader.saveProgress(), 3000)
-  if (translationStore.enabled) startTocRefresh()
+  await reader.saveProgress()
+
+  window.addEventListener('scroll', handleWindowScroll, { passive: true })
+  window.addEventListener('pagehide', handlePageHide)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+
+  if (translationStore.enabled) {
+    bindTranslationRealtimeHandlers()
+    translationStore.connectSSE(reader.novelId)
+  }
 })
 
 onUnmounted(() => {
-  reader.saveProgress()
-  translationStore.stopPolling()
-  stopTocRefresh()
-  if (saveTimer) clearInterval(saveTimer)
+  window.removeEventListener('scroll', handleWindowScroll)
+  window.removeEventListener('pagehide', handlePageHide)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  clearSaveDebounce()
+  void flushProgressSave()
+  void reader.saveProgress()
+  translationStore.disconnectSSE()
+  unbindTranslationRealtimeHandlers()
 })
 </script>
 

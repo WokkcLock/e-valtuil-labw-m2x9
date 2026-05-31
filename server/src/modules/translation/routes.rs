@@ -26,6 +26,7 @@ pub fn translation_routes() -> Router<AppState> {
             post(handlers::batch_sections_status),
         )
         .route("/translation/stale-sections", get(handlers::stale_sections))
+        .route("/translation/events", get(handlers::translation_events))
         .route(
             "/novels/{novel_id}/language",
             get(handlers::get_novel_language).put(handlers::update_novel_language),

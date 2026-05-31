@@ -11,6 +11,19 @@ export interface SectionData {
   sourceText: string
 }
 
+interface TitleCompletedEvent {
+  chapter_id: string
+}
+
+interface StreamResetEvent {
+  reason?: string
+}
+
+interface JobCompletedEvent {
+  job_id: string
+  status: string
+}
+
 function sliceByUnicodeScalars(chars: string[], start: number, end: number): string {
   return chars.slice(start, end).join('')
 }
@@ -19,8 +32,11 @@ export const useTranslationStore = defineStore('translation', () => {
   const enabled = ref(false)
   const sections = ref<Map<string, SectionData>>(new Map())
   const staleCount = ref(0)
-  const _pollingTimer = ref<ReturnType<typeof setInterval> | null>(null)
   const _dismissedBanner = ref(false)
+  const _eventSource = ref<EventSource | null>(null)
+  const _onStreamReset = ref<((payload: StreamResetEvent) => void) | null>(null)
+  const _onTitleCompleted = ref<((payload: TitleCompletedEvent) => void) | null>(null)
+  const _onJobCompleted = ref<((payload: JobCompletedEvent) => void) | null>(null)
 
   const sortedSections = computed(() =>
     Array.from(sections.value.values()).sort((a, b) => a.chapterIndex - b.chapterIndex),
@@ -44,8 +60,80 @@ export const useTranslationStore = defineStore('translation', () => {
 
   function clearSections() {
     sections.value.clear()
-    stopPolling()
   }
+
+  // --- SSE ---
+
+  function connectSSE(novelId: string) {
+    disconnectSSE()
+    const es = new EventSource(`/api/v1/translation/events?novel_id=${encodeURIComponent(novelId)}`)
+
+    es.addEventListener('section_completed', (e) => {
+      try {
+        const data = JSON.parse(e.data)
+        refreshStatus(data.section_id ? [data.section_id] : []).catch(() => {})
+      } catch {}
+    })
+
+    es.addEventListener('title_completed', (e) => {
+      try {
+        const data = JSON.parse(e.data) as TitleCompletedEvent
+        _onTitleCompleted.value?.(data)
+      } catch {}
+    })
+
+    es.addEventListener('job_progress', () => {
+      // reserved for future progress UI
+    })
+
+    es.addEventListener('stream_reset', (e) => {
+      try {
+        const data = JSON.parse(e.data) as StreamResetEvent
+        _onStreamReset.value?.(data)
+      } catch {
+        _onStreamReset.value?.({})
+      }
+    })
+
+    es.addEventListener('job_completed', (e) => {
+      try {
+        const data = JSON.parse(e.data) as JobCompletedEvent
+        if (
+          (data.status === 'done' || data.status === 'failed') &&
+          Array.from(sections.value.values()).some((section) => section.status === 'translating')
+        ) {
+          _onJobCompleted.value?.(data)
+        }
+      } catch {}
+    })
+
+    es.onopen = () => {
+      _onStreamReset.value?.({ reason: 'reconnected' })
+    }
+
+    _eventSource.value = es
+  }
+
+  function disconnectSSE() {
+    if (_eventSource.value) {
+      _eventSource.value.close()
+      _eventSource.value = null
+    }
+  }
+
+  function setOnTitleCompleted(callback: ((payload: TitleCompletedEvent) => void) | null) {
+    _onTitleCompleted.value = callback
+  }
+
+  function setOnStreamReset(callback: ((payload: StreamResetEvent) => void) | null) {
+    _onStreamReset.value = callback
+  }
+
+  function setOnJobCompleted(callback: ((payload: JobCompletedEvent) => void) | null) {
+    _onJobCompleted.value = callback
+  }
+
+  // --- Data loading ---
 
   async function loadChapterSections(
     novelId: string,
@@ -53,7 +141,6 @@ export const useTranslationStore = defineStore('translation', () => {
     chapterSourceText: string,
   ) {
     sections.value.clear()
-    stopPolling()
 
     const res = await translationApi.getSections(novelId, chapterId)
     const { sections: sectionList } = res.data
@@ -63,7 +150,7 @@ export const useTranslationStore = defineStore('translation', () => {
       ids.push(s.id)
       sections.value.set(s.id, {
         id: s.id,
-        idx: s.chapter_index,
+        chapterIndex: s.chapter_index,
         sourceTextScalarCount: s.source_text_scalar_count,
         status: s.translation_status,
         translatedText: null,
@@ -71,7 +158,6 @@ export const useTranslationStore = defineStore('translation', () => {
       })
     }
 
-    // Compute source texts by accumulating Unicode scalar offsets
     const sorted = Array.from(sections.value.values()).sort((a, b) => a.chapterIndex - b.chapterIndex)
     const chapterChars = Array.from(chapterSourceText)
     let offset = 0
@@ -87,10 +173,6 @@ export const useTranslationStore = defineStore('translation', () => {
     if (ids.length > 0) {
       await refreshStatus(ids)
     }
-
-    if (!allReady.value) {
-      startPolling(novelId, chapterId)
-    }
   }
 
   async function refreshStatus(sectionIds: string[]) {
@@ -100,33 +182,12 @@ export const useTranslationStore = defineStore('translation', () => {
     for (const item of res.data.sections) {
       const sec = sections.value.get(item.id)
       if (sec) {
-        sec.status = item.status
+        // Preserve 'translating' status — API only returns 'ready'|'none'
+        if (item.status === 'ready' || sec.status !== 'translating') {
+          sec.status = item.status
+        }
         sec.translatedText = item.translated_text ?? null
       }
-    }
-  }
-
-  function startPolling(_novelId: string, _chapterId: string) {
-    stopPolling()
-    _pollingTimer.value = setInterval(async () => {
-      const ids = Array.from(sections.value.keys())
-      if (ids.length === 0) {
-        stopPolling()
-        return
-      }
-
-      await refreshStatus(ids)
-
-      if (allReady.value) {
-        stopPolling()
-      }
-    }, 3000)
-  }
-
-  function stopPolling() {
-    if (_pollingTimer.value !== null) {
-      clearInterval(_pollingTimer.value)
-      _pollingTimer.value = null
     }
   }
 
@@ -196,8 +257,11 @@ export const useTranslationStore = defineStore('translation', () => {
     toggle,
     clearSections,
     loadChapterSections,
-    startPolling,
-    stopPolling,
+    connectSSE,
+    disconnectSSE,
+    setOnTitleCompleted,
+    setOnStreamReset,
+    setOnJobCompleted,
     retranslateSection,
     retranslateSections,
     loadStaleCount,

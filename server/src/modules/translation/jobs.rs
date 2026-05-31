@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::entities;
 use crate::modules::translation::cache::TranslationCache;
 use crate::modules::translation::providers::build_provider;
+use crate::modules::translation::events::{EventBus, TranslationEvent, TranslationEventKind};
 use crate::modules::translation::rate_limiter::SharedLlmRateLimiter;
 use crate::modules::translation::service::TranslationService;
 
@@ -127,6 +128,7 @@ pub async fn run_worker(
     config: Config,
     llm_limiter: SharedLlmRateLimiter,
     cancel: CancellationToken,
+    event_bus: EventBus,
 ) {
     tracing::info!("translation worker started");
 
@@ -143,7 +145,7 @@ pub async fn run_worker(
                 break;
             }
             _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                if let Err(e) = poll_and_execute(&db, &cache, &config, &llm_limiter, &queue).await {
+                if let Err(e) = poll_and_execute(&db, &cache, &config, &llm_limiter, &queue, &event_bus).await {
                     tracing::error!("worker poll error: {:?}", e);
                 }
             }
@@ -157,6 +159,7 @@ async fn poll_and_execute(
     config: &Config,
     llm_limiter: &SharedLlmRateLimiter,
     queue: &JobQueue,
+    event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
     let job = match queue.claim_next(db).await? {
         Some(j) => j,
@@ -238,6 +241,7 @@ async fn poll_and_execute(
                 &extra_params,
                 &provider_cfg,
                 max_concurrent,
+                event_bus,
             )
             .await?;
         }
@@ -255,6 +259,7 @@ async fn poll_and_execute(
                 &extra_params,
                 &provider_cfg,
                 max_concurrent,
+                event_bus,
             )
             .await?;
         }
@@ -288,6 +293,7 @@ async fn execute_prefetch_chapters(
     extra_params: &serde_json::Value,
     provider_cfg: &crate::config::LlmProviderConfig,
     max_concurrent: usize,
+    event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
     let total = chapter_ids.len() as i64;
     let mut attempt_done: i64 = 0;
@@ -325,6 +331,12 @@ async fn execute_prefetch_chapters(
                             .filter(entities::chapters::Column::Id.eq(chapter_id))
                             .exec(db)
                             .await?;
+                        event_bus.publish(TranslationEvent {
+                            novel_id: job.novel_id.clone(),
+                            kind: TranslationEventKind::TitleCompleted {
+                                chapter_id: chapter_id.clone(),
+                            },
+                        });
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -388,6 +400,15 @@ async fn execute_prefetch_chapters(
             while let Some(res) = tasks.join_next().await {
                 match res {
                     Ok((_sec_id, result)) => {
+                        if result.is_ok() {
+                            event_bus.publish(TranslationEvent {
+                                novel_id: job.novel_id.clone(),
+                                kind: TranslationEventKind::SectionCompleted {
+                                    section_id: _sec_id.clone(),
+                                    chapter_id: chapter_id.clone(),
+                                },
+                            });
+                        }
                         if let Err(e) = result {
                             chapter_failed = true;
                             last_error = Some(format!("{:?}", e));
@@ -412,6 +433,14 @@ async fn execute_prefetch_chapters(
 
         attempt_done += 1;
         update_progress(db, &job.id, attempt_done).await?;
+        event_bus.publish(TranslationEvent {
+            novel_id: job.novel_id.clone(),
+            kind: TranslationEventKind::JobProgress {
+                job_id: job.id.clone(),
+                done: attempt_done,
+                total,
+            },
+        });
 
         tracing::debug!(
             job = %job.id,
@@ -422,7 +451,7 @@ async fn execute_prefetch_chapters(
         );
     }
 
-    finalize_job(db, job, attempt_done, total, &failed_ids, last_error).await
+    finalize_job(db, job, attempt_done, total, &failed_ids, last_error, event_bus).await
 }
 
 async fn execute_retranslate_sections(
@@ -438,6 +467,7 @@ async fn execute_retranslate_sections(
     extra_params: &serde_json::Value,
     provider_cfg: &crate::config::LlmProviderConfig,
     max_concurrent: usize,
+    event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
     let total = section_ids.len() as i64;
 
@@ -502,6 +532,12 @@ async fn execute_retranslate_sections(
                         .filter(entities::chapters::Column::Id.eq(ch_id))
                         .exec(db)
                         .await?;
+                    event_bus.publish(TranslationEvent {
+                        novel_id: job.novel_id.clone(),
+                        kind: TranslationEventKind::TitleCompleted {
+                            chapter_id: ch_id.clone(),
+                        },
+                    });
                 }
             }
         }
@@ -510,6 +546,9 @@ async fn execute_retranslate_sections(
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
     let mut tasks = tokio::task::JoinSet::new();
     let mut attempt_done: i64 = 0;
+    // 构建 section_id → chapter_id 映射，供事件发布使用
+    let section_chapter_map: std::collections::HashMap<String, String> =
+        sections.iter().map(|s| (s.id.clone(), s.chapter_id.clone())).collect();
 
     for sec in sections {
         let permit = semaphore.clone().acquire_owned().await.unwrap();
@@ -548,6 +587,15 @@ async fn execute_retranslate_sections(
     while let Some(res) = tasks.join_next().await {
         match res {
             Ok((sec_id, result)) => {
+                if result.is_ok() {
+                    event_bus.publish(TranslationEvent {
+                        novel_id: job.novel_id.clone(),
+                        kind: TranslationEventKind::SectionCompleted {
+                            section_id: sec_id.clone(),
+                            chapter_id: section_chapter_map.get(&sec_id).cloned().unwrap_or_default(),
+                        },
+                    });
+                }
                 if let Err(e) = result {
                     failed_ids.push(sec_id.clone());
                     last_error = Some(format!("{:?}", e));
@@ -562,9 +610,17 @@ async fn execute_retranslate_sections(
         }
         attempt_done += 1;
         update_progress(db, &job.id, attempt_done).await?;
+        event_bus.publish(TranslationEvent {
+            novel_id: job.novel_id.clone(),
+            kind: TranslationEventKind::JobProgress {
+                job_id: job.id.clone(),
+                done: attempt_done,
+                total,
+            },
+        });
     }
 
-    finalize_job(db, job, attempt_done, total, &failed_ids, last_error).await
+    finalize_job(db, job, attempt_done, total, &failed_ids, last_error, event_bus).await
 }
 
 async fn update_progress(
@@ -633,9 +689,17 @@ async fn finalize_job(
     total: i64,
     failed_ids: &[String],
     last_error: Option<String>,
+    event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
     if failed_ids.is_empty() {
         finish_job(db, &job.id, "done", total, None, None).await?;
+        event_bus.publish(TranslationEvent {
+            novel_id: job.novel_id.clone(),
+            kind: TranslationEventKind::JobCompleted {
+                job_id: job.id.clone(),
+                status: "done".to_string(),
+            },
+        });
         check_and_mark_all_prefetched(db, &job.novel_id).await?;
         tracing::info!(
             job = %job.id,
@@ -710,6 +774,13 @@ async fn finalize_job(
             Some("retry_exhausted"),
         )
         .await?;
+        event_bus.publish(TranslationEvent {
+            novel_id: job.novel_id.clone(),
+            kind: TranslationEventKind::JobCompleted {
+                job_id: job.id.clone(),
+                status: "failed".to_string(),
+            },
+        });
         tracing::info!(
             job = %job.id,
             kind = %job.job_kind,

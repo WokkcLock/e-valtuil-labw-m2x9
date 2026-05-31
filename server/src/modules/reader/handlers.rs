@@ -112,6 +112,15 @@ pub async fn update_progress(
     axum::Json(req): axum::Json<UpdateProgressRequest>,
 ) -> AppResult<Response> {
     let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
+    let previous_progress = entities::reading_progress::Entity::find()
+        .filter(entities::reading_progress::Column::UserId.eq(&auth_user.user.id))
+        .filter(entities::reading_progress::Column::NovelId.eq(&novel_id))
+        .one(&state.db)
+        .await?;
+    let chapter_changed = previous_progress
+        .as_ref()
+        .map(|progress| progress.chapter_idx != req.chapter_index)
+        .unwrap_or(true);
 
     let now = chrono::Utc::now().timestamp();
 
@@ -139,8 +148,7 @@ pub async fn update_progress(
         .exec(&state.db)
         .await?;
 
-    // Trigger prefetch for next chapters
-    {
+    if chapter_changed {
         let db = state.db.clone();
         let user_id = auth_user.user.id.clone();
         let nid = novel_id;
@@ -191,7 +199,8 @@ async fn trigger_prefetch(
         return Ok(());
     }
 
-    // 2. 查询未预取的候选章节（向后优先）
+    // 2. 查询未预取的候选章节。始终优先从当前章节之后向后取，
+    //    如果向后不足一个窗口，再回头补齐当前章节及之前尚未预取的章节。
     let window = window as i64;
     let forward: Vec<entities::chapters::Model> = entities::chapters::Entity::find()
         .filter(entities::chapters::Column::NovelId.eq(novel_id))

@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::middleware::rate_limit::RateLimiter;
 use crate::modules::translation::cache::TranslationCache;
+use crate::modules::translation::events::EventBus;
 use crate::modules::translation::rate_limiter::{LlmRateLimiter, SharedLlmRateLimiter};
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub llm_rate_limiter: SharedLlmRateLimiter,
     pub cancel_token: tokio_util::sync::CancellationToken,
+    pub event_bus: EventBus,
 }
 
 impl AppState {
@@ -43,6 +45,7 @@ impl AppState {
             rate_limiter,
             llm_rate_limiter,
             cancel_token: tokio_util::sync::CancellationToken::new(),
+            event_bus: EventBus::new(256),
         }
     }
 }

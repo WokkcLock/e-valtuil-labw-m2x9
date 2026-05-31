@@ -1,6 +1,11 @@
 use axum::extract::State;
+use axum::response::sse::{Event, Sse};
 use axum::response::Response;
+use futures::stream::Stream;
 use std::collections::HashSet;
+use std::convert::Infallible;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
@@ -712,5 +717,60 @@ pub async fn detect_novel_language(
             novel_id: novel.id,
             source_language: Some(detected),
         },
+    ))
+}
+
+// --- SSE ---
+
+#[derive(serde::Deserialize)]
+pub struct SseQuery {
+    pub novel_id: String,
+}
+
+pub async fn translation_events(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    axum::extract::Query(query): axum::extract::Query<SseQuery>,
+) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let novel_id = query.novel_id;
+
+    // Verify user owns this novel
+    entities::novels::Entity::find()
+        .filter(entities::novels::Column::Id.eq(&novel_id))
+        .filter(entities::novels::Column::UserId.eq(&auth_user.user.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
+
+    let receiver = state.event_bus.subscribe();
+
+    let stream = BroadcastStream::new(receiver).filter_map(move |result| {
+        match result {
+            Ok(event) => {
+                if event.novel_id == novel_id {
+                    let data = serde_json::to_string(&event.kind).unwrap_or_default();
+                    let kind_str = match &event.kind {
+                        super::events::TranslationEventKind::SectionCompleted { .. } => "section_completed",
+                        super::events::TranslationEventKind::TitleCompleted { .. } => "title_completed",
+                        super::events::TranslationEventKind::JobProgress { .. } => "job_progress",
+                        super::events::TranslationEventKind::JobCompleted { .. } => "job_completed",
+                    };
+                    Some(Ok(Event::default().event(kind_str).data(data)))
+                } else {
+                    None
+                }
+            }
+            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
+                // Client fell behind — signal frontend to do a full state reload
+                tracing::warn!("SSE client lagged for novel {}, sending stream_reset", novel_id);
+                Some(Ok(Event::default().event("stream_reset").data("{}")))
+            }
+        }
+    });
+
+    Ok(Sse::new(stream).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(std::time::Duration::from_secs(30))
+            .text("ping"),
     ))
 }

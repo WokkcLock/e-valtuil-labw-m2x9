@@ -88,6 +88,7 @@ fn main() {
             let worker_config = (*state.config).clone();
             let worker_limiter = state.llm_rate_limiter.clone();
             let worker_cancel = state.cancel_token.clone();
+            let worker_event_bus = state.event_bus.clone();
             tokio::spawn(async move {
                 crate::modules::translation::jobs::run_worker(
                     worker_db,
@@ -95,6 +96,7 @@ fn main() {
                     worker_config,
                     worker_limiter,
                     worker_cancel,
+                    worker_event_bus,
                 )
                 .await;
             });

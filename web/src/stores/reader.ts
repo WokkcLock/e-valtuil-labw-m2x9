@@ -10,6 +10,10 @@ export const useReaderStore = defineStore('reader', () => {
   const currentIdx = ref(0)
   const progress = ref<Progress | null>(null)
   const loading = ref(false)
+  const lastSavedChapterIndex = ref<number | null>(null)
+  const lastSavedScrollY = ref<number | null>(null)
+  const saving = ref(false)
+  const saveQueued = ref(false)
 
   async function loadToc(id: string, novelTitle: string) {
     novelId.value = id
@@ -33,18 +37,72 @@ export const useReaderStore = defineStore('reader', () => {
     try {
       const res = await readerApi.getProgress(novelId.value)
       progress.value = res.data
+      if (res.data.updated_at !== null) {
+        lastSavedChapterIndex.value = res.data.chapter_index
+        lastSavedScrollY.value = res.data.scroll_y
+      } else {
+        lastSavedChapterIndex.value = null
+        lastSavedScrollY.value = null
+      }
     } catch {
       progress.value = null
+      lastSavedChapterIndex.value = null
+      lastSavedScrollY.value = null
     }
   }
 
-  async function saveProgress() {
+  async function saveProgress(options?: { force?: boolean; scrollY?: number }) {
     if (!currentChapter.value) return
-    await readerApi.updateProgress(
-      novelId.value,
-      currentIdx.value,
-      window.scrollY
-    )
+
+    const force = options?.force ?? false
+    const scrollY = options?.scrollY ?? window.scrollY
+    const chapterIndex = currentIdx.value
+
+    if (
+      !force &&
+      lastSavedChapterIndex.value === chapterIndex &&
+      lastSavedScrollY.value === scrollY
+    ) {
+      return
+    }
+
+    if (saving.value) {
+      saveQueued.value = true
+      return
+    }
+
+    saving.value = true
+    try {
+      let nextChapterIndex = chapterIndex
+      let nextScrollY = scrollY
+
+      while (true) {
+        saveQueued.value = false
+        await readerApi.updateProgress(novelId.value, nextChapterIndex, nextScrollY)
+        lastSavedChapterIndex.value = nextChapterIndex
+        lastSavedScrollY.value = nextScrollY
+
+        if (!saveQueued.value) {
+          break
+        }
+
+        if (!currentChapter.value) {
+          break
+        }
+
+        nextChapterIndex = currentIdx.value
+        nextScrollY = options?.scrollY ?? window.scrollY
+
+        if (
+          lastSavedChapterIndex.value === nextChapterIndex &&
+          lastSavedScrollY.value === nextScrollY
+        ) {
+          break
+        }
+      }
+    } finally {
+      saving.value = false
+    }
   }
 
   async function resumeReading(id: string, novelTitle: string) {
