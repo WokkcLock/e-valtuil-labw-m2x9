@@ -152,6 +152,7 @@ pub struct MoveToFolderRequest {
 pub struct ParsedChapter {
     pub title: Option<String>,
     pub source_text: String,
+    pub normalized_text: String,
 }
 
 #[derive(Debug)]

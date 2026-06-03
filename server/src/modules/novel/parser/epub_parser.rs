@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use epub::doc::{EpubDoc, NavPoint};
 
+use super::normalize::normalize_text;
 use super::super::models::{ParseResult, ParsedChapter};
 use crate::error::AppError;
 
@@ -133,6 +134,7 @@ fn extract_toc_chapters<R: Read + Seek>(
                 chapters.push(ParsedChapter {
                     title: Some(group_entries[0].title.clone()),
                     source_text: trimmed.to_string(),
+                    normalized_text: normalize_text(trimmed),
                 });
             }
         } else {
@@ -153,6 +155,7 @@ fn extract_toc_chapters<R: Read + Seek>(
                     chapters.push(ParsedChapter {
                         title: Some(entry.title.clone()),
                         source_text: trimmed.to_string(),
+                        normalized_text: normalize_text(trimmed),
                     });
                 }
             }
@@ -240,6 +243,7 @@ fn extract_spine_chapters<R: Read + Seek>(doc: &mut EpubDoc<R>) -> Vec<ParsedCha
             chapters.push(ParsedChapter {
                 title: Some(chapter_title),
                 source_text: trimmed.to_string(),
+                normalized_text: normalize_text(trimmed),
             });
         }
     }
@@ -248,6 +252,7 @@ fn extract_spine_chapters<R: Read + Seek>(doc: &mut EpubDoc<R>) -> Vec<ParsedCha
         chapters.push(ParsedChapter {
             title: Some("Unknown".to_string()),
             source_text: "No text content could be extracted.".into(),
+            normalized_text: "No text content could be extracted.".into(),
         });
     }
 

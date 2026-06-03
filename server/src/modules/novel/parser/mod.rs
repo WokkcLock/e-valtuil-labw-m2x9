@@ -1,4 +1,5 @@
 pub mod epub_parser;
+pub mod normalize;
 
 use super::models::ParseResult;
 use std::path::Path;

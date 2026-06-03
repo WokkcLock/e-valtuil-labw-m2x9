@@ -132,6 +132,8 @@ pub async fn upload_novel(
             hex::encode(hasher.finalize())
         };
 
+        let normalized_scalar_count = chapter.normalized_text.chars().count() as i64;
+
         let ch = entities::chapters::ActiveModel {
             id: Set(chapter_id),
             novel_id: Set(novel_id.clone()),
@@ -139,7 +141,8 @@ pub async fn upload_novel(
             title: Set(chapter.title.clone()),
             source_text: Set(chapter.source_text.clone()),
             source_text_hash: Set(source_text_hash),
-            source_text_scalar_count: Set(chapter.source_text.chars().count() as i64),
+            normalized_text: Set(chapter.normalized_text.clone()),
+            source_text_scalar_count: Set(normalized_scalar_count),
             is_prefetch: Set(false),
             translated_title: Set(None),
         };
@@ -150,7 +153,7 @@ pub async fn upload_novel(
     let section_target_scalar_count = state.config.section_split_target_scalar_count as usize;
     for (i, chapter) in parse_result.chapters.iter().enumerate() {
         let chapter_id = &chapter_ids[i];
-        let splits = split_by_sentences(&chapter.source_text, section_target_scalar_count);
+        let splits = split_by_sentences(&chapter.normalized_text, section_target_scalar_count);
 
         for (j, split) in splits.into_iter().enumerate() {
             let split_scalar_count = split.source_text.chars().count() as i64;

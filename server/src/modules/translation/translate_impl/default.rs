@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use crate::error::{AppError, AppResult};
 use crate::modules::translation::providers::TranslateProvider;
-use super::AgentConfig;
+use super::TranslatorConfig;
 
-/// 默认翻译 Agent —— 封装现有 TranslationService 逻辑
+/// 默认翻译器 —— 封装现有 TranslationService 逻辑
 pub struct DefaultTranslationAgent {
     db: DatabaseConnection,
     user_id: String,
@@ -16,7 +16,7 @@ pub struct DefaultTranslationAgent {
 }
 
 impl DefaultTranslationAgent {
-    pub fn new(config: AgentConfig) -> Self {
+    pub fn new(config: TranslatorConfig) -> Self {
         Self {
             db: config.db,
             user_id: config.user_id,

@@ -11,6 +11,7 @@ pub struct Model {
     pub title: Option<String>,
     pub source_text: String,
     pub source_text_hash: String,
+    pub normalized_text: String,
     pub source_text_scalar_count: i64,
     pub is_prefetch: bool,
     pub translated_title: Option<String>,

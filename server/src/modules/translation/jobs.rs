@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::entities;
-use crate::modules::translation::agent::{AgentConfig, create_default_agent};
+use crate::modules::translation::translate_impl::{TranslatorConfig, create_default_translator};
 use crate::modules::translation::cache::TranslationCache;
 use crate::modules::translation::models::CacheKey;
 use crate::modules::translation::providers::build_provider;
@@ -379,7 +379,7 @@ async fn execute_prefetch_chapters(
             let _permit = llm_limiter.acquire().await;
 
             // Create agent
-            let agent_config = AgentConfig {
+            let translator_config = TranslatorConfig {
                 db: db.clone(),
                 user_id: job.user_id.clone(),
                 novel_id: job.novel_id.clone(),
@@ -388,10 +388,10 @@ async fn execute_prefetch_chapters(
                 temperature,
                 extra_params: extra_params.clone(),
             };
-            let agent = create_default_agent(agent_config);
+            let translator = create_default_translator(translator_config);
 
             // Call agent.translate
-            match agent.translate(inputs, source_lang, target_lang).await {
+            match translator.translate(inputs, source_lang, target_lang).await {
                 Ok(results) => {
                     // Compute glossary version once per chapter
                     let glossary_version =
@@ -572,7 +572,7 @@ async fn execute_retranslate_sections(
     if !inputs.is_empty() {
         let _permit = llm_limiter.acquire().await;
 
-        let agent_config = AgentConfig {
+        let translator_config = TranslatorConfig {
             db: db.clone(),
             user_id: job.user_id.clone(),
             novel_id: job.novel_id.clone(),
@@ -581,9 +581,9 @@ async fn execute_retranslate_sections(
             temperature,
             extra_params: extra_params.clone(),
         };
-        let agent = create_default_agent(agent_config);
+        let translator = create_default_translator(translator_config);
 
-        match agent.translate(inputs, source_lang, target_lang).await {
+        match translator.translate(inputs, source_lang, target_lang).await {
             Ok(results) => {
                 // 5a. Compute glossary version once
                 let glossary_version =
