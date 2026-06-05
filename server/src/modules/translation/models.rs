@@ -90,26 +90,38 @@ impl From<entities::translation_jobs::Model> for TranslationJob {
 pub struct GlossaryEntry {
     pub id: String,
     pub user_id: String,
-    pub novel_id: Option<String>,
-    pub source_term: String,
-    pub target_term: String,
+    pub scope_type: String,
+    pub scope_id: Option<String>,
+    pub source_term: Option<String>,
+    pub target_term: Option<String>,
     pub term_type: String,
+    pub prompt_hint: Option<String>,
+    pub description: Option<String>,
+    pub status: String,
+    pub origin: String,
+    pub priority: i64,
     pub note: Option<String>,
-    pub version: i64,
+    pub created_at: i64,
     pub updated_at: i64,
 }
 
-impl From<entities::translation_glossary::Model> for GlossaryEntry {
-    fn from(m: entities::translation_glossary::Model) -> Self {
+impl From<entities::glossary_entries::Model> for GlossaryEntry {
+    fn from(m: entities::glossary_entries::Model) -> Self {
         Self {
             id: m.id,
             user_id: m.user_id,
-            novel_id: m.novel_id,
+            scope_type: m.scope_type,
+            scope_id: m.scope_id,
             source_term: m.source_term,
             target_term: m.target_term,
             term_type: m.term_type,
+            prompt_hint: m.prompt_hint,
+            description: m.description,
+            status: m.status,
+            origin: m.origin,
+            priority: m.priority,
             note: m.note,
-            version: m.version,
+            created_at: m.created_at,
             updated_at: m.updated_at,
         }
     }
@@ -242,10 +254,14 @@ impl From<TranslationJob> for JobStatusResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateGlossaryRequest {
-    pub novel_id: Option<String>,
-    pub source_term: String,
-    pub target_term: String,
+    pub scope_type: Option<String>,
+    pub scope_id: Option<String>,
+    pub source_term: Option<String>,
+    pub target_term: Option<String>,
     pub term_type: Option<String>,
+    pub prompt_hint: Option<String>,
+    pub description: Option<String>,
+    pub priority: Option<i64>,
     pub note: Option<String>,
 }
 
@@ -254,7 +270,11 @@ pub struct UpdateGlossaryRequest {
     pub source_term: Option<String>,
     pub target_term: Option<String>,
     pub term_type: Option<String>,
+    pub prompt_hint: Option<String>,
+    pub description: Option<String>,
+    pub priority: Option<i64>,
     pub note: Option<String>,
+    pub status: Option<String>,
 }
 
 // --- Section related types ---

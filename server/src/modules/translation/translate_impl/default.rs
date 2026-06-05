@@ -115,7 +115,7 @@ impl DefaultTranslationAgent {
     ) -> AppResult<String> {
         // 构建 glossary
         let glossary_text =
-            crate::modules::translation::service::build_glossary_text(&self.db, &self.user_id, &self.novel_id).await?;
+            crate::modules::translation::service::build_glossary_text(&self.db, &self.user_id, &self.novel_id, false).await?;
 
         // 查询 section 元数据以构建上下文
         let context_before = self.build_context_for_section(section_id).await?;

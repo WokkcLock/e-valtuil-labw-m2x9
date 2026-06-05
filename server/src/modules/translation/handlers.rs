@@ -28,30 +28,28 @@ pub async fn list_glossary(
 ) -> AppResult<Response> {
     let novel_id = params.get("novel_id");
 
-    let entries: Vec<GlossaryEntry> = if let Some(nid) = novel_id {
-        entities::translation_glossary::Entity::find()
-            .filter(entities::translation_glossary::Column::UserId.eq(&auth_user.user.id))
-            .filter(
-                Condition::any()
-                    .add(entities::translation_glossary::Column::NovelId.eq(nid))
-                    .add(entities::translation_glossary::Column::NovelId.is_null()),
-            )
-            .order_by_desc(entities::translation_glossary::Column::UpdatedAt)
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(GlossaryEntry::from)
-            .collect()
-    } else {
-        entities::translation_glossary::Entity::find()
-            .filter(entities::translation_glossary::Column::UserId.eq(&auth_user.user.id))
-            .order_by_desc(entities::translation_glossary::Column::UpdatedAt)
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(GlossaryEntry::from)
-            .collect()
-    };
+    let mut query = entities::glossary_entries::Entity::find()
+        .filter(entities::glossary_entries::Column::UserId.eq(&auth_user.user.id));
+
+    if let Some(nid) = novel_id {
+        query = query.filter(
+            Condition::any()
+                .add(entities::glossary_entries::Column::ScopeType.eq("global"))
+                .add(
+                    Condition::all()
+                        .add(entities::glossary_entries::Column::ScopeType.eq("novel"))
+                        .add(entities::glossary_entries::Column::ScopeId.eq(nid)),
+                ),
+        );
+    }
+
+    let entries: Vec<GlossaryEntry> = query
+        .order_by_desc(entities::glossary_entries::Column::UpdatedAt)
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(GlossaryEntry::from)
+        .collect();
 
     Ok(crate::error::ApiResponse::success_with(entries))
 }
@@ -61,24 +59,31 @@ pub async fn create_glossary(
     auth_user: AuthUser,
     axum::Json(req): axum::Json<CreateGlossaryRequest>,
 ) -> AppResult<Response> {
-    let id = format!("tg_{}", uuid::Uuid::now_v7());
+    let id = format!("ge_{}", uuid::Uuid::now_v7());
     let now = chrono::Utc::now().timestamp();
+    let scope_type = req.scope_type.unwrap_or_else(|| "novel".to_string());
     let term_type = req.term_type.unwrap_or_else(|| "term".to_string());
 
-    let active_model = entities::translation_glossary::ActiveModel {
+    let active_model = entities::glossary_entries::ActiveModel {
         id: Set(id.clone()),
         user_id: Set(auth_user.user.id.clone()),
-        novel_id: Set(req.novel_id.clone()),
+        scope_type: Set(scope_type),
+        scope_id: Set(req.scope_id.clone()),
         source_term: Set(req.source_term.clone()),
         target_term: Set(req.target_term.clone()),
         term_type: Set(term_type),
+        prompt_hint: Set(req.prompt_hint.clone()),
+        description: Set(req.description.clone()),
+        status: Set("approved".to_string()),
+        origin: Set("user".to_string()),
+        priority: Set(req.priority.unwrap_or(0)),
         note: Set(req.note.clone()),
-        version: Set(1),
+        created_at: Set(now),
         updated_at: Set(now),
     };
     active_model.insert(&state.db).await?;
 
-    let model = entities::translation_glossary::Entity::find_by_id(&id)
+    let model = entities::glossary_entries::Entity::find_by_id(&id)
         .one(&state.db)
         .await?
         .unwrap();
@@ -93,29 +98,40 @@ pub async fn update_glossary(
     axum::extract::Path(entry_id): axum::extract::Path<String>,
     axum::Json(req): axum::Json<UpdateGlossaryRequest>,
 ) -> AppResult<Response> {
-    let existing = entities::translation_glossary::Entity::find()
-        .filter(entities::translation_glossary::Column::Id.eq(&entry_id))
-        .filter(entities::translation_glossary::Column::UserId.eq(&auth_user.user.id))
+    let existing = entities::glossary_entries::Entity::find()
+        .filter(entities::glossary_entries::Column::Id.eq(&entry_id))
+        .filter(entities::glossary_entries::Column::UserId.eq(&auth_user.user.id))
         .one(&state.db)
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("glossary_entry_not_found".into()))?;
 
     let now = chrono::Utc::now().timestamp();
 
-    let mut active: entities::translation_glossary::ActiveModel = existing.into();
+    let mut active: entities::glossary_entries::ActiveModel = existing.into();
     if let Some(source) = req.source_term {
-        active.source_term = Set(source);
+        active.source_term = Set(Some(source));
     }
     if let Some(target) = req.target_term {
-        active.target_term = Set(target);
+        active.target_term = Set(Some(target));
     }
     if let Some(tt) = req.term_type {
         active.term_type = Set(tt);
     }
+    if let Some(hint) = req.prompt_hint {
+        active.prompt_hint = Set(Some(hint));
+    }
+    if let Some(desc) = req.description {
+        active.description = Set(Some(desc));
+    }
+    if let Some(pri) = req.priority {
+        active.priority = Set(pri);
+    }
     if let Some(note) = req.note {
         active.note = Set(Some(note));
     }
-    active.version = Set(active.version.unwrap() + 1);
+    if let Some(status) = req.status {
+        active.status = Set(status);
+    }
     active.updated_at = Set(now);
     let updated = active.update(&state.db).await?;
 
@@ -129,14 +145,14 @@ pub async fn delete_glossary(
     auth_user: AuthUser,
     axum::extract::Path(entry_id): axum::extract::Path<String>,
 ) -> AppResult<Response> {
-    let _existing = entities::translation_glossary::Entity::find()
-        .filter(entities::translation_glossary::Column::Id.eq(&entry_id))
-        .filter(entities::translation_glossary::Column::UserId.eq(&auth_user.user.id))
+    let _existing = entities::glossary_entries::Entity::find()
+        .filter(entities::glossary_entries::Column::Id.eq(&entry_id))
+        .filter(entities::glossary_entries::Column::UserId.eq(&auth_user.user.id))
         .one(&state.db)
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("glossary_entry_not_found".into()))?;
 
-    entities::translation_glossary::Entity::delete_by_id(entry_id)
+    entities::glossary_entries::Entity::delete_by_id(entry_id)
         .exec(&state.db)
         .await?;
 
@@ -206,6 +222,7 @@ pub async fn prefetch_translate(
         attempt_total: Set(target_ids.len() as i64),
         attempt_done: Set(0),
         last_error_code: Set(None),
+        mode: Set("fast".to_string()),
     };
     active_model.insert(&state.db).await?;
 
@@ -378,6 +395,7 @@ async fn create_retranslate_job(
         attempt_total: Set(section_ids.len() as i64),
         attempt_done: Set(0),
         last_error_code: Set(None),
+        mode: Set("fast".to_string()),
     };
     job.insert(db)
         .await

@@ -18,6 +18,10 @@ pub struct Model {
     pub created_at: i64,
     pub updated_at: i64,
     pub all_prefetched: bool,
+    /// 精翻模式状态: NULL=未启动 | 'bootstrapping' | 'bootstrapped' | 'translating' | 'completed' | 'failed'
+    pub premium_status: Option<String>,
+    /// Bootstrap 产出的非结构化数据 (JSON)，含 character_bible / style_guide / chapter_summaries，整体读写
+    pub bootstrap_data_json: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -11,3 +11,4 @@ runtime-data/*
 *.db-wal
 .DS_Store
 server/dev.sh
+tmp-dir/

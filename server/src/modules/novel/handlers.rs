@@ -117,6 +117,8 @@ pub async fn upload_novel(
         created_at: Set(now),
         updated_at: Set(now),
         all_prefetched: Set(false),
+        premium_status: Set(None),
+        bootstrap_data_json: Set(None),
     };
     novel_model.insert(&state.db).await?;
 
@@ -145,6 +147,8 @@ pub async fn upload_novel(
             source_text_scalar_count: Set(normalized_scalar_count),
             is_prefetch: Set(false),
             translated_title: Set(None),
+            premium_status: Set(None),
+            summary: Set(None),
         };
         ch.insert(&state.db).await?;
     }
@@ -193,6 +197,7 @@ pub async fn upload_novel(
             attempt_total: Set(1),
             attempt_done: Set(0),
             last_error_code: Set(None),
+            mode: Set("fast".to_string()),
         };
         job.insert(&state.db).await?;
 
@@ -335,9 +340,16 @@ pub async fn delete_novel(
         .exec(&state.db)
         .await?;
 
-    // Delete translation_glossary entries for this novel
-    entities::translation_glossary::Entity::delete_many()
-        .filter(entities::translation_glossary::Column::NovelId.eq(&novel_id))
+    // Delete glossary_entries for this novel
+    entities::glossary_entries::Entity::delete_many()
+        .filter(entities::glossary_entries::Column::ScopeType.eq("novel"))
+        .filter(entities::glossary_entries::Column::ScopeId.eq(&novel_id))
+        .exec(&state.db)
+        .await?;
+
+    // Delete glossary_proposals for this novel
+    entities::glossary_proposals::Entity::delete_many()
+        .filter(entities::glossary_proposals::Column::NovelId.eq(&novel_id))
         .exec(&state.db)
         .await?;
 

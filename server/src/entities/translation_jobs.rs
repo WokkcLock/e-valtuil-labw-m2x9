@@ -18,6 +18,8 @@ pub struct Model {
     pub attempt_total: i64,
     pub attempt_done: i64,
     pub last_error_code: Option<String>,
+    /// 翻译模式: 'fast'（边看边翻）| 'premium'（精翻）
+    pub mode: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

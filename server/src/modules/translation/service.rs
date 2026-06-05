@@ -32,15 +32,32 @@ pub async fn build_glossary_text(
     db: &DatabaseConnection,
     user_id: &str,
     novel_id: &str,
+    premium_mode: bool,
 ) -> AppResult<String> {
-    let entries = entities::translation_glossary::Entity::find()
-        .filter(entities::translation_glossary::Column::UserId.eq(user_id))
+    let mut query = entities::glossary_entries::Entity::find()
+        .filter(entities::glossary_entries::Column::UserId.eq(user_id))
         .filter(
             Condition::any()
-                .add(entities::translation_glossary::Column::NovelId.eq(novel_id))
-                .add(entities::translation_glossary::Column::NovelId.is_null()),
+                .add(entities::glossary_entries::Column::ScopeType.eq("global"))
+                .add(
+                    Condition::all()
+                        .add(entities::glossary_entries::Column::ScopeType.eq("novel"))
+                        .add(entities::glossary_entries::Column::ScopeId.eq(novel_id)),
+                ),
         )
-        .order_by_desc(entities::translation_glossary::Column::NovelId)
+        .filter(
+            Condition::any()
+                .add(entities::glossary_entries::Column::Status.eq("approved"))
+                .add(entities::glossary_entries::Column::Status.eq("frozen")),
+        );
+
+    if !premium_mode {
+        query = query.filter(entities::glossary_entries::Column::Origin.eq("user"));
+    }
+
+    let entries = query
+        .order_by_desc(entities::glossary_entries::Column::Priority)
+        .order_by_asc(entities::glossary_entries::Column::SourceTerm)
         .all(db)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -49,12 +66,24 @@ pub async fn build_glossary_text(
         return Ok(String::new());
     }
 
-    let lines: Vec<String> = entries
-        .into_iter()
-        .map(|e| format!("- {} ({}) → {}", e.source_term, e.term_type, e.target_term))
-        .collect();
-
+    let lines: Vec<String> = entries.iter().map(render_prompt_hint).collect();
     Ok(lines.join("\n"))
+}
+
+fn render_prompt_hint(entry: &entities::glossary_entries::Model) -> String {
+    if let Some(hint) = &entry.prompt_hint {
+        return hint.clone();
+    }
+    let base = match (&entry.source_term, &entry.target_term) {
+        (Some(s), Some(t)) => format!("{} → {}", s, t),
+        (Some(s), None) => s.clone(),
+        (None, Some(t)) => t.clone(),
+        (None, None) => return String::new(),
+    };
+    match &entry.description {
+        Some(desc) if !desc.is_empty() => format!("{} ({})", base, desc),
+        _ => base,
+    }
 }
 
 pub async fn build_context_before_for_section(
@@ -213,7 +242,7 @@ impl<'a> TranslationService<'a> {
         // 计算术语表版本号，用于缓存失效判断
         let glossary_version = compute_glossary_version(self.db, user_id, &section.novel_id).await;
         // 构建术语表文本，包含用户定义的翻译术语对照
-        let glossary_text = self.build_glossary_text(user_id, &section.novel_id).await?;
+        let glossary_text = self.build_glossary_text(user_id, &section.novel_id, false).await?;
         // 构建当前章节的上下文（前一个章节的末尾文本），帮助翻译模型保持连贯性
         let context_before = self.build_context_before_for_section(section).await?;
 
@@ -348,8 +377,8 @@ impl<'a> TranslationService<'a> {
         }
     }
 
-    async fn build_glossary_text(&self, user_id: &str, novel_id: &str) -> AppResult<String> {
-        build_glossary_text(self.db, user_id, novel_id).await
+    async fn build_glossary_text(&self, user_id: &str, novel_id: &str, premium_mode: bool) -> AppResult<String> {
+        build_glossary_text(self.db, user_id, novel_id, premium_mode).await
     }
 }
 
@@ -364,15 +393,24 @@ pub async fn compute_glossary_version(
     user_id: &str,
     novel_id: &str,
 ) -> i64 {
-    let entries = entities::translation_glossary::Entity::find()
-        .filter(entities::translation_glossary::Column::UserId.eq(user_id))
+    let entries = entities::glossary_entries::Entity::find()
+        .filter(entities::glossary_entries::Column::UserId.eq(user_id))
         .filter(
             Condition::any()
-                .add(entities::translation_glossary::Column::NovelId.eq(novel_id))
-                .add(entities::translation_glossary::Column::NovelId.is_null()),
+                .add(entities::glossary_entries::Column::ScopeType.eq("global"))
+                .add(
+                    Condition::all()
+                        .add(entities::glossary_entries::Column::ScopeType.eq("novel"))
+                        .add(entities::glossary_entries::Column::ScopeId.eq(novel_id)),
+                ),
         )
-        .order_by_desc(entities::translation_glossary::Column::NovelId)
-        .order_by_asc(entities::translation_glossary::Column::SourceTerm)
+        .filter(
+            Condition::any()
+                .add(entities::glossary_entries::Column::Status.eq("approved"))
+                .add(entities::glossary_entries::Column::Status.eq("frozen")),
+        )
+        .order_by_desc(entities::glossary_entries::Column::Priority)
+        .order_by_asc(entities::glossary_entries::Column::SourceTerm)
         .all(db)
         .await
         .unwrap_or_default();
@@ -385,11 +423,12 @@ pub async fn compute_glossary_version(
         .iter()
         .map(|e| {
             format!(
-                "{}|{}|{}|{}",
-                e.source_term,
-                e.target_term,
+                "{}|{}|{}|{}|{}",
+                e.source_term.as_deref().unwrap_or(""),
+                e.target_term.as_deref().unwrap_or(""),
                 e.term_type,
-                e.novel_id.as_deref().unwrap_or("*")
+                e.scope_type,
+                e.scope_id.as_deref().unwrap_or("*")
             )
         })
         .collect::<Vec<_>>()

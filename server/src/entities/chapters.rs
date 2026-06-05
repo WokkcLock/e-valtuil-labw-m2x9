@@ -15,6 +15,10 @@ pub struct Model {
     pub source_text_scalar_count: i64,
     pub is_prefetch: bool,
     pub translated_title: Option<String>,
+    /// 精翻模式章级状态: NULL=未处理 | 'pending' | 'translating' | 'draft_ready' | 'reviewing' | 'approved' | 'failed'
+    pub premium_status: Option<String>,
+    /// 章节摘要，由 BootstrapAgent 一次性产出
+    pub summary: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
