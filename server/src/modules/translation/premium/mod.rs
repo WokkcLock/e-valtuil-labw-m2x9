@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod context;
 pub mod orchestrator;
+pub mod bootstrap;
 
 use sea_orm::DatabaseConnection;
 use crate::error::AppResult;

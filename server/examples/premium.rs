@@ -119,6 +119,7 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
         created_at: Set(now),
         updated_at: Set(now),
         all_prefetched: Set(false),
+        series_id: Set(None),
         premium_status: Set(None),
         bootstrap_data_json: Set(None),
     }
@@ -191,6 +192,7 @@ async fn clear_all_data(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
         "chapters",
         "reading_progress",
         "novels",
+        "series",
         "folders",
         "sessions",
         "audit_logs",

@@ -9,9 +9,10 @@ use sea_orm::entity::prelude::*;
 ///
 /// 关联关系（逻辑外键，未在 DB 层声明）：
 /// - user_id → users.id
+/// - scope_type='global' 时 scope_id 为 NULL（全局词条）
+/// - scope_type='series' 时 scope_id → series.id（跨书共享术语）
 /// - scope_type='novel' 时 scope_id → novels.id
 /// - scope_type='chapter' 时 scope_id → chapters.id
-/// - scope_type='global' 时 scope_id 为 NULL（全局词条）
 ///
 /// 与 glossary_proposals 的关系：
 /// - agent 在翻译过程中提议新术语 → 先写入 glossary_proposals（status='pending'）
@@ -23,7 +24,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
     pub user_id: String,
-    /// 作用域类型: 'global' | 'novel' | 'chapter'
+    /// 作用域类型: 'global' | 'series' | 'novel' | 'chapter'
     pub scope_type: String,
     /// 作用域目标 ID: novel_id / chapter_id，global 时为 NULL
     pub scope_id: Option<String>,

@@ -1,0 +1,28 @@
+```mermaid
+flowchart TD
+    A["Ingest Book"] --> B["Light Normalize"]
+    B --> C["Bootstrap Analysis Agent"]
+    C --> D["Build Book Memory"]
+    D --> E["Freeze Stable Prompt Prefix"]
+
+    E --> F["Start Chapter"]
+    F --> G["Build Chapter Context"]
+    G --> H["Create Section Plan"]
+
+    H --> I["Build Section Context"]
+    I --> J["Translator Agent"]
+    J --> K["Section QA"]
+    K --> L["Repair Agent"]
+    L --> M["Commit Section Draft"]
+    M --> N{"More Sections?"}
+    N -->|Yes| I
+    N -->|No| O["Chapter Review Agent"]
+
+    O --> P["Glossary Curator Agent"]
+    P --> Q["Commit Chapter"]
+    Q --> R{"More Chapters?"}
+    R -->|Yes| F
+    R -->|No| S["Book Sweep Agent"]
+    S --> T["Targeted Rewrite"]
+    T --> U["Export Final Book"]
+```

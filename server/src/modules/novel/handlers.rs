@@ -117,6 +117,7 @@ pub async fn upload_novel(
         created_at: Set(now),
         updated_at: Set(now),
         all_prefetched: Set(false),
+        series_id: Set(None),
         premium_status: Set(None),
         bootstrap_data_json: Set(None),
     };

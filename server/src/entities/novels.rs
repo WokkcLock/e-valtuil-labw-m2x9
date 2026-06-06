@@ -18,6 +18,8 @@ pub struct Model {
     pub created_at: i64,
     pub updated_at: i64,
     pub all_prefetched: bool,
+    /// 所属系列，NULL 表示独立小说
+    pub series_id: Option<String>,
     /// 精翻模式状态: NULL=未启动 | 'bootstrapping' | 'bootstrapped' | 'translating' | 'completed' | 'failed'
     pub premium_status: Option<String>,
     /// Bootstrap 产出的非结构化数据 (JSON)，含 character_bible / style_guide / chapter_summaries，整体读写
@@ -38,6 +40,12 @@ pub enum Relation {
         to = "super::folders::Column::Id"
     )]
     Folder,
+    #[sea_orm(
+        belongs_to = "super::series::Entity",
+        from = "Column::SeriesId",
+        to = "super::series::Column::Id"
+    )]
+    Series,
     #[sea_orm(has_many = "super::chapters::Entity")]
     Chapters,
     #[sea_orm(has_many = "super::reading_progress::Entity")]
@@ -53,6 +61,12 @@ impl Related<super::users::Entity> for Entity {
 impl Related<super::folders::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Folder.def()
+    }
+}
+
+impl Related<super::series::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Series.def()
     }
 }
 
