@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::middleware::rate_limit::RateLimiter;
 use crate::modules::translation::cache::TranslationCache;
 use crate::modules::translation::events::EventBus;
+use crate::modules::translation::llm_client::LlmClient;
 use crate::modules::translation::rate_limiter::{LlmRateLimiter, SharedLlmRateLimiter};
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ pub struct AppState {
     pub translation_cache: Arc<TranslationCache>,
     pub rate_limiter: Arc<RateLimiter>,
     pub llm_rate_limiter: SharedLlmRateLimiter,
+    pub llm: Arc<LlmClient>,
     pub cancel_token: tokio_util::sync::CancellationToken,
     pub event_bus: EventBus,
 }
@@ -38,12 +40,18 @@ impl AppState {
             config.llm_max_concurrency as usize,
         ));
 
+        let llm = Arc::new(LlmClient::from_provider_config(
+            config.active_provider(),
+            llm_rate_limiter.clone(),
+        ));
+
         Self {
             db,
             config: Arc::new(config),
             translation_cache,
             rate_limiter,
             llm_rate_limiter,
+            llm,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_bus: EventBus::new(256),
         }

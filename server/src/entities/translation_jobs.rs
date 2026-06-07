@@ -14,7 +14,7 @@ pub struct Model {
     pub created_at: i64,
     pub updated_at: i64,
     pub job_kind: String,
-    pub workset_json: String,
+    pub checkpoint_json: String,
     pub attempt_total: i64,
     pub attempt_done: i64,
     pub last_error_code: Option<String>,

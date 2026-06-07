@@ -1,17 +1,16 @@
 use std::collections::HashMap;
-use sea_orm::{DatabaseConnection, EntityTrait};
+use std::sync::Arc;
+use sea_orm::EntityTrait;
 use crate::error::{AppError, AppResult};
-use crate::modules::translation::providers::TranslateProvider;
+use crate::modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest};
 use super::TranslatorConfig;
 
 /// 默认翻译器 —— 封装现有 TranslationService 逻辑
 pub struct DefaultTranslationAgent {
-    db: DatabaseConnection,
+    db: sea_orm::DatabaseConnection,
     user_id: String,
     novel_id: String,
-    provider: Box<dyn TranslateProvider>,
-    model: String,
-    temperature: f32,
+    llm: Arc<LlmClient>,
     extra_params: serde_json::Value,
 }
 
@@ -21,10 +20,8 @@ impl DefaultTranslationAgent {
             db: config.db,
             user_id: config.user_id,
             novel_id: config.novel_id,
-            provider: config.provider,
-            model: config.model,
-            temperature: config.temperature,
-            extra_params: config.extra_params,
+            llm: config.llm,
+            extra_params: serde_json::json!({}),
         }
     }
 
@@ -36,7 +33,6 @@ impl DefaultTranslationAgent {
     ) -> AppResult<HashMap<String, String>> {
         let mut results = HashMap::new();
 
-        // 按 ID 前缀区分 section (s_) 和 title (其他)
         let mut section_inputs: Vec<(String, String)> = Vec::new();
         let mut title_inputs: Vec<(String, String)> = Vec::new();
 
@@ -48,7 +44,6 @@ impl DefaultTranslationAgent {
             }
         }
 
-        // 翻译标题
         for (chapter_id, title) in &title_inputs {
             match self.translate_title(title, source_lang, target_lang).await {
                 Ok(translated) => {
@@ -61,7 +56,6 @@ impl DefaultTranslationAgent {
             }
         }
 
-        // 翻译 sections
         for (section_id, source_text) in &section_inputs {
             match self
                 .translate_section_text(section_id, source_text, source_lang, target_lang)
@@ -91,19 +85,17 @@ impl DefaultTranslationAgent {
             source_lang, target_lang,
         );
 
-        let request = crate::modules::translation::models::ProviderRequest {
-            source_text: title.to_string(),
-            direction: format!("{} -> {}", source_lang, target_lang),
-            model: self.model.clone(),
-            temperature: self.temperature,
-            system_prompt,
-            glossary_text: String::new(),
-            context_before: String::new(),
+        let request = LlmRequest {
+            messages: vec![
+                LlmMessage::system(system_prompt),
+                LlmMessage::user(title.to_string()),
+            ],
             extra_params: self.extra_params.clone(),
         };
 
-        let response = self.call_with_retry(request).await?;
-        Ok(response.translated_text.trim().to_string())
+        let result = self.llm.complete(&request).await
+            .map_err(|e| AppError::Internal(e))?;
+        Ok(result.trim().to_string())
     }
 
     async fn translate_section_text(
@@ -113,70 +105,41 @@ impl DefaultTranslationAgent {
         source_lang: &str,
         target_lang: &str,
     ) -> AppResult<String> {
-        // 构建 glossary
         let glossary_text =
             crate::modules::translation::service::build_glossary_text(&self.db, &self.user_id, &self.novel_id, false).await?;
-
-        // 查询 section 元数据以构建上下文
         let context_before = self.build_context_for_section(section_id).await?;
-
-        // 构建 prompt
         let system_prompt = crate::modules::translation::service::build_system_prompt(source_lang, target_lang);
 
-        let request = crate::modules::translation::models::ProviderRequest {
-            source_text: source_text.to_string(),
-            direction: format!("{} -> {}", source_lang, target_lang),
-            model: self.model.clone(),
-            temperature: self.temperature,
-            system_prompt,
-            glossary_text,
-            context_before,
+        let direction = format!("{} -> {}", source_lang, target_lang);
+        let mut messages = vec![LlmMessage::system(system_prompt)];
+        if !glossary_text.is_empty() {
+            messages.push(LlmMessage::system(format!("Glossary:\n{}", glossary_text)));
+        }
+        if !context_before.is_empty() {
+            messages.push(LlmMessage::assistant(format!("Previous context:\n{}", context_before)));
+        }
+        messages.push(LlmMessage::user(format!(
+            "Translate the following text (direction: {}):\n\n{}",
+            direction, source_text
+        )));
+
+        let request = LlmRequest {
+            messages,
             extra_params: self.extra_params.clone(),
         };
 
-        let response = self.call_with_retry(request).await?;
-        Ok(response.translated_text)
-    }
-
-    async fn call_with_retry(
-        &self,
-        request: crate::modules::translation::models::ProviderRequest,
-    ) -> AppResult<crate::modules::translation::models::ProviderResponse> {
-        let mut attempts = 0;
-        let max_attempts = 3;
-        let mut delay = std::time::Duration::from_secs(1);
-
-        loop {
-            let resp = self.provider.translate(request.clone()).await;
-            match resp {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    attempts += 1;
-                    if attempts >= max_attempts {
-                        return Err(e);
-                    }
-                    tracing::warn!(
-                        "agent translation attempt {} failed: {}, retrying in {:?}",
-                        attempts,
-                        e,
-                        delay
-                    );
-                    tokio::time::sleep(delay).await;
-                    delay *= 2;
-                }
-            }
-        }
+        let result = self.llm.complete(&request).await
+            .map_err(|e| AppError::Internal(e))?;
+        Ok(result)
     }
 
     async fn build_context_for_section(&self, section_id: &str) -> AppResult<String> {
-        // 查询 section 元数据
         let section = crate::entities::chapter_sections::Entity::find_by_id(section_id)
             .one(&self.db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?
             .ok_or_else(|| AppError::NotFound(format!("section {} not found", section_id)))?;
 
-        // 复用 service 层的上下文构建逻辑
         crate::modules::translation::service::build_context_before_for_section(&self.db, &section).await
     }
 }

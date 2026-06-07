@@ -218,7 +218,7 @@ pub async fn prefetch_translate(
         created_at: Set(now),
         updated_at: Set(now),
         job_kind: Set("prefetch_chapters".to_string()),
-        workset_json: Set(serde_json::to_string(&target_ids).unwrap()),
+        checkpoint_json: Set(serde_json::to_string(&target_ids).unwrap()),
         attempt_total: Set(target_ids.len() as i64),
         attempt_done: Set(0),
         last_error_code: Set(None),
@@ -391,7 +391,7 @@ async fn create_retranslate_job(
         created_at: Set(now),
         updated_at: Set(now),
         job_kind: Set("retranslate_sections".to_string()),
-        workset_json: Set(serde_json::to_string(&section_ids).unwrap()),
+        checkpoint_json: Set(serde_json::to_string(&section_ids).unwrap()),
         attempt_total: Set(section_ids.len() as i64),
         attempt_done: Set(0),
         last_error_code: Set(None),
@@ -715,18 +715,10 @@ pub async fn detect_novel_language(
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("novel_not_found".into()))?;
 
-    let provider_cfg = state.config.active_provider().clone();
-    let provider = super::providers::build_provider(&provider_cfg);
-    let model_cfg = state.config.resolve_model_config(None);
-
     let detected = super::service::detect_novel_language(
         &state.db,
         &novel.id,
-        provider.as_ref(),
-        &model_cfg.model,
-        model_cfg.temperature,
-        &model_cfg.extra_params,
-        Some(&state.llm_rate_limiter),
+        &state.llm,
     )
     .await?;
 

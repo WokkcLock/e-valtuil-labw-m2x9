@@ -13,7 +13,6 @@ pub struct Config {
     pub database_url: String,
     pub upload_dir: String,
     pub cover_dir: String,
-    pub session_secret: String,
     pub session_ttl_seconds: i64,
     pub session_cookie_secure: bool,
     pub auth_registration_enabled: bool,
@@ -36,7 +35,6 @@ pub struct Config {
     pub cache_l1_enabled: bool,
     pub section_split_target_scalar_count: i32,
     pub prefetch_window_size: i32,
-    pub prefetch_segments_ahead: i32,
     pub prefetch_concurrency: i32,
     pub upload_max_mb: u64,
     pub rate_limit_login_per_min: u32,
@@ -73,6 +71,9 @@ pub struct LlmProviderConfig {
     pub default_model: String,
     pub default_temperature: f32,
     pub models: HashMap<String, LlmModelConfig>,
+    /// bootstrap 一次 LLM 调用的参考文本大小（scalar 数），
+    /// 按 section 累积逼近但不超过此值。与模型上下文窗口相关，留有余量。
+    pub segment_size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +147,7 @@ impl Config {
                     timeout_seconds: p.timeout_seconds,
                     default_model: p.default_model,
                     default_temperature: p.default_temperature,
+                    segment_size: p.segment_size,
                     models,
                 },
             );
@@ -166,7 +168,6 @@ impl Config {
             database_url: raw.database_url,
             upload_dir: raw.upload_dir,
             cover_dir: raw.cover_dir,
-            session_secret: raw.session_secret,
             session_ttl_seconds: raw.session_ttl_seconds,
             session_cookie_secure: raw.session_cookie_secure,
             auth_registration_enabled: raw.auth_registration_enabled,
@@ -189,7 +190,6 @@ impl Config {
             cache_l1_enabled: raw.cache_l1_enabled,
             section_split_target_scalar_count: raw.section_split_target_scalar_count,
             prefetch_window_size: raw.prefetch_window_size,
-            prefetch_segments_ahead: raw.prefetch_segments_ahead,
             prefetch_concurrency: raw.prefetch_concurrency,
             upload_max_mb: raw.upload_max_mb,
             rate_limit_login_per_min: raw.rate_limit_login_per_min,
@@ -260,8 +260,6 @@ struct RawConfig {
     upload_dir: String,
     #[serde(default = "default_cover_dir")]
     cover_dir: String,
-    #[serde(default = "default_session_secret")]
-    session_secret: String,
     #[serde(default = "default_session_ttl_seconds")]
     session_ttl_seconds: i64,
     #[serde(default = "default_true")]
@@ -296,8 +294,6 @@ struct RawConfig {
     section_split_target_scalar_count: i32,
     #[serde(default = "default_prefetch_window_size")]
     prefetch_window_size: i32,
-    #[serde(default = "default_prefetch_segments_ahead")]
-    prefetch_segments_ahead: i32,
     #[serde(default = "default_prefetch_concurrency")]
     prefetch_concurrency: i32,
     #[serde(default = "default_upload_max_mb")]
@@ -352,6 +348,9 @@ struct RawProviderConfig {
     default_model: String,
     #[serde(default = "default_temperature")]
     default_temperature: f32,
+    /// bootstrap 单次调用参考文本大小（scalar 数），留余量约为上下文窗口的 30-40%
+    #[serde(default = "default_segment_size")]
+    segment_size: usize,
     #[serde(default)]
     models: HashMap<String, RawModelConfig>,
 }
@@ -383,9 +382,6 @@ fn default_upload_dir() -> String {
 fn default_cover_dir() -> String {
     "./data/covers".into()
 }
-fn default_session_secret() -> String {
-    "replace-me-with-a-secure-random-string".into()
-}
 fn default_session_ttl_seconds() -> i64 {
     2_592_000
 }
@@ -408,12 +404,13 @@ fn default_cache_l1_ttl_seconds() -> u64 {
     86400
 }
 fn default_section_split_target_scalar_count() -> i32 {
-    1200
+    400
+}
+/// 128k context window 约留 30% 给 segment，约 40k scalar（1 汉字 ≈ 1.5 token）
+fn default_segment_size() -> usize {
+    20_000
 }
 fn default_prefetch_window_size() -> i32 {
-    3
-}
-fn default_prefetch_segments_ahead() -> i32 {
     3
 }
 fn default_prefetch_concurrency() -> i32 {

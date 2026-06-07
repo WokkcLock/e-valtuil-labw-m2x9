@@ -1,10 +1,9 @@
-use async_trait::async_trait;
+use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use super::{ProviderRequest, ProviderResponse, TranslateProvider};
-use crate::error::AppError;
+use crate::modules::translation::llm_client::LlmRequest;
 
 #[derive(Debug, Clone)]
 pub struct OpenAIResponsesProvider {
@@ -32,7 +31,6 @@ struct ResponsesRequest {
     model: String,
     input: String,
     instructions: String,
-    temperature: f32,
     #[serde(flatten)]
     extra: serde_json::Value,
 }
@@ -54,31 +52,24 @@ struct ContentItem {
     text: Option<String>,
 }
 
-#[async_trait]
-impl TranslateProvider for OpenAIResponsesProvider {
-    async fn translate(
-        &self,
-        request: ProviderRequest,
-    ) -> crate::error::AppResult<ProviderResponse> {
-        let instructions = format!(
-            "{}\n\n{}\n\nDirection: {}",
-            request.system_prompt,
-            if request.glossary_text.is_empty() {
-                String::new()
-            } else {
-                format!("Glossary:\n{}", request.glossary_text)
-            },
-            request.direction,
-        );
+impl OpenAIResponsesProvider {
+    pub async fn complete(&self, request: LlmRequest, model: &str) -> Result<String> {
+        let mut instructions_parts = Vec::new();
+        let mut input_parts = Vec::new();
 
-        let input = if request.context_before.is_empty() {
-            request.source_text
-        } else {
-            format!(
-                "Previous context:\n{}\n\nTranslate:\n{}",
-                request.context_before, request.source_text
-            )
-        };
+        for msg in &request.messages {
+            match msg.role {
+                crate::modules::translation::llm_client::MessageRole::System => {
+                    instructions_parts.push(msg.content.clone());
+                }
+                _ => {
+                    input_parts.push(msg.content.clone());
+                }
+            }
+        }
+
+        let instructions = instructions_parts.join("\n\n");
+        let input = input_parts.join("\n\n");
 
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
 
@@ -87,34 +78,27 @@ impl TranslateProvider for OpenAIResponsesProvider {
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&ResponsesRequest {
-                model: request.model,
+                model: model.to_string(),
                 input,
                 instructions,
-                temperature: request.temperature,
                 extra: request.extra_params,
             })
             .send()
             .await
-            .map_err(|e| {
-                AppError::Internal(anyhow::anyhow!("OpenAI Responses request failed: {}", e))
-            })?;
+            .map_err(|e| anyhow!("OpenAI Responses request failed: {}", e))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Internal(anyhow::anyhow!(
-                "OpenAI Responses API error {}: {}",
-                status,
-                body
-            )));
+            return Err(anyhow!("OpenAI Responses API error {}: {}", status, body));
         }
 
         let api_resp: ResponsesApiResponse = resp
             .json()
             .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to parse response: {}", e)))?;
+            .map_err(|e| anyhow!("failed to parse response: {}", e))?;
 
-        let translated_text = api_resp
+        let text = api_resp
             .output
             .iter()
             .find(|item| item.item_type == "message")
@@ -123,10 +107,6 @@ impl TranslateProvider for OpenAIResponsesProvider {
             .and_then(|c| c.text.clone())
             .unwrap_or_default();
 
-        Ok(ProviderResponse { translated_text })
-    }
-
-    fn name(&self) -> &str {
-        "openai_responses"
+        Ok(text)
     }
 }

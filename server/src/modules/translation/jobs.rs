@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
@@ -7,10 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::entities;
+use crate::modules::translation::llm_client::LlmClient;
 use crate::modules::translation::translate_impl::{TranslatorConfig, create_default_translator};
 use crate::modules::translation::cache::TranslationCache;
 use crate::modules::translation::models::CacheKey;
-use crate::modules::translation::providers::build_provider;
 use crate::modules::translation::events::{EventBus, TranslationEvent, TranslationEventKind};
 use crate::modules::translation::rate_limiter::SharedLlmRateLimiter;
 use crate::modules::translation::service::{compute_glossary_version, compute_source_hash, PROMPT_VERSION};
@@ -134,6 +135,9 @@ pub async fn run_worker(
 ) {
     tracing::info!("translation worker started");
 
+    // 从 config + limiter 创建 LlmClient
+    let llm = Arc::new(LlmClient::from_provider_config(config.active_provider(), llm_limiter));
+
     // 启动时恢复上次异常退出遗留的 running job（Ctrl-C 等场景）
     recover_running_jobs(&db).await;
 
@@ -147,7 +151,7 @@ pub async fn run_worker(
                 break;
             }
             _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                if let Err(e) = poll_and_execute(&db, &cache, &config, &llm_limiter, &queue, &event_bus).await {
+                if let Err(e) = poll_and_execute(&db, &cache, &config, &llm, &queue, &event_bus).await {
                     tracing::error!("worker poll error: {:?}", e);
                 }
             }
@@ -159,7 +163,7 @@ async fn poll_and_execute(
     db: &DatabaseConnection,
     cache: &TranslationCache,
     config: &Config,
-    llm_limiter: &SharedLlmRateLimiter,
+    llm: &Arc<LlmClient>,
     queue: &JobQueue,
     event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
@@ -176,17 +180,17 @@ async fn poll_and_execute(
     );
 
     // Parse workset
-    let target_ids: Vec<String> = match serde_json::from_str(&job.workset_json) {
+    let target_ids: Vec<String> = match serde_json::from_str(&job.checkpoint_json) {
         Ok(ids) => ids,
         Err(e) => {
-            tracing::error!(job = %job.id, "invalid workset_json: {:?}", e);
+            tracing::error!(job = %job.id, "invalid checkpoint_json: {:?}", e);
             finish_job(
                 db,
                 &job.id,
                 "failed",
                 0,
-                Some(&format!("invalid workset_json: {}", e)),
-                Some("invalid_workset_json"),
+                Some(&format!("invalid checkpoint_json: {}", e)),
+                Some("invalid_checkpoint_json"),
             )
             .await?;
             return Ok(());
@@ -210,12 +214,7 @@ async fn poll_and_execute(
     };
 
     let max_concurrent = config.prefetch_concurrency.max(1) as usize;
-    let provider_cfg = config.active_provider().clone();
-    let resolved_model = config.resolve_model_config(None);
-    let model = resolved_model.model;
-    let temperature = resolved_model.temperature;
     let target_lang = config.translation_target_language.clone();
-    let extra_params = resolved_model.extra_params.clone();
 
     tracing::info!(
         job = %job.id,
@@ -223,7 +222,7 @@ async fn poll_and_execute(
         target_count = target_ids.len(),
         source_lang = %source_lang,
         target_lang = %target_lang,
-        model = %model,
+        model = %llm.model(),
         max_concurrent,
         "job execution started",
     );
@@ -233,15 +232,11 @@ async fn poll_and_execute(
             execute_prefetch_chapters(
                 db,
                 cache,
-                llm_limiter,
+                llm,
                 &job,
                 &target_ids,
                 &source_lang,
                 &target_lang,
-                &model,
-                temperature,
-                &extra_params,
-                &provider_cfg,
                 max_concurrent,
                 event_bus,
             )
@@ -251,15 +246,11 @@ async fn poll_and_execute(
             execute_retranslate_sections(
                 db,
                 cache,
-                llm_limiter,
+                llm,
                 &job,
                 &target_ids,
                 &source_lang,
                 &target_lang,
-                &model,
-                temperature,
-                &extra_params,
-                &provider_cfg,
                 max_concurrent,
                 event_bus,
             )
@@ -285,15 +276,11 @@ async fn poll_and_execute(
 async fn execute_prefetch_chapters(
     db: &DatabaseConnection,
     cache: &TranslationCache,
-    llm_limiter: &SharedLlmRateLimiter,
+    llm: &Arc<LlmClient>,
     job: &entities::translation_jobs::Model,
     chapter_ids: &[String],
     source_lang: &str,
     target_lang: &str,
-    model: &str,
-    temperature: f32,
-    extra_params: &serde_json::Value,
-    provider_cfg: &crate::config::LlmProviderConfig,
     max_concurrent: usize,
     event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
@@ -304,10 +291,8 @@ async fn execute_prefetch_chapters(
     let mut last_error: Option<String> = None;
 
     let direction = format!("{} -> {}", source_lang, target_lang);
-    let provider_name = {
-        let p = build_provider(provider_cfg);
-        p.name().to_string()
-    };
+    let model = llm.model();
+    let provider_name = llm.provider_name();
 
     for chapter_id in chapter_ids {
         // Load chapter
@@ -375,18 +360,12 @@ async fn execute_prefetch_chapters(
         let mut chapter_failed = false;
 
         if !inputs.is_empty() {
-            // Acquire rate limiter permit
-            let _permit = llm_limiter.acquire().await;
-
-            // Create agent
+            // Create translator (LlmClient handles rate limiting internally)
             let translator_config = TranslatorConfig {
                 db: db.clone(),
                 user_id: job.user_id.clone(),
                 novel_id: job.novel_id.clone(),
-                provider: build_provider(provider_cfg),
-                model: model.to_string(),
-                temperature,
-                extra_params: extra_params.clone(),
+                llm: Arc::clone(llm),
             };
             let translator = create_default_translator(translator_config);
 
@@ -412,7 +391,7 @@ async fn execute_prefetch_chapters(
                                     &cache_key,
                                     &job.user_id,
                                     &job.novel_id,
-                                    &provider_name,
+                                    provider_name,
                                     model,
                                     glossary_version,
                                     translated.clone(),
@@ -495,23 +474,17 @@ async fn execute_prefetch_chapters(
 async fn execute_retranslate_sections(
     db: &DatabaseConnection,
     cache: &TranslationCache,
-    llm_limiter: &SharedLlmRateLimiter,
+    llm: &Arc<LlmClient>,
     job: &entities::translation_jobs::Model,
     section_ids: &[String],
     source_lang: &str,
     target_lang: &str,
-    model: &str,
-    temperature: f32,
-    extra_params: &serde_json::Value,
-    provider_cfg: &crate::config::LlmProviderConfig,
     _max_concurrent: usize,
     event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
     let direction = format!("{} -> {}", source_lang, target_lang);
-    let provider_name = {
-        let p = build_provider(provider_cfg);
-        p.name().to_string()
-    };
+    let model = llm.model();
+    let provider_name = llm.provider_name();
     let total = section_ids.len() as i64;
 
     // 1. Load sections from DB by section_ids
@@ -570,16 +543,12 @@ async fn execute_retranslate_sections(
         sections.iter().map(|s| (s.id.clone(), s.chapter_id.clone())).collect();
 
     if !inputs.is_empty() {
-        let _permit = llm_limiter.acquire().await;
-
+        // Create translator (LlmClient handles rate limiting internally)
         let translator_config = TranslatorConfig {
             db: db.clone(),
             user_id: job.user_id.clone(),
             novel_id: job.novel_id.clone(),
-            provider: build_provider(provider_cfg),
-            model: model.to_string(),
-            temperature,
-            extra_params: extra_params.clone(),
+            llm: llm.clone(),
         };
         let translator = create_default_translator(translator_config);
 
@@ -604,7 +573,7 @@ async fn execute_retranslate_sections(
                                 &cache_key,
                                 &job.user_id,
                                 &job.novel_id,
-                                &provider_name,
+                                provider_name,
                                 model,
                                 glossary_version,
                                 translated.clone(),
@@ -734,7 +703,7 @@ async fn finish_job(
 }
 
 /// Retry convergence: if failed_ids is non-empty and retries remain,
-/// atomically replace workset_json with the failed subset.
+/// atomically replace checkpoint_json with the failed subset.
 async fn finalize_job(
     db: &DatabaseConnection,
     job: &entities::translation_jobs::Model,
@@ -777,7 +746,7 @@ async fn finalize_job(
                 Expr::value("retrying"),
             )
             .col_expr(
-                entities::translation_jobs::Column::WorksetJson,
+                entities::translation_jobs::Column::CheckpointJson,
                 Expr::value(new_workset),
             )
             .col_expr(

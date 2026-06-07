@@ -118,8 +118,6 @@ pub async fn upload_novel(
         updated_at: Set(now),
         all_prefetched: Set(false),
         series_id: Set(None),
-        premium_status: Set(None),
-        bootstrap_data_json: Set(None),
     };
     novel_model.insert(&state.db).await?;
 
@@ -148,7 +146,6 @@ pub async fn upload_novel(
             source_text_scalar_count: Set(normalized_scalar_count),
             is_prefetch: Set(false),
             translated_title: Set(None),
-            premium_status: Set(None),
             summary: Set(None),
         };
         ch.insert(&state.db).await?;
@@ -194,7 +191,7 @@ pub async fn upload_novel(
             created_at: Set(now),
             updated_at: Set(now),
             job_kind: Set("prefetch_chapters".to_string()),
-            workset_json: Set(serde_json::to_string(&target_ids).unwrap()),
+            checkpoint_json: Set(serde_json::to_string(&target_ids).unwrap()),
             attempt_total: Set(1),
             attempt_done: Set(0),
             last_error_code: Set(None),
@@ -217,19 +214,12 @@ pub async fn upload_novel(
     {
         let db = state.db.clone();
         let novel_id = novel_id.clone();
-        let provider_cfg = state.config.active_provider().clone();
-        let model_cfg = state.config.resolve_model_config(None);
-        let limiter = state.llm_rate_limiter.clone();
+        let llm = state.llm.clone();
         tokio::spawn(async move {
-            let provider = crate::modules::translation::providers::build_provider(&provider_cfg);
             match crate::modules::translation::service::detect_novel_language(
                 &db,
                 &novel_id,
-                provider.as_ref(),
-                &model_cfg.model,
-                model_cfg.temperature,
-                &model_cfg.extra_params,
-                Some(&limiter),
+                &llm,
             )
             .await
             {

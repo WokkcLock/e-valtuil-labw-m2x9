@@ -4,7 +4,7 @@ pub mod orchestrator;
 pub mod bootstrap;
 
 use sea_orm::DatabaseConnection;
-use crate::error::AppResult;
+use crate::{error::AppResult, modules::translation::premium::bootstrap::BootStrapNode};
 
 /// 精翻 pipeline 入口
 pub struct PremiumPipeline {
@@ -26,6 +26,7 @@ impl PremiumPipeline {
 
     /// 全书 bootstrap
     async fn bootstrap(&self, _novel_id: &str) -> AppResult<()> {
+
         todo!("bootstrap: 全书分析")
     }
 }

@@ -6,8 +6,8 @@ use sea_orm::{
 use sha2::{Digest, Sha256};
 
 use super::cache::TranslationCache;
+use super::llm_client::{LlmMessage, LlmRequest};
 use super::models::*;
-use super::providers::TranslateProvider;
 use crate::entities;
 use crate::error::{AppError, AppResult};
 
@@ -161,53 +161,32 @@ pub async fn build_context_before_for_section(
 pub struct TranslationService<'a> {
     db: &'a DatabaseConnection,
     cache: &'a TranslationCache,
-    provider: &'a dyn TranslateProvider,
-    llm_limiter: Option<&'a super::rate_limiter::SharedLlmRateLimiter>,
+    llm: &'a super::llm_client::LlmClient,
 }
 
 impl<'a> TranslationService<'a> {
     pub fn new(
         db: &'a DatabaseConnection,
         cache: &'a TranslationCache,
-        provider: &'a dyn TranslateProvider,
+        llm: &'a super::llm_client::LlmClient,
     ) -> Self {
-        Self {
-            db,
-            cache,
-            provider,
-            llm_limiter: None,
-        }
+        Self { db, cache, llm }
     }
 
-    pub fn with_limiter(mut self, limiter: &'a super::rate_limiter::SharedLlmRateLimiter) -> Self {
-        self.llm_limiter = Some(limiter);
-        self
-    }
-
-    /// NOTE: Prefer using `AgentKind::translate()` via the agent module.
-    /// This method is retained for backward compatibility.
-    ///
-    /// Section-based translation entry point.
-    /// Translates a section, with optional cache bypass for retranslate.
     pub async fn translate_section(
         &self,
         section: &entities::chapter_sections::Model,
         user_id: &str,
         force_refresh: bool,
-        model: &str,
-        temperature: f32,
         source_lang: &str,
         target_lang: &str,
         extra_params: &serde_json::Value,
     ) -> AppResult<TranslationResponse> {
-        // 计算源文本的哈希值，用于缓存键的生成
         let source_hash = compute_source_hash(&section.source_text);
-        // 构建翻译方向字符串，格式为 "源语言 -> 目标语言"
         let direction = format!("{} -> {}", source_lang, target_lang);
-        // 获取当前翻译提供者的名称
-        let provider_name = self.provider.name();
+        let provider_name = self.llm.provider_name();
+        let model = self.llm.model();
 
-        // 构建缓存键，包含章节ID、源文本哈希、提示词版本和翻译方向
         let cache_key = CacheKey {
             section_id: section.id.clone(),
             source_text_hash: source_hash,
@@ -215,10 +194,8 @@ impl<'a> TranslationService<'a> {
             direction: direction.to_string(),
         };
 
-        // 当 force_refresh 为 false 时（非强制刷新），尝试从缓存中读取已翻译的结果
         if !force_refresh {
             if let Some(cached) = self.cache.get(&cache_key).await {
-                // 缓存命中，记录调试日志并直接返回缓存的翻译结果
                 tracing::debug!(section = %section.id, "cache hit, skipping translation");
                 return Ok(TranslationResponse {
                     translated_text: cached,
@@ -229,7 +206,6 @@ impl<'a> TranslationService<'a> {
             }
         }
 
-        // 记录翻译开始信息，包括章节ID、所属章节、索引、源文本字符数和是否强制刷新
         tracing::info!(
             section = %section.id,
             chapter = %section.chapter_id,
@@ -239,14 +215,10 @@ impl<'a> TranslationService<'a> {
             "translating section",
         );
 
-        // 计算术语表版本号，用于缓存失效判断
         let glossary_version = compute_glossary_version(self.db, user_id, &section.novel_id).await;
-        // 构建术语表文本，包含用户定义的翻译术语对照
-        let glossary_text = self.build_glossary_text(user_id, &section.novel_id, false).await?;
-        // 构建当前章节的上下文（前一个章节的末尾文本），帮助翻译模型保持连贯性
-        let context_before = self.build_context_before_for_section(section).await?;
+        let glossary_text = build_glossary_text(self.db, user_id, &section.novel_id, false).await?;
+        let context_before = build_context_before_for_section(self.db, section).await?;
 
-        // 记录翻译上下文准备情况的调试信息
         tracing::debug!(
             section = %section.id,
             glossary_version,
@@ -255,29 +227,34 @@ impl<'a> TranslationService<'a> {
             "translation context prepared",
         );
 
-        // 构建翻译提供者的请求对象，包含所有翻译所需的参数
-        let provider_request = ProviderRequest {
-            source_text: section.source_text.clone(),
-            direction: direction.clone(),
-            model: model.to_string(),
-            temperature,
-            system_prompt: build_system_prompt(source_lang, target_lang),
-            glossary_text,
-            context_before,
+        let mut messages = vec![
+            LlmMessage::system(build_system_prompt(source_lang, target_lang)),
+        ];
+        if !glossary_text.is_empty() {
+            messages.push(LlmMessage::system(format!("Glossary:\n{}", glossary_text)));
+        }
+        if !context_before.is_empty() {
+            messages.push(LlmMessage::assistant(format!("Previous context:\n{}", context_before)));
+        }
+        messages.push(LlmMessage::user(format!(
+            "Translate the following text (direction: {}):\n\n{}",
+            direction, section.source_text
+        )));
+
+        let llm_request = LlmRequest {
+            messages,
             extra_params: extra_params.clone(),
         };
 
-        // 调用翻译提供者进行翻译，内置重试机制（最多重试3次）
-        let provider_response = self.call_with_retry(provider_request).await?;
+        let translated_text = self.llm.complete(&llm_request).await
+            .map_err(|e| AppError::Internal(e))?;
 
-        // 记录翻译完成信息，包括翻译结果的字符数
         tracing::info!(
             section = %section.id,
-            result_scalar_count = provider_response.translated_text.chars().count(),
+            result_scalar_count = translated_text.chars().count(),
             "translation completed",
         );
 
-        // 将翻译结果写入缓存，以便后续相同请求可以直接命中缓存
         self.cache
             .put(
                 &cache_key,
@@ -286,32 +263,24 @@ impl<'a> TranslationService<'a> {
                 provider_name,
                 model,
                 glossary_version,
-                provider_response.translated_text.clone(),
+                translated_text.clone(),
             )
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
-        // 返回翻译响应，标记为非缓存命中
         Ok(TranslationResponse {
-            translated_text: provider_response.translated_text,
+            translated_text,
             cache_hit: false,
             provider: provider_name.to_string(),
             model: model.to_string(),
         })
     }
 
-    /// NOTE: Prefer using `AgentKind::translate()` via the agent module.
-    /// This method is retained for backward compatibility.
-    ///
-    /// Translate a chapter title. Uses a simple, focused prompt.
-    /// No cache/glossary/context — title translation is lightweight and idempotent.
     pub async fn translate_title(
         &self,
         title: &str,
         source_lang: &str,
         target_lang: &str,
-        model: &str,
-        temperature: f32,
         extra_params: &serde_json::Value,
     ) -> AppResult<String> {
         let system_prompt = format!(
@@ -319,66 +288,17 @@ impl<'a> TranslationService<'a> {
             source_lang, target_lang,
         );
 
-        let request = ProviderRequest {
-            source_text: title.to_string(),
-            direction: format!("{} -> {}", source_lang, target_lang),
-            model: model.to_string(),
-            temperature,
-            system_prompt,
-            glossary_text: String::new(),
-            context_before: String::new(),
+        let llm_request = LlmRequest {
+            messages: vec![
+                LlmMessage::system(system_prompt),
+                LlmMessage::user(title.to_string()),
+            ],
             extra_params: extra_params.clone(),
         };
 
-        let response = self.call_with_retry(request).await?;
-        Ok(response.translated_text.trim().to_string())
-    }
-
-    async fn build_context_before_for_section(
-        &self,
-        section: &entities::chapter_sections::Model,
-    ) -> AppResult<String> {
-        build_context_before_for_section(self.db, section).await
-    }
-
-    async fn call_with_retry(&self, request: ProviderRequest) -> AppResult<ProviderResponse> {
-        let mut attempts = 0;
-        let max_attempts = 3;
-        let mut delay = std::time::Duration::from_secs(1);
-
-        loop {
-            // Acquire limiter per attempt so retries are also rate-limited.
-            // Keep the permit scoped to one upstream request only.
-            let resp = {
-                let _permit = match self.llm_limiter {
-                    Some(limiter) => Some(limiter.acquire().await),
-                    None => None,
-                };
-                self.provider.translate(request.clone()).await
-            };
-
-            match resp {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    attempts += 1;
-                    if attempts >= max_attempts {
-                        return Err(e);
-                    }
-                    tracing::warn!(
-                        "translation attempt {} failed: {}, retrying in {:?}",
-                        attempts,
-                        e,
-                        delay
-                    );
-                    tokio::time::sleep(delay).await;
-                    delay *= 2;
-                }
-            }
-        }
-    }
-
-    async fn build_glossary_text(&self, user_id: &str, novel_id: &str, premium_mode: bool) -> AppResult<String> {
-        build_glossary_text(self.db, user_id, novel_id, premium_mode).await
+        let result = self.llm.complete(&llm_request).await
+            .map_err(|e| AppError::Internal(e))?;
+        Ok(result.trim().to_string())
     }
 }
 
@@ -441,18 +361,11 @@ pub async fn compute_glossary_version(
     i64::from_str_radix(&hash[..8], 16).unwrap_or(1)
 }
 
-/// Detect the source language of a novel by sampling text from its chapter sections.
-/// Uses the LLM to identify the language.
 pub async fn detect_novel_language(
     db: &DatabaseConnection,
     novel_id: &str,
-    provider: &dyn super::providers::TranslateProvider,
-    model: &str,
-    temperature: f32,
-    extra_params: &serde_json::Value,
-    limiter: Option<&super::rate_limiter::SharedLlmRateLimiter>,
+    llm: &super::llm_client::LlmClient,
 ) -> AppResult<String> {
-    // COUNT → OFFSET/LIMIT: only load ~5 rows instead of all sections
     let total = entities::chapter_sections::Entity::find()
         .filter(entities::chapter_sections::Column::NovelId.eq(novel_id))
         .filter(entities::chapter_sections::Column::Status.eq("active"))
@@ -496,29 +409,20 @@ pub async fn detect_novel_language(
         "detecting source language"
     );
 
-    let request = super::models::ProviderRequest {
-        source_text: sample,
-        direction: "detect".to_string(),
-        model: model.to_string(),
-        temperature,
-        system_prompt: "You are a language detection assistant. Identify the language of the given text. Reply with ONLY the English name of the language (e.g. Japanese, Korean, Chinese, English, French). Do not add any explanation.".to_string(),
-        glossary_text: String::new(),
-        context_before: String::new(),
-        extra_params: extra_params.clone(),
+    let llm_request = super::llm_client::LlmRequest {
+        messages: vec![
+            super::llm_client::LlmMessage::system("You are a language detection assistant. Identify the language of the given text. Reply with ONLY the English name of the language (e.g. Japanese, Korean, Chinese, English, French). Do not add any explanation.".to_string()),
+            super::llm_client::LlmMessage::user(sample),
+        ],
+        extra_params: serde_json::json!({}),
     };
 
-    let response = {
-        let _permit = match limiter {
-            Some(lim) => Some(lim.acquire().await),
-            None => None,
-        };
-        provider.translate(request).await?
-    };
-    let detected = response.translated_text.trim().to_string();
+    let detected = llm.complete(&llm_request).await
+        .map_err(|e| AppError::Internal(e))?;
+    let detected = detected.trim().to_string();
 
     tracing::info!(novel = %novel_id, detected = %detected, "source language detected");
 
-    // Update novel record
     let now = chrono::Utc::now().timestamp();
     entities::novels::Entity::update_many()
         .col_expr(

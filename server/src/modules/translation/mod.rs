@@ -1,3 +1,4 @@
+pub mod llm_client;
 pub mod premium;
 pub mod translate_impl;
 pub mod cache;

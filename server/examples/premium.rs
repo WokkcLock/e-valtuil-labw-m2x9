@@ -120,8 +120,6 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
         updated_at: Set(now),
         all_prefetched: Set(false),
         series_id: Set(None),
-        premium_status: Set(None),
-        bootstrap_data_json: Set(None),
     }
     .insert(db)
     .await?;
@@ -144,7 +142,6 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
             source_text_scalar_count: Set(char_count as i64),
             is_prefetch: Set(false),
             translated_title: Set(None),
-            premium_status: Set(None),
             summary: Set(None),
         }
         .insert(db)

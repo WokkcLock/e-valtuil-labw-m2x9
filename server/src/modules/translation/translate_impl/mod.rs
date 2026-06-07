@@ -1,10 +1,10 @@
 pub mod default;
-pub mod orchestor_workflow;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use sea_orm::DatabaseConnection;
 use crate::error::AppResult;
-use super::providers::TranslateProvider;
+use crate::modules::translation::llm_client::LlmClient;
 pub use default::DefaultTranslationAgent;
 
 /// 翻译器工厂配置
@@ -12,10 +12,7 @@ pub struct TranslatorConfig {
     pub db: DatabaseConnection,
     pub user_id: String,
     pub novel_id: String,
-    pub provider: Box<dyn TranslateProvider>,
-    pub model: String,
-    pub temperature: f32,
-    pub extra_params: serde_json::Value,
+    pub llm: Arc<LlmClient>,
 }
 
 /// 翻译器枚举

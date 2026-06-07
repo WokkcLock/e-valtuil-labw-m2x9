@@ -13,7 +13,6 @@ database_url = "sqlite:../runtime-data/app.db?mode=rwc"
 upload_dir = "../runtime-data/uploads"
 cover_dir = "../runtime-data/covers"
 
-session_secret = "replace-me-with-a-secure-random-string"
 session_ttl_seconds = 2592000
 session_cookie_secure = false
 
@@ -33,9 +32,8 @@ cache_l1_enabled = true
 cache_l1_capacity = 2000
 cache_l1_ttl_seconds = 86400
 
-section_split_target_scalar_count = 1200
+section_split_target_scalar_count = 1000
 prefetch_window_size = 3
-prefetch_segments_ahead = 3
 prefetch_concurrency = 2
 
 upload_max_mb = 50
@@ -58,6 +56,8 @@ base_url = "https://windhub.cc/v1"
 timeout_seconds = 60
 default_model = "deepseek-v3-2-251201"
 default_temperature = 0.3
+# bootstrap 单次处理参考大小（scalar 数），deepseek-v3 上下文 128k，留约 30% 余量
+segment_size = 20000
 
 [providers.ark.models."deepseek-v3-2-251201"]
 temperature = 1.3	# 官方推荐翻译使用1.3

@@ -271,7 +271,7 @@ async fn trigger_prefetch(
         created_at: Set(now),
         updated_at: Set(now),
         job_kind: Set("prefetch_chapters".to_string()),
-        workset_json: Set(serde_json::to_string(&target_ids).unwrap()),
+        checkpoint_json: Set(serde_json::to_string(&target_ids).unwrap()),
         attempt_total: Set(target_ids.len() as i64),
         attempt_done: Set(0),
         last_error_code: Set(None),

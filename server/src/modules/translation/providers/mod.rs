@@ -1,30 +1,47 @@
 pub mod openai_chat;
 pub mod openai_responses;
 
-use super::models::{ProviderRequest, ProviderResponse};
+use anyhow::Result;
 use crate::config::{LlmProviderConfig, ProviderKind};
-use async_trait::async_trait;
+use crate::modules::translation::llm_client::LlmRequest;
 
-#[async_trait]
-pub trait TranslateProvider: Send + Sync {
-    async fn translate(
-        &self,
-        request: ProviderRequest,
-    ) -> crate::error::AppResult<ProviderResponse>;
-    fn name(&self) -> &str;
+/// 运行时 LLM 后端实例枚举
+pub enum LlmProvider {
+    OpenAIChat(openai_chat::OpenAIChatProvider),
+    OpenAIResponses(openai_responses::OpenAIResponsesProvider),
 }
 
-pub fn build_provider(cfg: &LlmProviderConfig) -> Box<dyn TranslateProvider> {
-    match cfg.kind {
-        ProviderKind::OpenaiChat => Box::new(openai_chat::OpenAIChatProvider::new(
-            &cfg.api_key,
-            &cfg.base_url,
-            cfg.timeout_seconds,
-        )),
-        ProviderKind::OpenaiResponses => Box::new(openai_responses::OpenAIResponsesProvider::new(
-            &cfg.api_key,
-            &cfg.base_url,
-            cfg.timeout_seconds,
-        )),
+impl LlmProvider {
+    pub async fn complete(&self, request: LlmRequest, model: &str) -> Result<String> {
+        match self {
+            LlmProvider::OpenAIChat(p) => p.complete(request, model).await,
+            LlmProvider::OpenAIResponses(p) => p.complete(request, model).await,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            LlmProvider::OpenAIChat(_) => "openai_chat",
+            LlmProvider::OpenAIResponses(_) => "openai_responses",
+        }
+    }
+
+    pub fn build(cfg: &LlmProviderConfig) -> Self {
+        match cfg.kind {
+            ProviderKind::OpenaiChat => LlmProvider::OpenAIChat(
+                openai_chat::OpenAIChatProvider::new(
+                    &cfg.api_key,
+                    &cfg.base_url,
+                    cfg.timeout_seconds,
+                ),
+            ),
+            ProviderKind::OpenaiResponses => LlmProvider::OpenAIResponses(
+                openai_responses::OpenAIResponsesProvider::new(
+                    &cfg.api_key,
+                    &cfg.base_url,
+                    cfg.timeout_seconds,
+                ),
+            ),
+        }
     }
 }

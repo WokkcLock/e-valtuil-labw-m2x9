@@ -51,7 +51,7 @@ pub struct TranslationJob {
     pub user_id: String,
     pub novel_id: String,
     pub job_kind: String,
-    pub workset_json: String,
+    pub checkpoint_json: String,
     pub attempt_total: i64,
     pub attempt_done: i64,
     pub status: String,
@@ -70,7 +70,7 @@ impl From<entities::translation_jobs::Model> for TranslationJob {
             user_id: m.user_id,
             novel_id: m.novel_id,
             job_kind: m.job_kind,
-            workset_json: m.workset_json,
+            checkpoint_json: m.checkpoint_json,
             attempt_total: m.attempt_total,
             attempt_done: m.attempt_done,
             status: m.status,
@@ -135,23 +135,6 @@ pub struct TranslationResponse {
     pub cache_hit: bool,
     pub provider: String,
     pub model: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProviderRequest {
-    pub source_text: String,
-    pub direction: String,
-    pub model: String,
-    pub temperature: f32,
-    pub system_prompt: String,
-    pub glossary_text: String,
-    pub context_before: String,
-    pub extra_params: serde_json::Value,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProviderResponse {
-    pub translated_text: String,
 }
 
 #[derive(Debug, Clone)]
