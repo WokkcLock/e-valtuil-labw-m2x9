@@ -3,15 +3,16 @@ mod bootstrap_agent;
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::entities;
 use crate::entities::chapter_sections as OrmSection;
 use crate::entities::chapters as OrmChapter;
-use crate::entities;
+use crate::entities::translation_jobs as OrmTranslationJob;
 use crate::modules::translation::llm_client::LlmClient;
 use anyhow::Result;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
-pub use bootstrap_agent::{BootstrapAnalysis, BootStrapAgent, ChapterSegment, CheckpointState};
+pub use bootstrap_agent::{BootStrapAgent, BootstrapAnalysis, ChapterSegment, CheckpointState};
 
 pub struct BootStrapNode {
     db: DatabaseConnection,
@@ -20,8 +21,16 @@ pub struct BootStrapNode {
 }
 
 impl BootStrapNode {
+    pub fn new(db: DatabaseConnection, llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
+        Self {
+            db,
+            llm_client,
+            config,
+        }
+    }
+}
 
-
+impl BootStrapNode {
     /// 查询并采样章节 id，直接返回可 for 循环的迭代器。
     /// 采样策略：前3章 + 中间均匀分布 + 尾章，共最多 max_chapters 章。
     async fn sampled_chapter_ids(
@@ -102,7 +111,12 @@ impl BootStrapNode {
                     });
                     buf_scalars = 0;
                 }
-                tracing::debug!(chapter_id, scalars, segment_size, "bootstrap: oversized section, single segment");
+                tracing::debug!(
+                    chapter_id,
+                    scalars,
+                    segment_size,
+                    "bootstrap: oversized section, single segment"
+                );
                 segments.push(ChapterSegment {
                     section_ids: vec![id],
                     text,
@@ -118,7 +132,9 @@ impl BootStrapNode {
                 buf_scalars = 0;
             }
 
-            if !buf.is_empty() { buf.push('\n'); }
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
             buf.push_str(&text);
             buf_scalars += scalars;
             buf_ids.push(id);
@@ -139,12 +155,29 @@ impl BootStrapNode {
         Ok(segments)
     }
 
-    pub async fn do_bootstrap(&self, job: &entities::translation_jobs::Model) -> Result<()> {
+    pub async fn do_bootstrap(&self, novel_id: &str) -> Result<()> {
         let segment_size = self.llm_client.segment_size;
-        let novel_id = &job.novel_id;
 
-        // 恢复 checkpoint
-        let mut checkpoint = Self::load_checkpoint(&job.checkpoint_json)?;
+        // 自动检查是否有已有 job，实现对外透明的断点续传
+        let existing_job = OrmTranslationJob::Entity::find()
+            .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
+            .one(&self.db)
+            .await?;
+
+        let (job_id_opt, mut checkpoint) = match &existing_job {
+            Some(job) => {
+                let cp = Self::load_checkpoint(&job.checkpoint_json)?;
+                if cp.current_chapter_id.is_some() {
+                    tracing::info!(novel_id, job_id = job.id, "bootstrap: resuming from checkpoint");
+                }
+                (Some(job.id.clone()), cp)
+            }
+            None => {
+                tracing::info!(novel_id, "bootstrap: starting fresh (no existing job)");
+                (None, CheckpointState::default())
+            }
+        };
+
         let analysis_state = if checkpoint.analysis.source_language.is_empty()
             && checkpoint.analysis.characters.is_empty()
             && checkpoint.analysis.terminology.is_empty()
@@ -153,18 +186,21 @@ impl BootStrapNode {
         } else {
             Some(checkpoint.analysis.clone())
         };
+
         let mut agent = BootStrapAgent::new_with_state(Arc::clone(&self.llm_client), analysis_state);
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
-        let skip_to = checkpoint.current_chapter_id.clone();
+        // 恢复锚点：到达此 chapter_id 后清空，后续章节正常处理
+        let mut skip_to = checkpoint.current_chapter_id.clone();
 
         for (chapter_idx, chapter_id) in chapter_ids.into_iter().enumerate() {
-            // 如果有恢复锚点，跳过已完成的章节
             if let Some(ref skip_id) = skip_to {
                 if skip_id != &chapter_id {
                     tracing::debug!(chapter_id, "bootstrap: skipping completed chapter");
                     continue;
                 }
+                // 已到达恢复点，清空锚点，后续章节不再跳过
+                skip_to = None;
             }
 
             let segments = self.fetch_chapter_sections(&chapter_id, segment_size).await?;
@@ -173,10 +209,9 @@ impl BootStrapNode {
                 continue;
             }
 
-            // 更新 checkpoint 标记当前 chapter
             checkpoint.current_chapter_id = Some(chapter_id.clone());
 
-            // 找到恢复起始 segment（如果有 last_completed_section_id）
+            // 在恢复章节内，从上次完成的 segment 之后继续
             let start_idx = checkpoint
                 .last_completed_section_id
                 .as_ref()
@@ -189,17 +224,20 @@ impl BootStrapNode {
             for (sec_idx, seg) in segments[start_idx..].iter().enumerate() {
                 agent.run_section(chapter_idx, sec_idx + start_idx, &seg.text).await?;
 
-                // 更新 checkpoint 并存盘
                 if let Some(s) = agent.state() {
                     checkpoint.analysis = s.clone();
                 }
                 checkpoint.last_completed_section_id = seg.section_ids.last().cloned();
-                Self::save_checkpoint(&self.db, &job.id, &checkpoint).await?;
+                if let Some(ref job_id) = job_id_opt {
+                    Self::save_checkpoint(&self.db, job_id, &checkpoint).await?;
+                }
             }
 
             // 本章完成：清除 section 锚点
             checkpoint.last_completed_section_id = None;
-            Self::save_checkpoint(&self.db, &job.id, &checkpoint).await?;
+            if let Some(ref job_id) = job_id_opt {
+                Self::save_checkpoint(&self.db, job_id, &checkpoint).await?;
+            }
         }
 
         tracing::info!(novel_id, "bootstrap: complete");

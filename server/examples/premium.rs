@@ -6,8 +6,11 @@
 //! 直接修改 main() 中的常量即可控制行为。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use elab_server::modules::translation::llm_client::LlmClient;
+use elab_server::modules::translation::rate_limiter::LlmRateLimiter;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, Statement};
 use uuid::Uuid;
 
@@ -27,51 +30,59 @@ async fn main() -> Result<()> {
     // let epub_path = Path::new("tmp-dir/exak.epub");
     // let db = init_db(false).await?;
     // let novel_id = import_epub(&db, epub_path).await?;
+    // let db = init_db(false).await?;
 
     let novel_id = "n_test_019e93e1-0bf1-7a81-a436-950726550fc7";
-    let db = init_db(false).await?;
-    run_with_id(db, novel_id).await?;
+
+    let (config, db, llm_client) = init_dep_mid().await?;
+
+    run_with_id(novel_id, db, config, llm_client).await?;
+
     Ok(())
 }
 
+async fn init_dep_mid() -> Result<(Config, DatabaseConnection, LlmClient)> {
+    let config = Config::load()?;
+
+    // 连接数据库/
+    let db =  init_db(false).await?;
+    let llm_rate_limiter = Arc::new(
+        LlmRateLimiter::new(
+            config.llm_rate_limit_burst,
+            config.llm_rate_limit_per_min,
+            config.llm_max_concurrency as usize,
+        ),
+    );
+    let llm_client = LlmClient::from_provider_config(
+        config.active_provider(),
+        llm_rate_limiter,
+    );
+
+    Ok(
+    (   
+        config,
+        db,
+        llm_client,
+    ))
+}
+
 // ── 以下是实现 ──────────────────────────────────────────────────────────
-async fn run_with_id(db: DatabaseConnection, novel_id: &str) -> Result<()> {
+async fn run_with_id(
+    novel_id: &str,
+    db: DatabaseConnection,
+    config: Config,
+    llm_client: LlmClient,
+) -> Result<()> {
     println!("\n--- Premium Pipeline ---");
-    let pipeline = PremiumPipeline::new(db);
+
+    let config = Arc::new(config);
+    let llm_client = Arc::new(llm_client);
+    let pipeline = PremiumPipeline::new(db, config, llm_client);
+
     pipeline.run(&novel_id).await?;
 
     println!("\n=== Done ===");
     println!("db: {}", DB_PATH);
-    Ok(())
-}
-
-async fn run(epub_path: &str) -> Result<()> {
-    let epub_path = Path::new(epub_path);
-    anyhow::ensure!(
-        epub_path.exists(),
-        "EPUB not found: {}",
-        epub_path.display()
-    );
-
-    tracing_subscriber::fmt()
-        .with_env_filter("elab_server=debug")
-        .with_target(false)
-        .init();
-
-    // Config + DB
-    let cfg = Config::load().context("failed to load config")?;
-    println!(
-        "[config] provider={:?}, model={}",
-        cfg.active_provider().kind,
-        cfg.resolve_model_config(None).model
-    );
-
-    let db = init_db(false).await?;
-
-    // Parse + insert
-    let novel_id = import_epub(&db, epub_path).await?;
-
-    run_with_id(db, &novel_id).await?;
     Ok(())
 }
 
