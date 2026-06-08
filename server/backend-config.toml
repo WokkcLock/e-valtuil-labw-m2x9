@@ -53,10 +53,9 @@ rate_limit_burst = 2
 type = "openai_chat"
 api_key = "REPLACE_WITH_YOUR_KEY"
 base_url = "https://windhub.cc/v1"
-timeout_seconds = 60
-default_model = "deepseek-v3-2-251201"
-default_temperature = 0.3
-# bootstrap 单次处理参考大小（scalar 数），deepseek-v3 上下文 128k，留约 30% 余量
+timeout_seconds = 180
+default_model = "doubao-seed-2-0-lite-260428"
+default_temperature = 1.0
 segment_size = 20000
 
 [providers.ark.models."deepseek-v3-2-251201"]

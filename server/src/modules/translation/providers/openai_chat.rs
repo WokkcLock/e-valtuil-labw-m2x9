@@ -79,7 +79,14 @@ impl OpenAIChatProvider {
         };
 
         let req_body = serde_json::to_string(&chat_req).unwrap_or_default();
-        tracing::debug!(model = %model, url = %url, body_len = req_body.len(), "LLM request");
+        tracing::debug!(
+            model = %model,
+            url = %url,
+            body_len = req_body.len(),
+            msg_count = chat_req.messages.len(),
+            "LLM chat request sending"
+        );
+        tracing::trace!(body = %req_body, "LLM chat request body");
 
         let resp = self
             .client
@@ -89,11 +96,15 @@ impl OpenAIChatProvider {
             .body(req_body)
             .send()
             .await
-            .map_err(|e| anyhow!("OpenAI request failed: {}", e))?;
+            .map_err(|e| {
+                tracing::error!(model = %model, url = %url, error = %e, "LLM chat request send failed");
+                anyhow!("OpenAI request failed: {}", e)
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            tracing::error!(model = %model, status = %status, body = %body, "LLM chat API error response");
             return Err(anyhow!("OpenAI API error {}: {}", status, body));
         }
 
@@ -101,10 +112,11 @@ impl OpenAIChatProvider {
             .map_err(|e| anyhow!("failed to read OpenAI response: {}", e))?;
 
         let chat_resp: ChatResponse = serde_json::from_str(&resp_body)
-            .map_err(|e| anyhow!("failed to parse OpenAI response: {} | body: {}",
-                e,
-                &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))]
-            ))?;
+            .map_err(|e| {
+                let preview = &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))];
+                tracing::error!(error = %e, body_preview = %preview, "LLM chat response parse failed");
+                anyhow!("failed to parse OpenAI response: {} | body: {}", e, preview)
+            })?;
 
         let text = chat_resp
             .choices
@@ -112,7 +124,12 @@ impl OpenAIChatProvider {
             .map(|c| c.message.content.clone())
             .unwrap_or_default();
 
-        tracing::debug!(result_chars = text.chars().count(), "LLM response");
+        tracing::debug!(
+            model = %model,
+            result_chars = text.chars().count(),
+            "LLM chat response received"
+        );
+        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM chat response text");
         Ok(text)
     }
 }

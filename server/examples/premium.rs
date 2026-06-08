@@ -27,12 +27,17 @@ const DB_PATH: &str = "tmp-dir/premium_test.db";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 初始化日志不然看不见
+    tracing_subscriber::fmt()
+        .with_env_filter("elab_server=trace")
+        .init();
+
     // let epub_path = Path::new("tmp-dir/exak.epub");
     // let db = init_db(false).await?;
     // let novel_id = import_epub(&db, epub_path).await?;
     // let db = init_db(false).await?;
 
-    let novel_id = "n_test_019e93e1-0bf1-7a81-a436-950726550fc7";
+    let novel_id = "n_test_019ea283-de7a-7fe3-9b04-52e277074896";
 
     let (config, db, llm_client) = init_dep_mid().await?;
 

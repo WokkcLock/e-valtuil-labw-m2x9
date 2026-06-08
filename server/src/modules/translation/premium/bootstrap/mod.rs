@@ -157,16 +157,26 @@ impl BootStrapNode {
 
     pub async fn do_bootstrap(&self, novel_id: &str) -> Result<()> {
         let segment_size = self.llm_client.segment_size;
+        tracing::debug!(novel_id, segment_size, "bootstrap: start");
 
         // 自动检查是否有已有 job，实现对外透明的断点续传
         let existing_job = OrmTranslationJob::Entity::find()
             .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
             .one(&self.db)
             .await?;
+        tracing::debug!(novel_id, has_existing_job = existing_job.is_some(), "bootstrap: checked existing job");
 
         let (job_id_opt, mut checkpoint) = match &existing_job {
             Some(job) => {
                 let cp = Self::load_checkpoint(&job.checkpoint_json)?;
+                tracing::debug!(
+                    novel_id,
+                    job_id = job.id,
+                    checkpoint_chapter = ?cp.current_chapter_id,
+                    checkpoint_last_section = ?cp.last_completed_section_id,
+                    has_analysis = !cp.analysis.source_language.is_empty(),
+                    "bootstrap: loaded checkpoint from existing job"
+                );
                 if cp.current_chapter_id.is_some() {
                     tracing::info!(novel_id, job_id = job.id, "bootstrap: resuming from checkpoint");
                 }
@@ -182,16 +192,26 @@ impl BootStrapNode {
             && checkpoint.analysis.characters.is_empty()
             && checkpoint.analysis.terminology.is_empty()
         {
+            tracing::debug!(novel_id, "bootstrap: no prior analysis state, starting from scratch");
             None
         } else {
+            tracing::debug!(
+                novel_id,
+                lang = %checkpoint.analysis.source_language,
+                char_count = checkpoint.analysis.characters.len(),
+                term_count = checkpoint.analysis.terminology.len(),
+                "bootstrap: resuming with existing analysis state"
+            );
             Some(checkpoint.analysis.clone())
         };
 
         let mut agent = BootStrapAgent::new_with_state(Arc::clone(&self.llm_client), analysis_state);
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
+        tracing::debug!(novel_id, total_chapters = chapter_ids.len(), "bootstrap: sampled chapter IDs");
         // 恢复锚点：到达此 chapter_id 后清空，后续章节正常处理
         let mut skip_to = checkpoint.current_chapter_id.clone();
+        tracing::debug!(novel_id, skip_to = ?skip_to, "bootstrap: skip-to anchor set");
 
         for (chapter_idx, chapter_id) in chapter_ids.into_iter().enumerate() {
             if let Some(ref skip_id) = skip_to {
@@ -200,6 +220,7 @@ impl BootStrapNode {
                     continue;
                 }
                 // 已到达恢复点，清空锚点，后续章节不再跳过
+                tracing::debug!(chapter_id, "bootstrap: reached resume anchor, clearing skip-to");
                 skip_to = None;
             }
 
@@ -220,8 +241,21 @@ impl BootStrapNode {
                 })
                 .map(|idx| idx + 1)
                 .unwrap_or(0);
+            tracing::debug!(
+                chapter_id,
+                total_segments = segments.len(),
+                start_idx,
+                "bootstrap: segment range for chapter"
+            );
 
             for (sec_idx, seg) in segments[start_idx..].iter().enumerate() {
+                tracing::debug!(
+                    chapter_id,
+                    seg_index = sec_idx + start_idx,
+                    seg_text_len = seg.text.len(),
+                    section_ids = ?seg.section_ids,
+                    "bootstrap: running section"
+                );
                 agent.run_section(chapter_idx, sec_idx + start_idx, &seg.text).await?;
 
                 if let Some(s) = agent.state() {
@@ -231,6 +265,12 @@ impl BootStrapNode {
                 if let Some(ref job_id) = job_id_opt {
                     Self::save_checkpoint(&self.db, job_id, &checkpoint).await?;
                 }
+                tracing::debug!(
+                    chapter_id,
+                    seg_index = sec_idx + start_idx,
+                    last_section_id = ?checkpoint.last_completed_section_id,
+                    "bootstrap: section done, checkpoint saved"
+                );
             }
 
             // 本章完成：清除 section 锚点
@@ -238,6 +278,7 @@ impl BootStrapNode {
             if let Some(ref job_id) = job_id_opt {
                 Self::save_checkpoint(&self.db, job_id, &checkpoint).await?;
             }
+            tracing::debug!(chapter_id, "bootstrap: chapter complete, section anchor cleared");
         }
 
         tracing::info!(novel_id, "bootstrap: complete");

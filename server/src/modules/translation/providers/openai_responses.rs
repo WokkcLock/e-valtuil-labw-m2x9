@@ -73,30 +73,50 @@ impl OpenAIResponsesProvider {
 
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
 
+        let req = ResponsesRequest {
+            model: model.to_string(),
+            input: input.clone(),
+            instructions: instructions.clone(),
+            extra: request.extra_params,
+        };
+
+        tracing::debug!(
+            model = %model,
+            url = %url,
+            input_len = input.len(),
+            instructions_len = instructions.len(),
+            "LLM responses request sending"
+        );
+        tracing::trace!(input = %input, instructions = %instructions, "LLM responses request content");
+
         let resp = self
             .client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&ResponsesRequest {
-                model: model.to_string(),
-                input,
-                instructions,
-                extra: request.extra_params,
-            })
+            .json(&req)
             .send()
             .await
-            .map_err(|e| anyhow!("OpenAI Responses request failed: {}", e))?;
+            .map_err(|e| {
+                tracing::error!(model = %model, url = %url, error = %e, "LLM responses request send failed");
+                anyhow!("OpenAI Responses request failed: {}", e)
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            tracing::error!(model = %model, status = %status, body = %body, "LLM responses API error response");
             return Err(anyhow!("OpenAI Responses API error {}: {}", status, body));
         }
 
-        let api_resp: ResponsesApiResponse = resp
-            .json()
-            .await
-            .map_err(|e| anyhow!("failed to parse response: {}", e))?;
+        let resp_body = resp.text().await
+            .map_err(|e| anyhow!("failed to read response body: {}", e))?;
+
+        let api_resp: ResponsesApiResponse = serde_json::from_str(&resp_body)
+            .map_err(|e| {
+                let preview = &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))];
+                tracing::error!(error = %e, body_preview = %preview, "LLM responses parse failed");
+                anyhow!("failed to parse response: {} | body: {}", e, preview)
+            })?;
 
         let text = api_resp
             .output
@@ -107,6 +127,13 @@ impl OpenAIResponsesProvider {
             .and_then(|c| c.text.clone())
             .unwrap_or_default();
 
+        tracing::debug!(
+            model = %model,
+            result_chars = text.chars().count(),
+            output_items = api_resp.output.len(),
+            "LLM responses response received"
+        );
+        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len().min(200))], "LLM responses response text");
         Ok(text)
     }
 }
