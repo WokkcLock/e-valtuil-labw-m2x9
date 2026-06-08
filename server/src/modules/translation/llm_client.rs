@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::providers::LlmProvider;
-use super::rate_limiter::SharedLlmRateLimiter;
+use super::rate_limiter::LlmRateLimiter;
 use crate::config::LlmProviderConfig;
 
 /// 消息角色
@@ -48,22 +48,21 @@ impl LlmRequest {
 /// 统一的 LLM 调用客户端。
 ///
 /// 封装 provider、限流、重试逻辑，对外只暴露 `complete()` 方法。
+/// 限流器由 provider 配置驱动，未配置则不限流。
 /// 不实现 Clone，通过 `Arc<LlmClient>` 共享。
 pub struct LlmClient {
     provider: LlmProvider,
     model: String,
-    limiter: SharedLlmRateLimiter,
+    limiter: Option<std::sync::Arc<LlmRateLimiter>>,
     max_retries: u32,
     /// bootstrap 单次调用参考文本大小（scalar 数）
     pub segment_size: usize,
 }
 
 impl LlmClient {
-    /// 从 provider 配置创建客户端
-    pub fn from_provider_config(
-        cfg: &LlmProviderConfig,
-        limiter: SharedLlmRateLimiter,
-    ) -> Self {
+    /// 从 provider 配置创建客户端，根据配置自动创建限流器
+    pub fn from_provider_config(cfg: &LlmProviderConfig) -> Self {
+        let limiter = Self::build_limiter(cfg);
         Self {
             provider: LlmProvider::build(cfg),
             model: cfg.default_model.clone(),
@@ -73,15 +72,24 @@ impl LlmClient {
         }
     }
 
-    /// 创建一个使用不同 provider 的新客户端，共享限流器
+    /// 创建一个使用不同 provider 的新客户端，各自独立限流
     pub fn with_provider(&self, cfg: &LlmProviderConfig) -> Self {
+        let limiter = Self::build_limiter(cfg);
         Self {
             provider: LlmProvider::build(cfg),
             model: cfg.default_model.clone(),
-            limiter: self.limiter.clone(),
+            limiter,
             max_retries: self.max_retries,
             segment_size: cfg.segment_size,
         }
+    }
+
+    /// 根据 provider 配置构建限流器，任一参数缺失则返回 None（不限流）
+    fn build_limiter(cfg: &LlmProviderConfig) -> Option<std::sync::Arc<LlmRateLimiter>> {
+        let per_min = cfg.rate_limit_per_min?;
+        let max_conc = cfg.max_concurrency.unwrap_or(per_min) as usize;
+        // burst 直接用 max_concurrency，信号量已经约束了并发上限
+        Some(std::sync::Arc::new(LlmRateLimiter::new(max_conc as u32, per_min, max_conc)))
     }
 
     pub fn model(&self) -> &str {
@@ -98,7 +106,11 @@ impl LlmClient {
         let mut delay = std::time::Duration::from_secs(1);
 
         loop {
-            let _permit = self.limiter.acquire().await;
+            // 有限流器则获取许可，否则直接放行
+            let _permit = match &self.limiter {
+                Some(lim) => Some(lim.acquire().await),
+                None => None,
+            };
             match self.provider.complete(request.clone(), &self.model).await {
                 Ok(text) => return Ok(text),
                 Err(e) => {

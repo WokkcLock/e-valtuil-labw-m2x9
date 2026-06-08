@@ -25,9 +25,6 @@ pub struct Config {
     pub smtp_password: String,
     pub smtp_from: String,
     pub smtp_use_starttls: bool,
-    pub llm_rate_limit_per_min: u32,
-    pub llm_rate_limit_burst: u32,
-    pub llm_max_concurrency: u32,
     pub llm_active_provider: String,
     pub llm_providers: HashMap<String, LlmProviderConfig>,
     pub cache_l1_capacity: usize,
@@ -35,7 +32,6 @@ pub struct Config {
     pub cache_l1_enabled: bool,
     pub section_split_target_scalar_count: i32,
     pub prefetch_window_size: i32,
-    pub prefetch_concurrency: i32,
     pub upload_max_mb: u64,
     pub rate_limit_login_per_min: u32,
     pub rate_limit_upload_per_min: u32,
@@ -74,6 +70,10 @@ pub struct LlmProviderConfig {
     /// bootstrap 一次 LLM 调用的参考文本大小（scalar 数），
     /// 按 section 累积逼近但不超过此值。与模型上下文窗口相关，留有余量。
     pub segment_size: usize,
+    /// 每分钟允许的 LLM 请求总数，None 则不限流
+    pub rate_limit_per_min: Option<u32>,
+    /// 同时进行的最大 LLM 请求数
+    pub max_concurrency: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +148,10 @@ impl Config {
                     default_model: p.default_model,
                     default_temperature: p.default_temperature,
                     segment_size: p.segment_size,
+                    rate_limit_per_min: p.rate_limit_per_min,
+
+                    max_concurrency: p.max_concurrency,
+
                     models,
                 },
             );
@@ -180,9 +184,6 @@ impl Config {
             smtp_password: raw.smtp_password,
             smtp_from: raw.smtp_from,
             smtp_use_starttls: raw.smtp_use_starttls,
-            llm_rate_limit_per_min: raw.llm.rate_limit_per_min,
-            llm_rate_limit_burst: raw.llm.rate_limit_burst,
-            llm_max_concurrency: raw.llm.max_concurrency,
             llm_active_provider: raw.llm.active_provider,
             llm_providers: providers,
             cache_l1_capacity: raw.cache_l1_capacity,
@@ -190,7 +191,6 @@ impl Config {
             cache_l1_enabled: raw.cache_l1_enabled,
             section_split_target_scalar_count: raw.section_split_target_scalar_count,
             prefetch_window_size: raw.prefetch_window_size,
-            prefetch_concurrency: raw.prefetch_concurrency,
             upload_max_mb: raw.upload_max_mb,
             rate_limit_login_per_min: raw.rate_limit_login_per_min,
             rate_limit_upload_per_min: raw.rate_limit_upload_per_min,
@@ -294,8 +294,6 @@ struct RawConfig {
     section_split_target_scalar_count: i32,
     #[serde(default = "default_prefetch_window_size")]
     prefetch_window_size: i32,
-    #[serde(default = "default_prefetch_concurrency")]
-    prefetch_concurrency: i32,
     #[serde(default = "default_upload_max_mb")]
     upload_max_mb: u64,
     #[serde(default = "default_rate_limit_login_per_min")]
@@ -316,12 +314,6 @@ struct RawConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawLlmConfig {
-    #[serde(default = "default_llm_rate_limit_per_min")]
-    rate_limit_per_min: u32,
-    #[serde(default = "default_llm_rate_limit_burst")]
-    rate_limit_burst: u32,
-    #[serde(default = "default_llm_max_concurrency")]
-    max_concurrency: u32,
     #[serde(default = "default_llm_active_provider")]
     active_provider: String,
 }
@@ -329,9 +321,6 @@ struct RawLlmConfig {
 impl Default for RawLlmConfig {
     fn default() -> Self {
         Self {
-            rate_limit_per_min: default_llm_rate_limit_per_min(),
-            rate_limit_burst: default_llm_rate_limit_burst(),
-            max_concurrency: default_llm_max_concurrency(),
             active_provider: default_llm_active_provider(),
         }
     }
@@ -351,6 +340,11 @@ struct RawProviderConfig {
     /// bootstrap 单次调用参考文本大小（scalar 数），留余量约为上下文窗口的 30-40%
     #[serde(default = "default_segment_size")]
     segment_size: usize,
+    /// 每分钟允许的 LLM 请求总数，不配置则不限流
+    rate_limit_per_min: Option<u32>,
+    /// 同时进行的最大 LLM 请求数
+    max_concurrency: Option<u32>,
+
     #[serde(default)]
     models: HashMap<String, RawModelConfig>,
 }
@@ -413,9 +407,6 @@ fn default_segment_size() -> usize {
 fn default_prefetch_window_size() -> i32 {
     3
 }
-fn default_prefetch_concurrency() -> i32 {
-    2
-}
 fn default_upload_max_mb() -> u64 {
     50
 }
@@ -430,15 +421,6 @@ fn default_rate_limit_translate_per_min() -> u32 {
 }
 fn default_translation_target_language() -> String {
     "Chinese Simplified".into()
-}
-fn default_llm_rate_limit_per_min() -> u32 {
-    60
-}
-fn default_llm_rate_limit_burst() -> u32 {
-    10
-}
-fn default_llm_max_concurrency() -> u32 {
-    2
 }
 fn default_llm_active_provider() -> String {
     "default".into()

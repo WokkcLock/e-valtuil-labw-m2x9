@@ -86,7 +86,7 @@ fn main() {
             let worker_db = state.db.clone();
             let worker_cache = (*state.translation_cache).clone();
             let worker_config = (*state.config).clone();
-            let worker_limiter = state.llm_rate_limiter.clone();
+            let worker_llm = state.llm.clone();
             let worker_cancel = state.cancel_token.clone();
             let worker_event_bus = state.event_bus.clone();
             tokio::spawn(async move {
@@ -94,7 +94,7 @@ fn main() {
                     worker_db,
                     worker_cache,
                     worker_config,
-                    worker_limiter,
+                    worker_llm,
                     worker_cancel,
                     worker_event_bus,
                 )

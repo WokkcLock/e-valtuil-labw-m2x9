@@ -13,7 +13,6 @@ use crate::modules::translation::translate_impl::{TranslatorConfig, create_defau
 use crate::modules::translation::cache::TranslationCache;
 use crate::modules::translation::models::CacheKey;
 use crate::modules::translation::events::{EventBus, TranslationEvent, TranslationEventKind};
-use crate::modules::translation::rate_limiter::SharedLlmRateLimiter;
 use crate::modules::translation::service::{compute_glossary_version, compute_source_hash, PROMPT_VERSION};
 
 /// Number of jobs to prefetch from DB per batch.
@@ -129,14 +128,11 @@ pub async fn run_worker(
     db: DatabaseConnection,
     cache: TranslationCache,
     config: Config,
-    llm_limiter: SharedLlmRateLimiter,
+    llm: Arc<LlmClient>,
     cancel: CancellationToken,
     event_bus: EventBus,
 ) {
     tracing::info!("translation worker started");
-
-    // 从 config + limiter 创建 LlmClient
-    let llm = Arc::new(LlmClient::from_provider_config(config.active_provider(), llm_limiter));
 
     // 启动时恢复上次异常退出遗留的 running job（Ctrl-C 等场景）
     recover_running_jobs(&db).await;
@@ -213,7 +209,6 @@ async fn poll_and_execute(
         None => "auto-detect".to_string(),
     };
 
-    let max_concurrent = config.prefetch_concurrency.max(1) as usize;
     let target_lang = config.translation_target_language.clone();
 
     tracing::info!(
@@ -223,7 +218,6 @@ async fn poll_and_execute(
         source_lang = %source_lang,
         target_lang = %target_lang,
         model = %llm.model(),
-        max_concurrent,
         "job execution started",
     );
 
@@ -237,7 +231,6 @@ async fn poll_and_execute(
                 &target_ids,
                 &source_lang,
                 &target_lang,
-                max_concurrent,
                 event_bus,
             )
             .await?;
@@ -251,7 +244,6 @@ async fn poll_and_execute(
                 &target_ids,
                 &source_lang,
                 &target_lang,
-                max_concurrent,
                 event_bus,
             )
             .await?;
@@ -281,10 +273,8 @@ async fn execute_prefetch_chapters(
     chapter_ids: &[String],
     source_lang: &str,
     target_lang: &str,
-    max_concurrent: usize,
     event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
-    let _max_concurrent = max_concurrent; // kept for API compatibility; agent handles its own flow
     let total = chapter_ids.len() as i64;
     let mut attempt_done: i64 = 0;
     let mut failed_ids: Vec<String> = Vec::new();
@@ -479,7 +469,6 @@ async fn execute_retranslate_sections(
     section_ids: &[String],
     source_lang: &str,
     target_lang: &str,
-    _max_concurrent: usize,
     event_bus: &EventBus,
 ) -> Result<(), sea_orm::DbErr> {
     let direction = format!("{} -> {}", source_lang, target_lang);

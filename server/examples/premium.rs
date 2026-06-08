@@ -6,11 +6,9 @@
 //! 直接修改 main() 中的常量即可控制行为。
 
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use elab_server::modules::translation::llm_client::LlmClient;
-use elab_server::modules::translation::rate_limiter::LlmRateLimiter;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, Statement};
 use uuid::Uuid;
 
@@ -51,20 +49,10 @@ async fn init_dep_mid() -> Result<(Config, DatabaseConnection, LlmClient)> {
 
     // 连接数据库/
     let db =  init_db(false).await?;
-    let llm_rate_limiter = Arc::new(
-        LlmRateLimiter::new(
-            config.llm_rate_limit_burst,
-            config.llm_rate_limit_per_min,
-            config.llm_max_concurrency as usize,
-        ),
-    );
-    let llm_client = LlmClient::from_provider_config(
-        config.active_provider(),
-        llm_rate_limiter,
-    );
+    let llm_client = LlmClient::from_provider_config(config.active_provider());
 
     Ok(
-    (   
+    (
         config,
         db,
         llm_client,
