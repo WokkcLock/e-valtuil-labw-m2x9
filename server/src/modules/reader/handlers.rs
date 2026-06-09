@@ -275,7 +275,6 @@ async fn trigger_prefetch(
         attempt_total: Set(target_ids.len() as i64),
         attempt_done: Set(0),
         last_error_code: Set(None),
-        mode: Set("fast".to_string()),
     };
     job.insert(db).await?;
 

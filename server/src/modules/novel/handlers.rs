@@ -195,8 +195,7 @@ pub async fn upload_novel(
             attempt_total: Set(1),
             attempt_done: Set(0),
             last_error_code: Set(None),
-            mode: Set("fast".to_string()),
-        };
+            };
         job.insert(&state.db).await?;
 
         // Mark chapter 1 as prefetched

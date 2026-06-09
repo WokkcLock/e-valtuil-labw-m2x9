@@ -3,6 +3,7 @@ mod bootstrap_agent;
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::contants::job_status::premium_job_status;
 use crate::entities;
 use crate::entities::chapter_sections as OrmSection;
 use crate::entities::chapters as OrmChapter;
@@ -216,7 +217,7 @@ impl BootStrapNode {
         // 全部完成：清空进度锚点，标记 job 为 done
         checkpoint.current_chapter_id = None;
         Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
-        Self::finish_job(&self.db, &job_id).await?;
+        Self::finish_bootstrap(&self.db, &job_id).await?;
         tracing::info!(novel_id, "bootstrap: complete");
         Ok(())
     }
@@ -228,6 +229,7 @@ impl BootStrapNode {
     ) -> Result<(String, CheckpointState, Option<bootstrap_agent::BootstrapState>)> {
         let existing_job = OrmTranslationJob::Entity::find()
             .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
+            .filter(OrmTranslationJob::Column::Status.eq(premium_job_status::BOOTSRAP))
             .one(db)
             .await?;
 
@@ -258,18 +260,17 @@ impl BootStrapNode {
                     id: Set(job_id.clone()),
                     user_id: Set(String::new()),
                     novel_id: Set(novel_id.to_string()),
-                    status: Set("running".to_string()),
+                    status: Set("bootstrap".to_string()),
                     retry_count: Set(0),
                     max_retries: Set(0),
                     last_error_message: Set(None),
                     created_at: Set(now),
                     updated_at: Set(now),
-                    job_kind: Set("bootstrap".to_string()),
+                    job_kind: Set("premium".to_string()),
                     checkpoint_json: Set(String::new()),
                     attempt_total: Set(0),
                     attempt_done: Set(0),
                     last_error_code: Set(None),
-                    mode: Set("premium".to_string()),
                 };
                 new_job.insert(db).await?;
                 tracing::info!(novel_id, job_id, "bootstrap: created new job for fresh run");
@@ -278,13 +279,13 @@ impl BootStrapNode {
         }
     }
 
-    /// 标记 job 为 done
-    async fn finish_job(db: &DatabaseConnection, job_id: &str) -> Result<()> {
+    /// bootstrap 完成，将 job 状态改为 running，准备进入正式翻译
+    async fn finish_bootstrap(db: &DatabaseConnection, job_id: &str) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         OrmTranslationJob::Entity::update_many()
             .col_expr(
                 OrmTranslationJob::Column::Status,
-                Expr::value("done"),
+                Expr::value(premium_job_status::RUNNING),
             )
             .col_expr(
                 OrmTranslationJob::Column::UpdatedAt,
@@ -293,6 +294,8 @@ impl BootStrapNode {
             .filter(OrmTranslationJob::Column::Id.eq(job_id))
             .exec(db)
             .await?;
+
+        // todo: 插入glossary表
         Ok(())
     }
 
