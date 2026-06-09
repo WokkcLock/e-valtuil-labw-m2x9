@@ -3,6 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+use super::Usage;
 use crate::modules::translation::llm_client::{LlmMessage, LlmRequest};
 
 #[derive(Debug, Clone)]
@@ -43,6 +44,8 @@ struct ChatMessage {
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Usage,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +130,11 @@ impl OpenAIChatProvider {
         tracing::debug!(
             model = %model,
             result_chars = text.chars().count(),
+            prompt_tokens = chat_resp.usage.prompt_tokens,
+            completion_tokens = chat_resp.usage.completion_tokens,
+            total_tokens = chat_resp.usage.total_tokens,
+            cached_tokens = chat_resp.usage.prompt_tokens_details.cached_tokens,
+            reasoning_tokens = chat_resp.usage.completion_tokens_details.reasoning_tokens,
             "LLM chat response received"
         );
         tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM chat response text");

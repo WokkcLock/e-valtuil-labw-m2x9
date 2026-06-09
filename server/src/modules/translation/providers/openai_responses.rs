@@ -3,6 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+use super::Usage;
 use crate::modules::translation::llm_client::LlmRequest;
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,8 @@ struct ResponsesRequest {
 #[derive(Deserialize)]
 struct ResponsesApiResponse {
     output: Vec<OutputItem>,
+    #[serde(default)]
+    usage: Usage,
 }
 
 #[derive(Deserialize)]
@@ -75,25 +78,26 @@ impl OpenAIResponsesProvider {
 
         let req = ResponsesRequest {
             model: model.to_string(),
-            input: input.clone(),
-            instructions: instructions.clone(),
+            input,
+            instructions,
             extra: request.extra_params,
         };
 
+        let req_body = serde_json::to_string(&req).unwrap_or_default();
         tracing::debug!(
             model = %model,
             url = %url,
-            input_len = input.len(),
-            instructions_len = instructions.len(),
+            body_len = req_body.len(),
             "LLM responses request sending"
         );
-        tracing::trace!(input = %input, instructions = %instructions, "LLM responses request content");
+        tracing::trace!(body = %req_body, "LLM responses request body");
 
         let resp = self
             .client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&req)
+            .header("Content-Type", "application/json")
+            .body(req_body)
             .send()
             .await
             .map_err(|e| {
@@ -101,8 +105,8 @@ impl OpenAIResponsesProvider {
                 anyhow!("OpenAI Responses request failed: {}", e)
             })?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             tracing::error!(model = %model, status = %status, body = %body, "LLM responses API error response");
             return Err(anyhow!("OpenAI Responses API error {}: {}", status, body));
@@ -130,10 +134,14 @@ impl OpenAIResponsesProvider {
         tracing::debug!(
             model = %model,
             result_chars = text.chars().count(),
-            output_items = api_resp.output.len(),
+            prompt_tokens = api_resp.usage.prompt_tokens,
+            completion_tokens = api_resp.usage.completion_tokens,
+            total_tokens = api_resp.usage.total_tokens,
+            cached_tokens = api_resp.usage.prompt_tokens_details.cached_tokens,
+            reasoning_tokens = api_resp.usage.completion_tokens_details.reasoning_tokens,
             "LLM responses response received"
         );
-        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len().min(205))], "LLM responses response text");
+        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM responses response text");
         Ok(text)
     }
 }

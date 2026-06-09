@@ -10,10 +10,9 @@ use crate::entities::translation_jobs as OrmTranslationJob;
 use crate::modules::translation::llm_client::LlmClient;
 use anyhow::Result;
 use sea_orm::sea_query::Expr;
-use sea_orm::ActiveModelTrait;
-use sea_orm::{ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 
-pub use bootstrap_agent::{BootStrapAgent, BootstrapAnalysis, BootstrapState, ChapterSegment, CheckpointState};
+pub use bootstrap_agent::{BootStrapAgent, BootstrapAnalysis, ChapterSegment, CheckpointState};
 
 pub struct BootStrapNode {
     db: DatabaseConnection,
@@ -167,7 +166,6 @@ impl BootStrapNode {
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
         tracing::debug!(novel_id, total_chapters = chapter_ids.len(), "bootstrap: sampled chapter IDs");
-
         let mut skip_to = checkpoint.current_chapter_id.clone();
 
         for (chapter_idx, chapter_id) in chapter_ids.into_iter().enumerate() {
@@ -210,21 +208,24 @@ impl BootStrapNode {
                 Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
             }
 
-            // 本章完成：清除 section 锚点
             checkpoint.last_completed_section_id = None;
             Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
             tracing::debug!(chapter_id, "bootstrap: chapter complete, section anchor cleared");
         }
 
+        // 全部完成：清空进度锚点，标记 job 为 done
+        checkpoint.current_chapter_id = None;
+        Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
+        Self::finish_job(&self.db, &job_id).await?;
         tracing::info!(novel_id, "bootstrap: complete");
         Ok(())
     }
 
-    /// 初始化 checkpoint：查找已有 job 或创建新 job，加载/默认 checkpoint 状态。
+    /// 查找已有 job 或创建新 job，返回 (job_id, checkpoint, analysis_state)
     async fn init_checkpoint(
         db: &DatabaseConnection,
         novel_id: &str,
-    ) -> Result<(String, CheckpointState, Option<BootstrapState>)> {
+    ) -> Result<(String, CheckpointState, Option<bootstrap_agent::BootstrapState>)> {
         let existing_job = OrmTranslationJob::Entity::find()
             .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
             .one(db)
@@ -275,6 +276,24 @@ impl BootStrapNode {
                 Ok((job_id, CheckpointState::default(), None))
             }
         }
+    }
+
+    /// 标记 job 为 done
+    async fn finish_job(db: &DatabaseConnection, job_id: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        OrmTranslationJob::Entity::update_many()
+            .col_expr(
+                OrmTranslationJob::Column::Status,
+                Expr::value("done"),
+            )
+            .col_expr(
+                OrmTranslationJob::Column::UpdatedAt,
+                Expr::value(now),
+            )
+            .filter(OrmTranslationJob::Column::Id.eq(job_id))
+            .exec(db)
+            .await?;
+        Ok(())
     }
 
     /// 将 CheckpointState 序列化后写入 translation_jobs.checkpoint_json

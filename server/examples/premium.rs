@@ -31,17 +31,15 @@ async fn main() -> Result<()> {
         .with_env_filter("elab_server=trace")
         .init();
 
-    // let epub_path = Path::new("tmp-dir/exak.epub");
-    // let db = init_db(false).await?;
+    // let epub_path = Path::new("tmp-dir/exac.epub");
+    // let db = init_db(true).await?;
     // let novel_id = import_epub(&db, epub_path).await?;
-    // let db = init_db(false).await?;
 
-    let novel_id = "n_test_019ea283-de7a-7fe3-9b04-52e277074896";
+    let novel_id = "n_test_019ead6d-3d0a-7e82-9a68-f25198055596"; 
 
     let (config, db, llm_client) = init_dep_mid().await?;
 
     run_with_id(novel_id, db, config, llm_client).await?;
-
     Ok(())
 }
 
