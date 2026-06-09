@@ -133,7 +133,7 @@ impl OpenAIResponsesProvider {
             output_items = api_resp.output.len(),
             "LLM responses response received"
         );
-        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len().min(200))], "LLM responses response text");
+        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len().min(205))], "LLM responses response text");
         Ok(text)
     }
 }

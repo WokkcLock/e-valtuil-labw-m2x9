@@ -6,6 +6,7 @@
 //! 直接修改 main() 中的常量即可控制行为。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use elab_server::modules::translation::llm_client::LlmClient;
