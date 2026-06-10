@@ -11,7 +11,10 @@ use crate::entities::translation_jobs as OrmTranslationJob;
 use crate::modules::translation::llm_client::LlmClient;
 use anyhow::Result;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect,
+};
 
 pub use bootstrap_agent::{BootStrapAgent, BootstrapAnalysis, ChapterSegment, CheckpointState};
 
@@ -160,13 +163,17 @@ impl BootStrapNode {
         let segment_size = self.llm_client.segment_size;
         tracing::debug!(novel_id, segment_size, "bootstrap: start");
 
-        let (job_id, mut checkpoint, analysis_state) =
-            Self::init_checkpoint(&self.db, novel_id).await?;
+        let (job_id, mut checkpoint, analysis_state) = self.init_checkpoint(novel_id).await?;
 
-        let mut agent = BootStrapAgent::new_with_state(Arc::clone(&self.llm_client), analysis_state);
+        let mut agent =
+            BootStrapAgent::new_with_state(Arc::clone(&self.llm_client), analysis_state);
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
-        tracing::debug!(novel_id, total_chapters = chapter_ids.len(), "bootstrap: sampled chapter IDs");
+        tracing::debug!(
+            novel_id,
+            total_chapters = chapter_ids.len(),
+            "bootstrap: sampled chapter IDs"
+        );
         let mut skip_to = checkpoint.current_chapter_id.clone();
 
         for (chapter_idx, chapter_id) in chapter_ids.into_iter().enumerate() {
@@ -177,7 +184,9 @@ impl BootStrapNode {
                 skip_to = None;
             }
 
-            let segments = self.fetch_chapter_sections(&chapter_id, segment_size).await?;
+            let segments = self
+                .fetch_chapter_sections(&chapter_id, segment_size)
+                .await?;
             if segments.is_empty() {
                 continue;
             }
@@ -188,7 +197,9 @@ impl BootStrapNode {
                 .last_completed_section_id
                 .as_ref()
                 .and_then(|last_id| {
-                    segments.iter().position(|seg| seg.section_ids.contains(last_id))
+                    segments
+                        .iter()
+                        .position(|seg| seg.section_ids.contains(last_id))
                 })
                 .map(|idx| idx + 1)
                 .unwrap_or(0);
@@ -200,7 +211,9 @@ impl BootStrapNode {
                     seg_text_len = seg.text.len(),
                     "bootstrap: running section"
                 );
-                agent.run_section(chapter_idx, sec_idx + start_idx, &seg.text).await?;
+                agent
+                    .run_section(chapter_idx, sec_idx + start_idx, &seg.text)
+                    .await?;
 
                 if let Some(s) = agent.state() {
                     checkpoint.analysis = s.clone();
@@ -211,7 +224,10 @@ impl BootStrapNode {
 
             checkpoint.last_completed_section_id = None;
             Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
-            tracing::debug!(chapter_id, "bootstrap: chapter complete, section anchor cleared");
+            tracing::debug!(
+                chapter_id,
+                "bootstrap: chapter complete, section anchor cleared"
+            );
         }
 
         // 全部完成：清空进度锚点，标记 job 为 done
@@ -224,18 +240,22 @@ impl BootStrapNode {
 
     /// 查找已有 job 或创建新 job，返回 (job_id, checkpoint, analysis_state)
     async fn init_checkpoint(
-        db: &DatabaseConnection,
+        &self,
         novel_id: &str,
-    ) -> Result<(String, CheckpointState, Option<bootstrap_agent::BootstrapState>)> {
+    ) -> Result<(
+        String,
+        CheckpointState,
+        Option<bootstrap_agent::BootstrapState>,
+    )> {
         let existing_job = OrmTranslationJob::Entity::find()
             .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
-            .filter(OrmTranslationJob::Column::Status.eq(premium_job_status::BOOTSRAP))
-            .one(db)
+            .filter(OrmTranslationJob::Column::Status.eq(premium_job_status::BOOTSRAP))     // 仅还在bootstrap状态的job有效
+            .one(&self.db)
             .await?;
 
         match existing_job {
             Some(job) => {
-                let cp = Self::load_checkpoint(&job.checkpoint_json)?;
+                let cp = parse_checkpoint_json_str(&job.checkpoint_json)?;
                 tracing::debug!(
                     novel_id,
                     job_id = job.id,
@@ -272,7 +292,7 @@ impl BootStrapNode {
                     attempt_done: Set(0),
                     last_error_code: Set(None),
                 };
-                new_job.insert(db).await?;
+                new_job.insert(&self.db).await?;
                 tracing::info!(novel_id, job_id, "bootstrap: created new job for fresh run");
                 Ok((job_id, CheckpointState::default(), None))
             }
@@ -287,10 +307,7 @@ impl BootStrapNode {
                 OrmTranslationJob::Column::Status,
                 Expr::value(premium_job_status::RUNNING),
             )
-            .col_expr(
-                OrmTranslationJob::Column::UpdatedAt,
-                Expr::value(now),
-            )
+            .col_expr(OrmTranslationJob::Column::UpdatedAt, Expr::value(now))
             .filter(OrmTranslationJob::Column::Id.eq(job_id))
             .exec(db)
             .await?;
@@ -321,12 +338,12 @@ impl BootStrapNode {
             .await?;
         Ok(())
     }
+}
 
-    /// 从 translation_jobs.checkpoint_json 反序列化 CheckpointState
-    fn load_checkpoint(json: &str) -> Result<CheckpointState> {
-        if json.is_empty() || json == "[]" || json == "null" {
-            return Ok(CheckpointState::default());
-        }
-        Ok(serde_json::from_str(json)?)
+/// 从 translation_jobs.checkpoint_json 反序列化 CheckpointState
+fn parse_checkpoint_json_str(json: &str) -> Result<CheckpointState> {
+    if json.is_empty() || json == "[]" || json == "null" {
+        return Ok(CheckpointState::default());
     }
+    Ok(serde_json::from_str(json)?)
 }
