@@ -7,13 +7,12 @@ use crate::modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest}
 
 const MAX_RETRIES: usize = 5;
 
-static SYSTEM_PROMPT: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(build_system_prompt);
+static SYSTEM_PROMPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(build_system_prompt);
 
 fn build_system_prompt() -> String {
     let schema = schemars::schema_for!(BootstrapState);
-    let schema_json = serde_json::to_string_pretty(&schema)
-        .expect("BootstrapState schema serialization failed");
+    let schema_json =
+        serde_json::to_string_pretty(&schema).expect("BootstrapState schema serialization failed");
 
     format!(
         r#"You are a literary analyst running an incremental analysis pipeline.
@@ -156,78 +155,53 @@ impl From<BootstrapState> for BootstrapAnalysis {
     }
 }
 
+fn gen_user_text(state: &BootstrapState, segement_text: &str) -> anyhow::Result<String> {
+    if state.characters.is_empty() && state.terminology.is_empty() && state.motifs.is_empty() {
+        // 暂时只判断这个条件
+        Ok(format!(
+            "No previous analysis (first section).\n\nSection to analyze:\n\n{}",
+            segement_text
+        ))
+    } else {
+        Ok(format!(
+            "Current analysis state:\n```json\n{}\n```\n\nNew section to analyze:\n\n{}",
+            serde_json::to_string_pretty(state)?,
+            segement_text
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Agent
 // ---------------------------------------------------------------------------
 
 pub struct BootStrapAgent {
     llm_client: Arc<LlmClient>,
-    /// 跨章节持久化的分析状态，每 section 成功后更新
-    state: Option<BootstrapState>,
-    chapters_done: usize,
 }
 
 impl BootStrapAgent {
-    pub fn new(llm_client: Arc<LlmClient>) -> Self {
-        Self { llm_client, state: None, chapters_done: 0 }
-    }
-
     /// 从已有的 BootstrapState 恢复（断点续传）
-    pub fn new_with_state(llm_client: Arc<LlmClient>, state: Option<BootstrapState>) -> Self {
-        Self { llm_client, state, chapters_done: 0 }
-    }
-
-    /// 获取当前分析状态的引用（用于 checkpoint 存盘）
-    pub fn state(&self) -> Option<&BootstrapState> {
-        self.state.as_ref()
-    }
-
-    /// 处理一章：接收该章所有 section 原文列表，逐个更新 state。
-    /// 每个 section 独立一次 LLM 调用，调用结束后历史上下文丢弃，只保留更新后的 state。
-    pub async fn run_chapter(&mut self, sections: Vec<String>) -> anyhow::Result<()> {
-        let chapter_idx = self.chapters_done;
-        tracing::debug!(
-            chapter_idx,
-            section_count = sections.len(),
-            "bootstrap: starting chapter"
-        );
-
-        for (sec_idx, section_text) in sections.iter().enumerate() {
-            self.run_section(chapter_idx, sec_idx, section_text).await?;
+    pub fn new(llm_client: Arc<LlmClient>) -> Self {
+        Self {
+            llm_client,
         }
-
-        self.chapters_done += 1;
-        tracing::debug!(chapter_idx, "bootstrap: chapter done");
-        Ok(())
     }
 
-    /// 处理单个 section。每次重新构造 [system, user(state+section)]，
-    /// retry 时追加纠错 turn，成功后整个对话丢弃，只保留新 state。
-    pub async fn run_section(
+    pub async fn run_segment(
         &mut self,
         chapter_idx: usize,
-        sec_idx: usize,
-        section_text: &str,
+        segment_idx: usize,
+        segment_text: &str,
+        state: &mut BootstrapState,
     ) -> anyhow::Result<()> {
         tracing::debug!(
             chapter_idx,
-            sec_idx,
-            section_chars = section_text.chars().count(),
+            segment_idx,
+            section_chars = segment_text.chars().count(),
             "bootstrap: processing section"
         );
 
-        let user_content = match &self.state {
-            Some(s) => format!(
-                "Current analysis state:\n```json\n{}\n```\n\nNew section to analyze:\n\n{}",
-                serde_json::to_string_pretty(s)?,
-                section_text
-            ),
-            None => format!(
-                "No previous analysis (first section).\n\nSection to analyze:\n\n{}",
-                section_text
-            ),
-        };
-
+        let user_content = gen_user_text(state, segment_text)?;
         // 稳定前缀：system 固定 → KV cache 命中
         // state_json 在单 section retry 期间不变 → 也命中
         let base = [
@@ -246,17 +220,18 @@ impl BootStrapAgent {
                     "Your response failed JSON validation: {err}\n\
                      Output ONLY valid JSON matching the schema. No markdown, no commentary.",
                 )));
-                tracing::debug!(chapter_idx, sec_idx, attempt, "bootstrap: retrying section");
+                tracing::debug!(chapter_idx, segment_idx, attempt, "bootstrap: retrying section");
             }
 
             // 只在调用时组装完整 messages，不存储
-            let messages: Vec<LlmMessage> = base.iter().cloned().chain(extra.iter().cloned()).collect();
+            let messages: Vec<LlmMessage> =
+                base.iter().cloned().chain(extra.iter().cloned()).collect();
             let request = LlmRequest::new(messages);
             let raw = self.llm_client.complete(&request).await?;
 
             tracing::debug!(
                 chapter_idx,
-                sec_idx,
+                segment_idx,
                 attempt,
                 response_chars = raw.chars().count(),
                 "bootstrap: LLM response received"
@@ -266,16 +241,16 @@ impl BootStrapAgent {
                 Ok(new_state) => {
                     tracing::debug!(
                         chapter_idx,
-                        sec_idx,
+                        segment_idx,
                         characters = new_state.characters.len(),
                         terminology = new_state.terminology.len(),
                         "bootstrap: state updated"
                     );
-                    self.state = Some(new_state);
+                    *state = new_state;
                     return Ok(());
                 }
                 Err(e) => {
-                    tracing::warn!(chapter_idx, sec_idx, attempt, error = %e, "bootstrap: JSON parse failed");
+                    tracing::warn!(chapter_idx, segment_idx, attempt, error = %e, "bootstrap: JSON parse failed");
                     last_bad = Some(raw);
                     last_err = Some(e.to_string());
                 }
@@ -285,15 +260,10 @@ impl BootStrapAgent {
         anyhow::bail!(
             "bootstrap ch{} sec{} JSON parse failed after {} retries: {}",
             chapter_idx,
-            sec_idx,
+            segment_idx,
             MAX_RETRIES,
             last_err.unwrap_or_default()
         )
-    }
-
-    pub fn build_bootstrap_analysis(self) -> Option<BootstrapAnalysis> {
-        tracing::debug!(chapters_done = self.chapters_done, "bootstrap: finalizing");
-        self.state.map(BootstrapAnalysis::from)
     }
 }
 

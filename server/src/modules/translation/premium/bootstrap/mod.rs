@@ -83,7 +83,7 @@ impl BootStrapNode {
 
     /// 取指定章节的 section 原文，按 `segment_size` 累积后拆分为多组。
     /// 每组合计 scalar 数逼近但不超过 `segment_size`，单个超限的 section 单独成组。
-    async fn fetch_chapter_sections(
+    async fn get_segments(
         &self,
         chapter_id: &str,
         segment_size: usize,
@@ -163,10 +163,10 @@ impl BootStrapNode {
         let segment_size = self.llm_client.segment_size;
         tracing::debug!(novel_id, segment_size, "bootstrap: start");
 
-        let (job_id, mut checkpoint, analysis_state) = self.init_checkpoint(novel_id).await?;
+        let (job_id, mut checkpoint) = self.init_checkpoint(novel_id).await?;
 
         let mut agent =
-            BootStrapAgent::new_with_state(Arc::clone(&self.llm_client), analysis_state);
+            BootStrapAgent::new(Arc::clone(&self.llm_client));
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
         tracing::debug!(
@@ -185,7 +185,7 @@ impl BootStrapNode {
             }
 
             let segments = self
-                .fetch_chapter_sections(&chapter_id, segment_size)
+                .get_segments(&chapter_id, segment_size)
                 .await?;
             if segments.is_empty() {
                 continue;
@@ -211,19 +211,18 @@ impl BootStrapNode {
                     seg_text_len = seg.text.len(),
                     "bootstrap: running section"
                 );
+
+                let analysis_state = &mut checkpoint.analysis;
                 agent
-                    .run_section(chapter_idx, sec_idx + start_idx, &seg.text)
+                    .run_segment(chapter_idx, sec_idx + start_idx, &seg.text, analysis_state)
                     .await?;
 
-                if let Some(s) = agent.state() {
-                    checkpoint.analysis = s.clone();
-                }
                 checkpoint.last_completed_section_id = seg.section_ids.last().cloned();
-                Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
+                self.save_checkpoint(&job_id, &checkpoint).await?;
             }
 
             checkpoint.last_completed_section_id = None;
-            Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
+            self.save_checkpoint(&job_id, &checkpoint).await?;
             tracing::debug!(
                 chapter_id,
                 "bootstrap: chapter complete, section anchor cleared"
@@ -232,24 +231,17 @@ impl BootStrapNode {
 
         // 全部完成：清空进度锚点，标记 job 为 done
         checkpoint.current_chapter_id = None;
-        Self::save_checkpoint(&self.db, &job_id, &checkpoint).await?;
-        Self::finish_bootstrap(&self.db, &job_id).await?;
+        self.save_checkpoint(&job_id, &checkpoint).await?;
+        self.finish_bootstrap(&job_id).await?;
         tracing::info!(novel_id, "bootstrap: complete");
         Ok(())
     }
 
     /// 查找已有 job 或创建新 job，返回 (job_id, checkpoint, analysis_state)
-    async fn init_checkpoint(
-        &self,
-        novel_id: &str,
-    ) -> Result<(
-        String,
-        CheckpointState,
-        Option<bootstrap_agent::BootstrapState>,
-    )> {
+    async fn init_checkpoint(&self, novel_id: &str) -> Result<(String, CheckpointState)> {
         let existing_job = OrmTranslationJob::Entity::find()
             .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
-            .filter(OrmTranslationJob::Column::Status.eq(premium_job_status::BOOTSRAP))     // 仅还在bootstrap状态的job有效
+            .filter(OrmTranslationJob::Column::Status.eq(premium_job_status::BOOTSRAP)) // 仅还在bootstrap状态的job有效
             .one(&self.db)
             .await?;
 
@@ -263,15 +255,7 @@ impl BootStrapNode {
                     has_analysis = !cp.analysis.source_language.is_empty(),
                     "bootstrap: loaded checkpoint from existing job"
                 );
-                let analysis_state = if cp.analysis.source_language.is_empty()
-                    && cp.analysis.characters.is_empty()
-                    && cp.analysis.terminology.is_empty()
-                {
-                    None
-                } else {
-                    Some(cp.analysis.clone())
-                };
-                Ok((job.id, cp, analysis_state))
+                Ok((job.id, cp))
             }
             None => {
                 let job_id = uuid::Uuid::new_v4().to_string();
@@ -294,13 +278,13 @@ impl BootStrapNode {
                 };
                 new_job.insert(&self.db).await?;
                 tracing::info!(novel_id, job_id, "bootstrap: created new job for fresh run");
-                Ok((job_id, CheckpointState::default(), None))
+                Ok((job_id, CheckpointState::default()))
             }
         }
     }
 
     /// bootstrap 完成，将 job 状态改为 running，准备进入正式翻译
-    async fn finish_bootstrap(db: &DatabaseConnection, job_id: &str) -> Result<()> {
+    async fn finish_bootstrap(&self, job_id: &str) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         OrmTranslationJob::Entity::update_many()
             .col_expr(
@@ -309,7 +293,7 @@ impl BootStrapNode {
             )
             .col_expr(OrmTranslationJob::Column::UpdatedAt, Expr::value(now))
             .filter(OrmTranslationJob::Column::Id.eq(job_id))
-            .exec(db)
+            .exec(&self.db)
             .await?;
 
         // todo: 插入glossary表
@@ -318,7 +302,7 @@ impl BootStrapNode {
 
     /// 将 CheckpointState 序列化后写入 translation_jobs.checkpoint_json
     async fn save_checkpoint(
-        db: &DatabaseConnection,
+        &self,
         job_id: &str,
         state: &CheckpointState,
     ) -> Result<()> {
@@ -334,7 +318,7 @@ impl BootStrapNode {
                 Expr::value(now),
             )
             .filter(entities::translation_jobs::Column::Id.eq(job_id))
-            .exec(db)
+            .exec(&self.db)
             .await?;
         Ok(())
     }
