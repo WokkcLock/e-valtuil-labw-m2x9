@@ -3,24 +3,23 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest};
+use crate::{config::Config, modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest}};
 
 const MAX_RETRIES: usize = 5;
 
-static SYSTEM_PROMPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(build_system_prompt);
 
-fn build_system_prompt() -> String {
+fn build_system_prompt(target_language: &str) -> String {
     let schema = schemars::schema_for!(BootstrapState);
     let schema_json =
         serde_json::to_string_pretty(&schema).expect("BootstrapState schema serialization failed");
 
     format!(
         r#"You are a literary analyst running an incremental analysis pipeline.
-
 You will receive:
 1. The current analysis state (JSON), or a notice that this is the first section.
 2. A new section of text to analyze.
 
+target_language: {target_lang}
 Your task: merge findings from the new section into the existing state and output the COMPLETE updated JSON.
 
 Output ONLY valid JSON (no markdown fences, no commentary). Schema:
@@ -35,6 +34,7 @@ Rules:
 - Extract only what the text evidences. Do not fabricate.
 - Keep characters ≤ 20 entries, terminology ≤ 30 entries.
 - Be concise. This JSON will be injected as translation context; every token counts."#,
+        target_lang = target_language, 
         schema = schema_json
     )
 }
@@ -68,61 +68,61 @@ pub struct CheckpointState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterEntry {
-    /// Character name in the original language
+    /// Character name. Keep verbatim in the original language; do NOT translate.
     pub name: String,
-    /// protagonist | antagonist | supporting | minor
+    /// Character role. Use one of the English identifiers: protagonist | antagonist | supporting | minor.
     pub role: String,
-    /// 1-2 sentence personality and role description
+    /// 1-2 sentence personality and role description. Write in target_lang.
     pub traits: String,
-    /// Other names, nicknames, or titles for this character
+    /// Other names, nicknames, or titles. Keep verbatim in the original language; do NOT translate.
     #[serde(default)]
     pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TerminologyEntry {
-    /// Proper noun or domain-specific term in the original language
+    /// Proper noun or domain-specific term. Keep verbatim in the original language; do NOT translate.
     pub term: String,
-    /// location | artifact | ability | organization | concept | title | other
+    /// Category. Use one of the English identifiers: location | artifact | ability | organization | concept | title | other.
     pub category: String,
-    /// Brief explanation based on textual evidence
+    /// Brief explanation based on textual evidence. Write in target_lang.
     pub description: String,
 }
 
 /// Bootstrap 过程中的完整内部状态
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 pub struct BootstrapState {
-    /// Detected language of the original text (e.g. "Japanese", "Chinese")
+    /// Detected language of the source text. Use the English identifier (e.g. "Japanese", "Chinese", "English").
     #[serde(default)]
     pub source_language: String,
-    /// Literary genre (e.g. fantasy, romance, thriller, sci-fi, literary fiction)
+    /// Literary genre (e.g. fantasy, romance, thriller, sci-fi, literary fiction). Write in target_lang.
     #[serde(default)]
     pub genre: String,
-    /// Dominant tone (e.g. serious, humorous, dark, whimsical)
+    /// Dominant tone (e.g. serious, humorous, dark, whimsical). Write in target_lang.
     #[serde(default)]
     pub tone: String,
-    /// Narration style (e.g. first-person, third-person limited, third-person omniscient)
+    /// Narration style (e.g. first-person, third-person limited, third-person omniscient). Write in target_lang.
     #[serde(default)]
     pub narration: String,
-    /// Named characters with speaking lines or significant mentions; up to 20 entries
+    /// Named characters with speaking lines or significant mentions; up to 20 entries.
     #[serde(default)]
     pub characters: Vec<CharacterEntry>,
-    /// Proper nouns and domain terms requiring consistent translation; up to 30 entries
+    /// Proper nouns and domain terms requiring consistent translation; up to 30 entries.
     #[serde(default)]
     pub terminology: Vec<TerminologyEntry>,
-    /// 2-3 sentences summarizing the setting and key world rules
+    /// 2-3 sentences summarizing the setting and key world rules. Write in target_lang.
     #[serde(default)]
     pub worldbuilding: String,
-    /// Translation-relevant observations: honorifics, dialect, register shifts, poetry or song patterns
+    /// Translation-relevant observations: honorifics, dialect, register shifts, poetry or song patterns. Write in target_lang.
     #[serde(default)]
     pub style_notes: String,
-    /// Cumulative narrative summary across all sections processed so far (updated each section)
+    /// Cumulative narrative summary across all sections processed so far (updated each section). Write in target_lang.
     #[serde(default)]
     pub chapter_summary: String,
-    /// Unresolved ambiguities or low-confidence inferences noted during analysis
+    /// Unresolved ambiguities or low-confidence inferences noted during analysis. Write each entry in target_lang.
     #[serde(default)]
     pub open_questions: Vec<String>,
-    /// Recurring motifs, symbols, or thematic patterns observed
+    /// Recurring motifs, symbols, or thematic patterns observed. Write each entry in target_lang.
     #[serde(default)]
     pub motifs: Vec<String>,
 }
@@ -177,13 +177,15 @@ fn gen_user_text(state: &BootstrapState, segement_text: &str) -> anyhow::Result<
 
 pub struct BootStrapAgent {
     llm_client: Arc<LlmClient>,
+    config: Arc<Config>
 }
 
 impl BootStrapAgent {
     /// 从已有的 BootstrapState 恢复（断点续传）
-    pub fn new(llm_client: Arc<LlmClient>) -> Self {
+    pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
         Self {
             llm_client,
+            config,
         }
     }
 
@@ -204,8 +206,9 @@ impl BootStrapAgent {
         let user_content = gen_user_text(state, segment_text)?;
         // 稳定前缀：system 固定 → KV cache 命中
         // state_json 在单 section retry 期间不变 → 也命中
+        let system_prompt = build_system_prompt(&self.config.translation_target_language);
         let base = [
-            LlmMessage::system(SYSTEM_PROMPT.as_str()),
+            LlmMessage::system(system_prompt),
             LlmMessage::user(user_content),
         ];
 

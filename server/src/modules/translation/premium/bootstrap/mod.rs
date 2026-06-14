@@ -166,7 +166,7 @@ impl BootStrapNode {
         let (job_id, mut checkpoint) = self.init_checkpoint(novel_id).await?;
 
         let mut agent =
-            BootStrapAgent::new(Arc::clone(&self.llm_client));
+            BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
         tracing::debug!(
