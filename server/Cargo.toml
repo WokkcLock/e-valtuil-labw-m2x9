@@ -40,6 +40,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 
 # File parsing
 epub = "2"
+zip = { version = "3", default-features = false }
 html2text = "0.14"
 scraper = "0.22"
 
