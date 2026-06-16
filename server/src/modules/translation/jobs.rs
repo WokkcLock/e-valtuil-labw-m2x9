@@ -364,7 +364,7 @@ async fn execute_prefetch_chapters(
                 Ok(results) => {
                     // Compute glossary version once per chapter
                     let glossary_version =
-                        compute_glossary_version(db, &job.user_id, &job.novel_id).await;
+                        compute_glossary_version(db, &job.novel_id).await;
 
                     // Write cache for section results
                     for sec in &sections {
@@ -545,7 +545,7 @@ async fn execute_retranslate_sections(
             Ok(results) => {
                 // 5a. Compute glossary version once
                 let glossary_version =
-                    compute_glossary_version(db, &job.user_id, &job.novel_id).await;
+                    compute_glossary_version(db, &job.novel_id).await;
 
                 // 5b. Write cache for each section result & publish events
                 for sec in &sections {

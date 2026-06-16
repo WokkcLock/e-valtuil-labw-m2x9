@@ -8,6 +8,7 @@ use crate::entities;
 use crate::entities::chapter_sections as OrmSection;
 use crate::entities::chapters as OrmChapter;
 use crate::entities::translation_jobs as OrmTranslationJob;
+use crate::entities::glossary_entries as OrmGlossaryEntry;
 use crate::modules::translation::llm_client::LlmClient;
 use anyhow::Result;
 use sea_orm::sea_query::Expr;
@@ -165,8 +166,7 @@ impl BootStrapNode {
 
         let (job_id, mut checkpoint) = self.init_checkpoint(novel_id).await?;
 
-        let mut agent =
-            BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
+        let mut agent = BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
         tracing::debug!(
@@ -184,9 +184,7 @@ impl BootStrapNode {
                 skip_to = None;
             }
 
-            let segments = self
-                .get_segments(&chapter_id, segment_size)
-                .await?;
+            let segments = self.get_segments(&chapter_id, segment_size).await?;
             if segments.is_empty() {
                 continue;
             }
@@ -232,7 +230,7 @@ impl BootStrapNode {
         // 全部完成：清空进度锚点，标记 job 为 done
         checkpoint.current_chapter_id = None;
         self.save_checkpoint(&job_id, &checkpoint).await?;
-        self.finish_bootstrap(&job_id).await?;
+        self.finish_bootstrap(job_id, checkpoint).await?;
         tracing::info!(novel_id, "bootstrap: complete");
         Ok(())
     }
@@ -284,7 +282,7 @@ impl BootStrapNode {
     }
 
     /// bootstrap 完成，将 job 状态改为 running，准备进入正式翻译
-    async fn finish_bootstrap(&self, job_id: &str) -> Result<()> {
+    async fn finish_bootstrap(&self, job_id: String, checkpoint: CheckpointState) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         OrmTranslationJob::Entity::update_many()
             .col_expr(
@@ -296,16 +294,47 @@ impl BootStrapNode {
             .exec(&self.db)
             .await?;
 
+        let analysis_state = checkpoint.analysis;
+
+        let bootstrap_glossary = format!(
+            "原始语言: {}, 文风翻译提示: {}",
+            analysis_state.source_language, analysis_state.style_notes
+        );
+
+        if !analysis_state.characters.is_empty() {
+            // 角色表
+            let mut character_glossary = String::from("[已知角色信息]\n");
+            let mut idx = 1;
+            for entry in analysis_state.characters.iter() {
+                let aliases_str: String =
+                    serde_json::to_string_pretty(&entry.aliases).unwrap_or_default();
+                let entry_glossary = format!(
+                    "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}\n与名字等效的称呼:\n{}\n\n\n",
+                    idx,
+                    entry.name,
+                    entry.role,
+                    entry.traits,
+                    aliases_str // 注意这里单独传变量，代码更清晰
+                );
+                character_glossary.push_str(&entry_glossary);
+                idx += 1;
+            }
+
+            // 将角色相关的glossary插入表
+
+            // let active_model = OrmGlossaryEntry::ActiveModel {
+            //     user_id: Set()
+            // }
+             
+            // OrmGlossaryEntry::Entity::insert(model)
+        }
+
         // todo: 插入glossary表
         Ok(())
     }
 
     /// 将 CheckpointState 序列化后写入 translation_jobs.checkpoint_json
-    async fn save_checkpoint(
-        &self,
-        job_id: &str,
-        state: &CheckpointState,
-    ) -> Result<()> {
+    async fn save_checkpoint(&self, job_id: &str, state: &CheckpointState) -> Result<()> {
         let json = serde_json::to_string(state)?;
         let now = chrono::Utc::now().timestamp();
         entities::translation_jobs::Entity::update_many()

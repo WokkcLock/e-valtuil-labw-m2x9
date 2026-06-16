@@ -106,7 +106,7 @@ impl DefaultTranslationAgent {
         target_lang: &str,
     ) -> AppResult<String> {
         let glossary_text =
-            crate::modules::translation::service::build_glossary_text(&self.db, &self.user_id, &self.novel_id, false).await?;
+            crate::modules::translation::service::build_glossary_text(&self.db, &self.novel_id, false).await?;
         let context_before = self.build_context_for_section(section_id).await?;
         let system_prompt = crate::modules::translation::service::build_system_prompt(source_lang, target_lang);
 

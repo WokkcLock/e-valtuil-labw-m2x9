@@ -89,7 +89,6 @@ impl From<entities::translation_jobs::Model> for TranslationJob {
 #[derive(Debug, Clone, Serialize)]
 pub struct GlossaryEntry {
     pub id: String,
-    pub user_id: String,
     pub scope_type: String,
     pub scope_id: Option<String>,
     pub source_term: Option<String>,
@@ -109,7 +108,6 @@ impl From<entities::glossary_entries::Model> for GlossaryEntry {
     fn from(m: entities::glossary_entries::Model) -> Self {
         Self {
             id: m.id,
-            user_id: m.user_id,
             scope_type: m.scope_type,
             scope_id: m.scope_id,
             source_term: m.source_term,

@@ -30,12 +30,10 @@ Rules:
 
 pub async fn build_glossary_text(
     db: &DatabaseConnection,
-    user_id: &str,
     novel_id: &str,
     premium_mode: bool,
 ) -> AppResult<String> {
     let mut query = entities::glossary_entries::Entity::find()
-        .filter(entities::glossary_entries::Column::UserId.eq(user_id))
         .filter(
             Condition::any()
                 .add(entities::glossary_entries::Column::ScopeType.eq("global"))
@@ -215,8 +213,8 @@ impl<'a> TranslationService<'a> {
             "translating section",
         );
 
-        let glossary_version = compute_glossary_version(self.db, user_id, &section.novel_id).await;
-        let glossary_text = build_glossary_text(self.db, user_id, &section.novel_id, false).await?;
+        let glossary_version = compute_glossary_version(self.db, &section.novel_id).await;
+        let glossary_text = build_glossary_text(self.db, &section.novel_id, false).await?;
         let context_before = build_context_before_for_section(self.db, section).await?;
 
         tracing::debug!(
@@ -310,11 +308,9 @@ pub fn compute_source_hash(text: &str) -> String {
 
 pub async fn compute_glossary_version(
     db: &DatabaseConnection,
-    user_id: &str,
     novel_id: &str,
 ) -> i64 {
     let entries = entities::glossary_entries::Entity::find()
-        .filter(entities::glossary_entries::Column::UserId.eq(user_id))
         .filter(
             Condition::any()
                 .add(entities::glossary_entries::Column::ScopeType.eq("global"))

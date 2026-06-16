@@ -28,8 +28,7 @@ pub async fn list_glossary(
 ) -> AppResult<Response> {
     let novel_id = params.get("novel_id");
 
-    let mut query = entities::glossary_entries::Entity::find()
-        .filter(entities::glossary_entries::Column::UserId.eq(&auth_user.user.id));
+    let mut query = entities::glossary_entries::Entity::find();
 
     if let Some(nid) = novel_id {
         query = query.filter(
@@ -66,7 +65,6 @@ pub async fn create_glossary(
 
     let active_model = entities::glossary_entries::ActiveModel {
         id: Set(id.clone()),
-        user_id: Set(auth_user.user.id.clone()),
         scope_type: Set(scope_type),
         scope_id: Set(req.scope_id.clone()),
         source_term: Set(req.source_term.clone()),
@@ -100,7 +98,6 @@ pub async fn update_glossary(
 ) -> AppResult<Response> {
     let existing = entities::glossary_entries::Entity::find()
         .filter(entities::glossary_entries::Column::Id.eq(&entry_id))
-        .filter(entities::glossary_entries::Column::UserId.eq(&auth_user.user.id))
         .one(&state.db)
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("glossary_entry_not_found".into()))?;
@@ -147,7 +144,6 @@ pub async fn delete_glossary(
 ) -> AppResult<Response> {
     let _existing = entities::glossary_entries::Entity::find()
         .filter(entities::glossary_entries::Column::Id.eq(&entry_id))
-        .filter(entities::glossary_entries::Column::UserId.eq(&auth_user.user.id))
         .one(&state.db)
         .await?
         .ok_or_else(|| crate::error::AppError::NotFound("glossary_entry_not_found".into()))?;
@@ -611,7 +607,7 @@ pub async fn stale_sections(
         .ok_or_else(|| crate::error::AppError::BadRequest("novel_id required".into()))?;
 
     let current_version =
-        super::service::compute_glossary_version(&state.db, &auth_user.user.id, novel_id).await;
+        super::service::compute_glossary_version(&state.db, novel_id).await;
 
     let segments = entities::translation_results::Entity::find()
         .filter(entities::translation_results::Column::UserId.eq(&auth_user.user.id))
