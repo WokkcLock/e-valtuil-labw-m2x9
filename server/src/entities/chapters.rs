@@ -17,6 +17,12 @@ pub struct Model {
     pub translated_title: Option<String>,
     /// 章节摘要，由 BootstrapAgent 一次性产出
     pub summary: Option<String>,
+    /// 整章译文（章节级持久化）
+    pub translation_text: String,
+    /// 章节级翻译状态，取值见 `contants::chapter_status`：
+    /// no_translate / premium_translate_running / premium_translate_done
+    /// / flex_translate_running / flex_translate_done
+    pub translation_status: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

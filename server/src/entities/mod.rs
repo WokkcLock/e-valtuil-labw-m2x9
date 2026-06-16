@@ -11,5 +11,4 @@ pub mod reading_progress;
 pub mod series;
 pub mod sessions;
 pub mod translation_jobs;
-pub mod translation_results;
 pub mod users;

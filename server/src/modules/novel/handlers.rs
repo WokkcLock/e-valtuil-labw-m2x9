@@ -8,6 +8,7 @@ use sea_orm::{
 use serde::Deserialize;
 
 use crate::audit::{AuditEntry, log_audit};
+use crate::contants::{chapter_section_status, chapter_status};
 use crate::entities;
 use crate::error::{ApiResponse, AppError, AppResult};
 use crate::modules::auth::middleware::AuthUser;
@@ -146,6 +147,8 @@ pub async fn upload_novel(
             is_prefetch: Set(false),
             translated_title: Set(None),
             summary: Set(None),
+            translation_text: Set(String::new()),
+            translation_status: Set(chapter_status::NO_TRANSLATE.into()),
         };
         ch.insert(&state.db).await?;
     }
@@ -168,6 +171,8 @@ pub async fn upload_novel(
                 source_text: Set(split.source_text),
                 source_text_scalar_count: Set(split_scalar_count),
                 status: Set("active".to_string()),
+                translation_text: Set(String::new()),
+                translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),
                 created_at: Set(now),
             };
             section.insert(&state.db).await?;
@@ -317,12 +322,6 @@ pub async fn delete_novel(
 
     // Business-layer cascade: delete all dependent records before the novel itself.
 
-    // Delete translation_results by novel_id
-    entities::translation_results::Entity::delete_many()
-        .filter(entities::translation_results::Column::NovelId.eq(&novel_id))
-        .exec(&state.db)
-        .await?;
-
     // Delete translation_jobs by novel_id
     entities::translation_jobs::Entity::delete_many()
         .filter(entities::translation_jobs::Column::NovelId.eq(&novel_id))
@@ -368,12 +367,6 @@ pub async fn delete_novel(
     entities::reading_progress::Entity::delete_many()
         .filter(entities::reading_progress::Column::NovelId.eq(&novel_id))
         .exec(&state.db)
-        .await?;
-
-    // Invalidate translation cache for this novel
-    state
-        .translation_cache
-        .invalidate_by_novel(&novel_id)
         .await?;
 
     entities::novels::Entity::delete_by_id(&novel_id)

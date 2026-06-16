@@ -14,6 +14,11 @@ pub struct Model {
     pub source_text: String,
     pub source_text_scalar_count: i64,
     pub status: String,
+    /// section 级译文（premium pipeline 内部状态，最终不直接对外）
+    pub translation_text: String,
+    /// section 级翻译状态，取值见 `contants::chapter_section_status`：
+    /// no_translate / tranlate_running / translate_done
+    pub translation_status: String,
     pub created_at: i64,
 }
 

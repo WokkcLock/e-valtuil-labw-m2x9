@@ -81,26 +81,8 @@ fn main() {
 
         let state = AppState::new(db, cfg.clone());
 
-        // Spawn translation worker
-        {
-            let worker_db = state.db.clone();
-            let worker_cache = (*state.translation_cache).clone();
-            let worker_config = (*state.config).clone();
-            let worker_llm = state.llm.clone();
-            let worker_cancel = state.cancel_token.clone();
-            let worker_event_bus = state.event_bus.clone();
-            tokio::spawn(async move {
-                crate::modules::translation::jobs::run_worker(
-                    worker_db,
-                    worker_cache,
-                    worker_config,
-                    worker_llm,
-                    worker_cancel,
-                    worker_event_bus,
-                )
-                .await;
-            });
-        }
+        // TODO: premium 模式不再使用统一的 fast worker；
+        // 待 premium pipeline 接入主流程后，在此 spawn premium worker。
 
         // Build router
         let router = elab_server::app::build_router(state.clone());

@@ -216,14 +216,15 @@ impl BootStrapAgent {
         let mut last_bad: Option<String> = None;
         let mut last_err: Option<String> = None;
 
-        for attempt in 0..MAX_RETRIES {
+        let mut attempt_count = 0;
+        while attempt_count < MAX_RETRIES {
             if let (Some(bad), Some(err)) = (&last_bad, &last_err) {
                 extra.push(LlmMessage::assistant(bad.clone()));
                 extra.push(LlmMessage::user(format!(
                     "Your response failed JSON validation: {err}\n\
                      Output ONLY valid JSON matching the schema. No markdown, no commentary.",
                 )));
-                tracing::debug!(chapter_idx, segment_idx, attempt, "bootstrap: retrying section");
+                tracing::debug!(chapter_idx, segment_idx, attempt_count, "bootstrap: retrying section");
             }
 
             // 只在调用时组装完整 messages，不存储
@@ -235,7 +236,7 @@ impl BootStrapAgent {
             tracing::debug!(
                 chapter_idx,
                 segment_idx,
-                attempt,
+                attempt_count,
                 response_chars = raw.chars().count(),
                 "bootstrap: LLM response received"
             );
@@ -253,11 +254,12 @@ impl BootStrapAgent {
                     return Ok(());
                 }
                 Err(e) => {
-                    tracing::warn!(chapter_idx, segment_idx, attempt, error = %e, "bootstrap: JSON parse failed");
+                    tracing::warn!(chapter_idx, segment_idx, attempt_count, error = %e, "bootstrap: JSON parse failed");
                     last_bad = Some(raw);
                     last_err = Some(e.to_string());
                 }
             }
+            attempt_count += 1;
         }
 
         anyhow::bail!(

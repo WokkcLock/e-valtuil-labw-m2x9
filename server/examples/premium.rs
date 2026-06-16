@@ -14,6 +14,7 @@ use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConne
 use uuid::Uuid;
 
 use elab_server::config::Config;
+use elab_server::contants::{chapter_section_status, chapter_status};
 use elab_server::db;
 use elab_server::entities;
 use elab_server::modules::novel::parser;
@@ -38,7 +39,7 @@ async fn main() -> Result<()> {
     // let novel_id = import_epub(&db, epub_path).await?;
     // println!("novel_id: {}", novel_id);
 
-    let novel_id = "n_test_019ece77-fe6c-7680-9e87-3e82b6c8edb0";
+    let novel_id = "n_test_019ed167-afb1-7f12-aa16-70446e5f509f";
 
     let (config, db, llm_client) = init_dep_mid().await?;
 
@@ -144,6 +145,8 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
             is_prefetch: Set(false),
             translated_title: Set(None),
             summary: Set(None),
+            translation_text: Set(String::new()),
+            translation_status: Set(chapter_status::NO_TRANSLATE.into()),
         }
         .insert(db)
         .await?;
@@ -169,6 +172,8 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
                 source_text: Set(split.source_text),
                 source_text_scalar_count: Set(scalar_count),
                 status: Set("active".into()),
+                translation_text: Set(String::new()),
+                translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),
                 created_at: Set(now),
             }
             .insert(db)
@@ -184,7 +189,6 @@ async fn clear_all_data(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
     let tables = [
         "glossary_proposals",
         "glossary_entries",
-        "translation_results",
         "translation_jobs",
         "chapter_sections",
         "chapters",

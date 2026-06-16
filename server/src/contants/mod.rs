@@ -1,3 +1,18 @@
+pub mod chapter_status {
+    pub const NO_TRANSLATE: &str = "no_translate";
+    pub const PREMIUM_TRANSLATE_RUNNING: &str = "premium_translate_running";
+    pub const PREMIUM_TRANSLATE_DONE: &str = "premium_translate_done";
+    pub const FLEX_TRANSLATE_RUNNING: &str = "flex_translate_running";
+    pub const FLEX_TRANSLATE_DONE: &str = "flex_translate_done";
+}
+
+pub mod chapter_section_status {
+    pub const NO_TRANSLATE: &str = "no_translate";
+    pub const TRANSLATE_RUNNING: &str = "tranlate_running";
+    pub const TRANSLATE_DONE: &str = "translate_done";
+}
+
+
 pub mod premium_job_status {
     pub const BOOTSRAP: &str = "bootstrap";
     pub const RUNNING: &str = "running";
@@ -41,3 +56,5 @@ pub mod glossary_default_priority {
     pub const MANUAL: i64 = 9999;
 
 }
+
+

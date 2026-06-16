@@ -4,6 +4,7 @@ use std::mem;
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::contants::chapter_status;
 use crate::contants::glossary_default_priority;
 use crate::contants::glossary_origin;
 use crate::contants::glossary_scope_type;
@@ -173,6 +174,17 @@ impl BootStrapNode {
         let segment_size = self.llm_client.segment_size;
         tracing::debug!(novel_id, segment_size, "bootstrap: start");
 
+        // 更新chapter状态 为 premuim_running
+
+        OrmChapter::Entity::update_many()
+            .col_expr(
+                OrmChapter::Column::TranslationStatus,
+                chapter_status::PREMIUM_TRANSLATE_RUNNING.into(),
+            )
+            .filter(OrmChapter::Column::NovelId.eq(novel_id))
+            .exec(&self.db)
+            .await?;
+
         let (job_id, mut checkpoint) = self.init_checkpoint(novel_id).await?;
 
         let mut agent = BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
@@ -297,7 +309,10 @@ impl BootStrapNode {
         checkpoint: CheckpointState,
         novel_id: &str,
     ) -> Result<()> {
-        debug!("finish_boorstrap debug, analysis_state {}", serde_json::to_string_pretty(&checkpoint)?);
+        debug!(
+            "finish_boorstrap debug, analysis_state {}",
+            serde_json::to_string_pretty(&checkpoint)?
+        );
         let now = chrono::Utc::now().timestamp();
         OrmTranslationJob::Entity::update_many()
             .col_expr(
@@ -318,7 +333,6 @@ impl BootStrapNode {
             "原始语言: {}, 文风翻译提示: {}",
             analysis_state.source_language, analysis_state.style_notes
         );
-
 
         let insert_model = OrmGlossaryEntry::ActiveModel {
             id: Set(new_glossary_entry_id()),
@@ -347,13 +361,11 @@ impl BootStrapNode {
             for entry in analysis_state.characters.iter_mut() {
                 let mut entry_glossary = format!(
                     "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}",
-                    idx,
-                    entry.name,
-                    entry.role,
-                    entry.traits
+                    idx, entry.name, entry.role, entry.traits
                 );
 
-                let alias_list: Vec<String> = mem::replace(&mut entry.aliases, Vec::with_capacity(0));
+                let alias_list: Vec<String> =
+                    mem::replace(&mut entry.aliases, Vec::with_capacity(0));
                 if !alias_list.is_empty() {
                     let aliases_str = alias_list.join(", ");
                     entry_glossary.push_str(&format!("\n与名字等效的称呼:{}", aliases_str));
