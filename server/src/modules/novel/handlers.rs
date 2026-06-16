@@ -6,7 +6,6 @@ use sea_orm::{
     QueryOrder, QuerySelect,
 };
 use serde::Deserialize;
-use uuid::Uuid;
 
 use crate::audit::{AuditEntry, log_audit};
 use crate::entities;
@@ -87,7 +86,7 @@ pub async fn upload_novel(
     // 解析小说内容（标题、作者、章节、封面）
     let parse_result = parser::parse_novel(&storage_path, &extension).await?;
 
-    let novel_id = format!("n_{}", Uuid::now_v7());
+    let novel_id = crate::utils::uuid::new_novel_id();
     let now = chrono::Utc::now().timestamp();
     let safe_filename = storage::sanitize_filename(&filename);
 
@@ -124,7 +123,7 @@ pub async fn upload_novel(
     // 逐章写入 chapters 表，同时计算原文哈希用于变更检测
     let mut chapter_ids: Vec<String> = Vec::new();
     for (i, chapter) in parse_result.chapters.iter().enumerate() {
-        let chapter_id = format!("ch_{}", Uuid::now_v7());
+        let chapter_id = crate::utils::uuid::new_chapter_id();
         chapter_ids.push(chapter_id.clone());
         let source_text_hash = {
             use sha2::{Digest, Sha256};
@@ -160,7 +159,7 @@ pub async fn upload_novel(
         for (j, split) in splits.into_iter().enumerate() {
             let split_scalar_count = split.source_text.chars().count() as i64;
             let section = entities::chapter_sections::ActiveModel {
-                id: Set(format!("s_{}", Uuid::now_v7())),
+                id: Set(crate::utils::uuid::new_section_id()),
                 chapter_id: Set(chapter_id.clone()),
                 novel_id: Set(novel_id.clone()),
                 section_idx: Set(j as i64),
@@ -179,7 +178,7 @@ pub async fn upload_novel(
     if !chapter_ids.is_empty() {
         let first_chapter_id = chapter_ids[0].clone();
         let target_ids = vec![first_chapter_id.clone()];
-        let job_id = format!("tj_{}", Uuid::now_v7());
+        let job_id = crate::utils::uuid::new_translation_job_id();
         let job = entities::translation_jobs::ActiveModel {
             id: Set(job_id),
             user_id: Set(auth_user.user.id.clone()),
@@ -500,7 +499,7 @@ pub async fn create_folder(
         return Err(AppError::BadRequest("invalid folder name".into()));
     }
 
-    let id = format!("f_{}", Uuid::now_v7());
+    let id = crate::utils::uuid::new_folder_id();
     let now = chrono::Utc::now().timestamp();
 
     let folder = entities::folders::ActiveModel {

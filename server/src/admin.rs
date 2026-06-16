@@ -1,7 +1,6 @@
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
 };
-use uuid::Uuid;
 
 use crate::entities;
 use crate::modules::auth::models::{hash_password, verify_password};
@@ -24,7 +23,7 @@ pub async fn admin_create_user(
     }
 
     let password_hash = hash_password(password).map_err(|e| format!("Hash error: {}", e))?;
-    let user_id = format!("u_{}", Uuid::now_v7());
+    let user_id = crate::utils::uuid::new_user_id();
     let now = chrono::Utc::now().timestamp();
 
     let user = entities::users::ActiveModel {

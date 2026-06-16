@@ -5,7 +5,6 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect,
 };
-use uuid::Uuid;
 
 use crate::entities;
 use crate::error::{ApiResponse, AppError, AppResult};
@@ -125,7 +124,7 @@ pub async fn update_progress(
     let now = chrono::Utc::now().timestamp();
 
     let progress = entities::reading_progress::ActiveModel {
-        id: Set(format!("rp_{}", Uuid::now_v7())),
+        id: Set(crate::utils::uuid::new_reading_progress_id()),
         user_id: Set(auth_user.user.id.clone()),
         novel_id: Set(novel_id.clone()),
         chapter_idx: Set(req.section_idx),
@@ -261,7 +260,7 @@ async fn trigger_prefetch(
     // 5. 创建 prefetch job
     let now = chrono::Utc::now().timestamp();
     let job = entities::translation_jobs::ActiveModel {
-        id: Set(format!("tj_{}", Uuid::new_v4())),
+        id: Set(crate::utils::uuid::new_translation_job_id()),
         user_id: Set(user_id.to_string()),
         novel_id: Set(novel_id.to_string()),
         status: Set("queued".to_string()),

@@ -2,7 +2,6 @@ use axum::http::HeaderMap;
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::response::Response;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
-use uuid::Uuid;
 
 use super::models::Session;
 use crate::entities;
@@ -14,7 +13,7 @@ pub async fn create_session(
     user_id: &str,
     ttl_seconds: i64,
 ) -> Result<Session, sea_orm::DbErr> {
-    let id = format!("sess_{}", Uuid::now_v7());
+    let id = crate::utils::uuid::new_session_id();
     let now = chrono::Utc::now().timestamp();
     let expires_at = now + ttl_seconds;
 

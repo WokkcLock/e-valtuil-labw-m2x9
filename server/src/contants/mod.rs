@@ -1,1 +1,43 @@
-pub mod job_status;
+pub mod premium_job_status {
+    pub const BOOTSRAP: &str = "bootstrap";
+    pub const RUNNING: &str = "running";
+    pub const DONE: &str = "done";
+}
+
+pub mod glossary_scope_type {
+    pub const GLOBAL: &str = "global";
+    pub const NOVEL: &str = "novel";
+    pub const SERIES: &str = "series";
+    pub const CHAPTER: &str = "chapter";
+}
+
+pub mod glossary_term_type {
+    pub const PERSON: &str = "person";
+    pub const PLACE: &str = "place";
+    pub const TERM: &str = "term";
+    pub const STYLE: &str = "style";
+    pub const ALIAS: &str = "alias";
+
+}
+
+pub mod glossary_status {
+    pub const FROZEN: &str = "frozen";
+    pub const APPROVED: &str = "aprroved";
+    pub const REJECTED: &str = "rejected";
+    pub const SUPERSEDED: &str = "superseded";
+}
+
+pub mod glossary_origin {
+    pub const USER: &str = "user";
+    pub const BOOTSTRAP_AGENT: &str = "bootstrap_agent";
+    pub const REVIEW_AGENT: &str = "review_agent";
+    pub const MANUAL: &str = "manual";
+}
+
+pub mod glossary_default_priority {
+    pub const USER: i64 = 999999;
+    pub const BOOTSTRAP_AGENT: i64 = 5599;
+    pub const REVIEW_AGENT: i64 = 1000;
+    pub const MANUAL: i64 = 9999;
+
+}

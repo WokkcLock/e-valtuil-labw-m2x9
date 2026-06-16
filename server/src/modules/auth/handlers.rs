@@ -5,7 +5,6 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter,
     QueryOrder, QuerySelect,
 };
-use uuid::Uuid;
 
 use crate::audit::{AuditEntry, log_audit};
 use crate::entities;
@@ -58,7 +57,7 @@ pub async fn register_send_code(
 
     let code = generate_verification_code();
     let code_hash = hash_verification_code(&code);
-    let id = format!("evc_{}", Uuid::now_v7());
+    let id = crate::utils::uuid::new_email_verification_code_id();
 
     let active = entities::email_verification_codes::ActiveModel {
         id: Set(id),
@@ -150,7 +149,7 @@ pub async fn register(
     }
 
     let password_hash = hash_password(&req.password)?;
-    let user_id = format!("u_{}", Uuid::now_v7());
+    let user_id = crate::utils::uuid::new_user_id();
 
     let user_active = entities::users::ActiveModel {
         id: Set(user_id.clone()),

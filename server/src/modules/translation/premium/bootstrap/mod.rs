@@ -1,16 +1,24 @@
 mod bootstrap_agent;
 
+use std::mem;
 use std::sync::Arc;
 
 use crate::config::Config;
-use crate::contants::job_status::premium_job_status;
+use crate::contants::glossary_default_priority;
+use crate::contants::glossary_origin;
+use crate::contants::glossary_scope_type;
+use crate::contants::glossary_status;
+use crate::contants::glossary_term_type;
+use crate::contants::premium_job_status;
 use crate::entities;
 use crate::entities::chapter_sections as OrmSection;
 use crate::entities::chapters as OrmChapter;
-use crate::entities::translation_jobs as OrmTranslationJob;
 use crate::entities::glossary_entries as OrmGlossaryEntry;
+use crate::entities::translation_jobs as OrmTranslationJob;
 use crate::modules::translation::llm_client::LlmClient;
+use crate::utils::uuid::new_glossary_entry_id;
 use anyhow::Result;
+use sea_orm::ActiveValue::NotSet;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
@@ -18,6 +26,7 @@ use sea_orm::{
 };
 
 pub use bootstrap_agent::{BootStrapAgent, BootstrapAnalysis, ChapterSegment, CheckpointState};
+use tracing::debug;
 
 pub struct BootStrapNode {
     db: DatabaseConnection,
@@ -230,7 +239,7 @@ impl BootStrapNode {
         // 全部完成：清空进度锚点，标记 job 为 done
         checkpoint.current_chapter_id = None;
         self.save_checkpoint(&job_id, &checkpoint).await?;
-        self.finish_bootstrap(job_id, checkpoint).await?;
+        self.finish_bootstrap(job_id, checkpoint, novel_id).await?;
         tracing::info!(novel_id, "bootstrap: complete");
         Ok(())
     }
@@ -256,7 +265,7 @@ impl BootStrapNode {
                 Ok((job.id, cp))
             }
             None => {
-                let job_id = uuid::Uuid::new_v4().to_string();
+                let job_id = crate::utils::uuid::new_translation_job_id();
                 let now = chrono::Utc::now().timestamp();
                 let new_job = OrmTranslationJob::ActiveModel {
                     id: Set(job_id.clone()),
@@ -282,7 +291,13 @@ impl BootStrapNode {
     }
 
     /// bootstrap 完成，将 job 状态改为 running，准备进入正式翻译
-    async fn finish_bootstrap(&self, job_id: String, checkpoint: CheckpointState) -> Result<()> {
+    async fn finish_bootstrap(
+        &self,
+        job_id: String,
+        checkpoint: CheckpointState,
+        novel_id: &str,
+    ) -> Result<()> {
+        debug!("finish_boorstrap debug, analysis_state {}", serde_json::to_string_pretty(&checkpoint)?);
         let now = chrono::Utc::now().timestamp();
         OrmTranslationJob::Entity::update_many()
             .col_expr(
@@ -294,42 +309,81 @@ impl BootStrapNode {
             .exec(&self.db)
             .await?;
 
-        let analysis_state = checkpoint.analysis;
+        let mut analysis_state = checkpoint.analysis;
 
-        let bootstrap_glossary = format!(
+        let now_ts = chrono::Utc::now().timestamp();
+
+        // 1. 插入文风 glossary 和 基础语言 glossary
+        let base_glossary = format!(
             "原始语言: {}, 文风翻译提示: {}",
             analysis_state.source_language, analysis_state.style_notes
         );
 
+
+        let insert_model = OrmGlossaryEntry::ActiveModel {
+            id: Set(new_glossary_entry_id()),
+            scope_type: Set(glossary_scope_type::NOVEL.into()),
+            scope_id: Set(Some(novel_id.into())),
+            source_term: NotSet,
+            target_term: NotSet,
+            term_type: Set(glossary_term_type::PERSON.into()),
+            prompt_hint: Set(Some(base_glossary)),
+            description: NotSet,
+            status: Set(glossary_status::FROZEN.into()),
+            origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
+            priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
+            note: NotSet,
+            created_at: Set(now_ts),
+            updated_at: Set(now_ts),
+        };
+
+        insert_model.insert(&self.db).await?;
+
+        // 2.插入角色glossary 信息
         if !analysis_state.characters.is_empty() {
-            // 角色表
+            // 1.获取所有角色信息
             let mut character_glossary = String::from("[已知角色信息]\n");
             let mut idx = 1;
-            for entry in analysis_state.characters.iter() {
-                let aliases_str: String =
-                    serde_json::to_string_pretty(&entry.aliases).unwrap_or_default();
-                let entry_glossary = format!(
-                    "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}\n与名字等效的称呼:\n{}\n\n\n",
+            for entry in analysis_state.characters.iter_mut() {
+                let mut entry_glossary = format!(
+                    "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}",
                     idx,
                     entry.name,
                     entry.role,
-                    entry.traits,
-                    aliases_str // 注意这里单独传变量，代码更清晰
+                    entry.traits
                 );
+
+                let alias_list: Vec<String> = mem::replace(&mut entry.aliases, Vec::with_capacity(0));
+                if !alias_list.is_empty() {
+                    let aliases_str = alias_list.join(", ");
+                    entry_glossary.push_str(&format!("\n与名字等效的称呼:{}", aliases_str));
+                }
+                entry_glossary.push_str("\n\n");
                 character_glossary.push_str(&entry_glossary);
                 idx += 1;
             }
 
-            // 将角色相关的glossary插入表
+            // 2. 将角色相关的glossary插入表
+            let insert_model = OrmGlossaryEntry::ActiveModel {
+                id: Set(new_glossary_entry_id()),
+                scope_type: Set(glossary_scope_type::NOVEL.into()),
+                scope_id: Set(Some(novel_id.into())),
+                source_term: NotSet,
+                target_term: NotSet,
+                term_type: Set(glossary_term_type::PERSON.into()),
+                prompt_hint: Set(Some(character_glossary)),
+                description: NotSet,
+                status: Set(glossary_status::FROZEN.into()),
+                origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
+                priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
+                note: NotSet,
+                created_at: Set(now_ts),
+                updated_at: Set(now_ts),
+            };
 
-            // let active_model = OrmGlossaryEntry::ActiveModel {
-            //     user_id: Set()
-            // }
-             
-            // OrmGlossaryEntry::Entity::insert(model)
+            insert_model.insert(&self.db).await?;
         }
 
-        // todo: 插入glossary表
         Ok(())
     }
 

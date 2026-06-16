@@ -64,7 +64,7 @@ impl TranslationCache {
 
         let now = chrono::Utc::now().timestamp();
         let segment = entities::translation_results::ActiveModel {
-            id: Set(format!("ts_{}", uuid::Uuid::now_v7())),
+            id: Set(crate::utils::uuid::new_translation_result_id()),
             user_id: Set(user_id.to_string()),
             section_id: Set(key.section_id.clone()),
             novel_id: Set(novel_id.to_string()),

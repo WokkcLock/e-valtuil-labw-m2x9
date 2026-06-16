@@ -58,7 +58,7 @@ pub async fn create_glossary(
     auth_user: AuthUser,
     axum::Json(req): axum::Json<CreateGlossaryRequest>,
 ) -> AppResult<Response> {
-    let id = format!("ge_{}", uuid::Uuid::now_v7());
+    let id = crate::utils::uuid::new_glossary_entry_id();
     let now = chrono::Utc::now().timestamp();
     let scope_type = req.scope_type.unwrap_or_else(|| "novel".to_string());
     let term_type = req.term_type.unwrap_or_else(|| "term".to_string());
@@ -200,7 +200,7 @@ pub async fn prefetch_translate(
         .await?;
 
     // 创建 prefetch job
-    let id = format!("tj_{}", uuid::Uuid::now_v7());
+    let id = crate::utils::uuid::new_translation_job_id();
     let now = chrono::Utc::now().timestamp();
 
     let active_model = entities::translation_jobs::ActiveModel {
@@ -373,7 +373,7 @@ async fn create_retranslate_job(
     section_ids: &[String],
 ) -> AppResult<String> {
     let now = chrono::Utc::now().timestamp();
-    let job_id = format!("tj_{}", uuid::Uuid::now_v7());
+    let job_id = crate::utils::uuid::new_translation_job_id();
 
     let job = entities::translation_jobs::ActiveModel {
         id: Set(job_id.clone()),
