@@ -3,10 +3,12 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{config::Config, modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest}};
+use crate::{
+    config::Config,
+    modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest},
+};
 
 const MAX_RETRIES: usize = 5;
-
 
 fn build_system_prompt(target_language: &str) -> String {
     let schema = schemars::schema_for!(BootstrapState);
@@ -34,7 +36,7 @@ Rules:
 - Extract only what the text evidences. Do not fabricate.
 - Keep characters ≤ 20 entries, terminology ≤ 30 entries.
 - Be concise. This JSON will be injected as translation context; every token counts."#,
-        target_lang = target_language, 
+        target_lang = target_language,
         schema = schema_json
     )
 }
@@ -177,16 +179,13 @@ fn gen_user_text(state: &BootstrapState, segement_text: &str) -> anyhow::Result<
 
 pub struct BootStrapAgent {
     llm_client: Arc<LlmClient>,
-    config: Arc<Config>
+    config: Arc<Config>,
 }
 
 impl BootStrapAgent {
     /// 从已有的 BootstrapState 恢复（断点续传）
     pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
-        Self {
-            llm_client,
-            config,
-        }
+        Self { llm_client, config }
     }
 
     pub async fn run_segment(
@@ -207,30 +206,33 @@ impl BootStrapAgent {
         // 稳定前缀：system 固定 → KV cache 命中
         // state_json 在单 section retry 期间不变 → 也命中
         let system_prompt = build_system_prompt(&self.config.translation_target_language);
-        let base = [
+        let mut llm_history = vec![
             LlmMessage::system(system_prompt),
             LlmMessage::user(user_content),
         ];
 
-        let mut extra: Vec<LlmMessage> = Vec::new();
-        let mut last_bad: Option<String> = None;
+        let mut last_bad_json: Option<String> = None;
         let mut last_err: Option<String> = None;
 
         let mut attempt_count = 0;
+        let mut err_msg_flag = false; // 判断history中有没有 err_json_str信息的flag
         while attempt_count < MAX_RETRIES {
-            if let (Some(bad), Some(err)) = (&last_bad, &last_err) {
-                extra.push(LlmMessage::assistant(bad.clone()));
-                extra.push(LlmMessage::user(format!(
-                    "Your response failed JSON validation: {err}\n\
+            if let (Some(bad_json_str), Some(err)) = (last_bad_json, last_err) {
+                llm_history.push(LlmMessage::assistant(bad_json_str));
+                llm_history.push(LlmMessage::user(format!(
+                    "Your response failed JSON validation: {}\n\
                      Output ONLY valid JSON matching the schema. No markdown, no commentary.",
+                    err
                 )));
-                tracing::debug!(chapter_idx, segment_idx, attempt_count, "bootstrap: retrying section");
+                tracing::debug!(
+                    chapter_idx,
+                    segment_idx,
+                    attempt_count,
+                    "bootstrap: retrying section"
+                );
             }
 
-            // 只在调用时组装完整 messages，不存储
-            let messages: Vec<LlmMessage> =
-                base.iter().cloned().chain(extra.iter().cloned()).collect();
-            let request = LlmRequest::new(messages);
+            let request = LlmRequest::new(&llm_history);
             let raw = self.llm_client.complete(&request).await?;
 
             tracing::debug!(
@@ -255,7 +257,14 @@ impl BootStrapAgent {
                 }
                 Err(e) => {
                     tracing::warn!(chapter_idx, segment_idx, attempt_count, error = %e, "bootstrap: JSON parse failed");
-                    last_bad = Some(raw);
+                    if err_msg_flag {
+                        // 上一次已经有bad_json，history退两个
+                        llm_history.pop();
+                        llm_history.pop();
+                    }
+                    err_msg_flag = true;
+                    // 赋值新的last_bad_json，进入下一额循环会进入llm_history
+                    last_bad_json = Some(raw);
                     last_err = Some(e.to_string());
                 }
             }

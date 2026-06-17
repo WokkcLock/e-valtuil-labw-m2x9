@@ -76,6 +76,7 @@ pub struct LlmProviderConfig {
     pub max_concurrency: Option<u32>,
 }
 
+
 #[derive(Debug, Clone)]
 pub struct LlmModelConfig {
     pub temperature: Option<f32>,

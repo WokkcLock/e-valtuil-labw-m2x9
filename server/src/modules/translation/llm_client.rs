@@ -22,26 +22,63 @@ pub struct LlmMessage {
 
 impl LlmMessage {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: MessageRole::System, content: content.into() }
+        Self {
+            role: MessageRole::System,
+            content: content.into(),
+        }
     }
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: MessageRole::User, content: content.into() }
+        Self {
+            role: MessageRole::User,
+            content: content.into(),
+        }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: MessageRole::Assistant, content: content.into() }
+        Self {
+            role: MessageRole::Assistant,
+            content: content.into(),
+        }
     }
+}
+
+pub struct LlmClientRequestConfig<'a> {
+    pub api_key: &'a str,
+    pub base_url: &'a str,
+    pub model_id: &'a str,
+    pub request_extra_param: Option<&'a serde_json::Value>,
+}
+
+impl<'a> LlmClientRequestConfig<'a> {
+    pub fn with_provider_config(model_id: &'a str, provider_config: &'a LlmProviderConfig) -> Self {
+        let mut instance = LlmClientRequestConfig {
+            api_key: &provider_config.api_key,
+            base_url: &provider_config.base_url,
+            model_id,
+            request_extra_param: None,
+        };
+
+        let model_config = provider_config.models.get(model_id);
+
+        if let Some(config) = model_config {
+            instance.request_extra_param = Some(&config.extra_params);
+        }
+        instance
+    } 
 }
 
 /// LLM 请求：message history + provider 差异参数
 #[derive(Debug, Clone)]
-pub struct LlmRequest {
-    pub messages: Vec<LlmMessage>,
-    pub extra_params: serde_json::Value,
+pub struct LlmRequest<'a> {
+    pub messages: &'a Vec<LlmMessage>,
+    pub extra_params: Option<&'a serde_json::Value>,
 }
 
-impl LlmRequest {
-    pub fn new(messages: Vec<LlmMessage>) -> Self {
-        Self { messages, extra_params: serde_json::json!({}) }
+impl<'a> LlmRequest<'a> {
+    pub fn new(messages: &'a Vec<LlmMessage>, extra_params: Option<&'a serde_json::Value>) -> Self {
+        Self {
+            messages,
+            extra_params,
+        }
     }
 }
 
@@ -89,7 +126,11 @@ impl LlmClient {
         let per_min = cfg.rate_limit_per_min?;
         let max_conc = cfg.max_concurrency.unwrap_or(per_min) as usize;
         // burst 直接用 max_concurrency，信号量已经约束了并发上限
-        Some(std::sync::Arc::new(LlmRateLimiter::new(max_conc as u32, per_min, max_conc)))
+        Some(std::sync::Arc::new(LlmRateLimiter::new(
+            max_conc as u32,
+            per_min,
+            max_conc,
+        )))
     }
 
     pub fn model(&self) -> &str {
@@ -101,7 +142,7 @@ impl LlmClient {
     }
 
     /// 发送请求到 LLM，自动处理限流和重试
-    pub async fn complete(&self, request: &LlmRequest) -> Result<String> {
+    pub async fn complete(&self, request: &LlmRequest<'_>) -> Result<String> {
         let mut attempts = 0u32;
         let mut delay = std::time::Duration::from_secs(1);
 
@@ -111,7 +152,7 @@ impl LlmClient {
                 Some(lim) => Some(lim.acquire().await),
                 None => None,
             };
-            match self.provider.complete(request.clone(), &self.model).await {
+            match self.provider.complete(request, &self.model).await {
                 Ok(text) => return Ok(text),
                 Err(e) => {
                     attempts += 1;

@@ -1,10 +1,10 @@
 pub mod openai_chat;
 pub mod openai_responses;
 
-use anyhow::Result;
-use serde::Deserialize;
 use crate::config::{LlmProviderConfig, ProviderKind};
 use crate::modules::translation::llm_client::LlmRequest;
+use anyhow::Result;
+use serde::Deserialize;
 
 /// OpenAI 兼容 API 返回的 token 用量
 #[derive(Default, Deserialize)]
@@ -40,10 +40,10 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
-    pub async fn complete(&self, request: LlmRequest, model: &str) -> Result<String> {
+    pub async fn complete(&self, request: &LlmRequest<'_>, model: &str) -> Result<String> {
         match self {
             LlmProvider::OpenAIChat(p) => p.complete(request, model).await,
-            LlmProvider::OpenAIResponses(p) => p.complete(request, model).await,
+            LlmProvider::OpenAIResponses(_) => todo!("未实现resonses接口的provider"),
         }
     }
 
@@ -56,20 +56,23 @@ impl LlmProvider {
 
     pub fn build(cfg: &LlmProviderConfig) -> Self {
         match cfg.kind {
-            ProviderKind::OpenaiChat => LlmProvider::OpenAIChat(
-                openai_chat::OpenAIChatProvider::new(
+            ProviderKind::OpenaiChat => {
+                LlmProvider::OpenAIChat(openai_chat::OpenAIChatProvider::new(
                     &cfg.api_key,
                     &cfg.base_url,
                     cfg.timeout_seconds,
-                ),
-            ),
-            ProviderKind::OpenaiResponses => LlmProvider::OpenAIResponses(
-                openai_responses::OpenAIResponsesProvider::new(
-                    &cfg.api_key,
-                    &cfg.base_url,
-                    cfg.timeout_seconds,
-                ),
-            ),
+                ))
+            }
+            ProviderKind::OpenaiResponses => {
+                //  LlmProvider::OpenAIResponses(
+                //     openai_responses::OpenAIResponsesProvider::new(
+                //         &cfg.api_key,
+                //         &cfg.base_url,
+                //         cfg.timeout_seconds,
+                //     ),
+                // )
+                todo!("暂时不实现responses provider")
+            }
         }
     }
 }

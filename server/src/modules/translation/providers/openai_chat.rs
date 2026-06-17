@@ -1,10 +1,11 @@
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::time::Duration;
 
 use super::Usage;
-use crate::modules::translation::llm_client::{LlmMessage, LlmRequest};
+use crate::{modules::translation::llm_client::{LlmMessage, LlmRequest}, utils::json_helper::json_value_merge};
 
 #[derive(Debug, Clone)]
 pub struct OpenAIChatProvider {
@@ -63,7 +64,7 @@ fn role_name(msg: &LlmMessage) -> &'static str {
 }
 
 impl OpenAIChatProvider {
-    pub async fn complete(&self, request: LlmRequest, model: &str) -> Result<String> {
+    pub async fn complete(&self, request: &LlmRequest<'_>, model: &str) -> Result<String> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
 
         let messages: Vec<ChatMessage> = request
@@ -75,11 +76,18 @@ impl OpenAIChatProvider {
             })
             .collect();
 
-        let chat_req = ChatRequest {
-            model: model.to_string(),
-            messages,
-            extra: request.extra_params,
-        };
+        // let chat_req = ChatRequest {
+        //     model: model.to_string(),
+        //     messages,
+        //     extra: request.extra_params.clone(),
+        // };
+        let chat_request_body = json!({
+            "model": model.to_string(),
+            "messages": messages,
+        });
+
+        json_value_merge(&mut chat_request_body, &request.extra_params);
+
 
         let req_body = serde_json::to_string(&chat_req).unwrap_or_default();
         tracing::debug!(
