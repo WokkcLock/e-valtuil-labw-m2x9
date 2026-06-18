@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use elab_server::modules::translation::llm_client::LlmClient;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, Statement};
+use tracing::info;
 use uuid::Uuid;
 
 use elab_server::config::Config;
@@ -27,9 +28,14 @@ const DB_PATH: &str = "tmp-dir/premium_test.db";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // 初始化日志不然看不见
+    // 初始化火焰图
+    let guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
+
+    // 初始化日志不然看不见,
+    // 这里配置了elab_server和premium(本example模块)因为上面的trace只配置了elab_server模块下的日志等级
+    // 注意假如不配置 premium 的日志等级，使用类似info!打印的日志是看不到的
     tracing_subscriber::fmt()
-        .with_env_filter("elab_server=trace")
+        .with_env_filter("elab_server=trace,premium=info")
         .init();
 
     // let epub_path = Path::new("tmp-dir/exak.epub");
@@ -44,6 +50,16 @@ async fn main() -> Result<()> {
     let (config, db, llm_client) = init_dep_mid().await?;
 
     run_with_id(novel_id, db, config, llm_client).await?;
+
+    // 输出火焰图
+    if let Ok(report) = guard.report().build() {
+        // 本模块是premium，然后, 上面没有配置 premium 的 env, 下面日志打印不出来。
+        // 因为上面的trace只配置了elab_server模块下的日志等级
+        info!("开始输出premium example 火焰图");
+        report
+            .flamegraph(std::fs::File::create("flame_su.svg").unwrap())
+            .unwrap();
+    }
     Ok(())
 }
 
@@ -52,7 +68,7 @@ async fn init_dep_mid() -> Result<(Config, DatabaseConnection, LlmClient)> {
 
     // 连接数据库/
     let db = init_db(false).await?;
-    let llm_client = LlmClient::from_provider_config(config.active_provider());
+    let llm_client = LlmClient::with_provider_default_model(config.active_provider());
 
     Ok((config, db, llm_client))
 }

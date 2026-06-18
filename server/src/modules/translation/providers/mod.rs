@@ -1,8 +1,8 @@
 pub mod openai_chat;
 pub mod openai_responses;
 
-use crate::config::{LlmProviderConfig, ProviderKind};
-use crate::modules::translation::llm_client::LlmRequest;
+use crate::config::ProviderKind;
+use crate::modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage};
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -40,28 +40,17 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
-    pub async fn complete(&self, request: &LlmRequest<'_>, model: &str) -> Result<String> {
+    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<String> {
         match self {
-            LlmProvider::OpenAIChat(p) => p.complete(request, model).await,
+            LlmProvider::OpenAIChat(p) => p.complete(messages).await,
             LlmProvider::OpenAIResponses(_) => todo!("未实现resonses接口的provider"),
         }
     }
 
-    pub fn name(&self) -> &str {
-        match self {
-            LlmProvider::OpenAIChat(_) => "openai_chat",
-            LlmProvider::OpenAIResponses(_) => "openai_responses",
-        }
-    }
-
-    pub fn build(cfg: &LlmProviderConfig) -> Self {
-        match cfg.kind {
+    pub fn build(req_config: LlmClientRequestConfig) -> Self {
+        match req_config.req_type {
             ProviderKind::OpenaiChat => {
-                LlmProvider::OpenAIChat(openai_chat::OpenAIChatProvider::new(
-                    &cfg.api_key,
-                    &cfg.base_url,
-                    cfg.timeout_seconds,
-                ))
+                LlmProvider::OpenAIChat(openai_chat::OpenAIChatProvider::new(req_config))
             }
             ProviderKind::OpenaiResponses => {
                 //  LlmProvider::OpenAIResponses(

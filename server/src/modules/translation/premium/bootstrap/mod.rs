@@ -43,9 +43,7 @@ impl BootStrapNode {
             config,
         }
     }
-}
 
-impl BootStrapNode {
     /// 查询并采样章节 id，直接返回可 for 循环的迭代器。
     /// 采样策略：前3章 + 中间均匀分布 + 尾章，共最多 max_chapters 章。
     async fn sampled_chapter_ids(

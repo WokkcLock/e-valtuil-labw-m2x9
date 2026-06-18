@@ -1,5 +1,4 @@
 use crate::config::Config;
-use crate::middleware::rate_limit::RateLimiter;
 use crate::modules::translation::events::EventBus;
 use crate::modules::translation::llm_client::LlmClient;
 use sea_orm::DatabaseConnection;
@@ -9,26 +8,22 @@ use std::sync::Arc;
 pub struct AppState {
     pub db: DatabaseConnection,
     pub config: Arc<Config>,
-    pub rate_limiter: Arc<RateLimiter>,
     pub llm: Arc<LlmClient>,
     pub cancel_token: tokio_util::sync::CancellationToken,
     pub event_bus: EventBus,
 }
 
 impl AppState {
-    pub fn new(db: DatabaseConnection, config: Config) -> Self {
-        let rate_limiter = Arc::new(RateLimiter::new(
-            config.rate_limit_login_per_min,
-            config.rate_limit_upload_per_min,
-            config.rate_limit_translate_per_min,
+    pub fn new(db: DatabaseConnection, config: Arc<Config>) -> Self {
+        let arc_config = config;
+        let arc_config_clone = Arc::clone(&arc_config);
+        let llm = Arc::new(LlmClient::with_provider_default_model(
+            arc_config.active_provider(),
         ));
-
-        let llm = Arc::new(LlmClient::from_provider_config(config.active_provider()));
 
         Self {
             db,
-            config: Arc::new(config),
-            rate_limiter,
+            config: arc_config_clone,
             llm,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_bus: EventBus::new(256),

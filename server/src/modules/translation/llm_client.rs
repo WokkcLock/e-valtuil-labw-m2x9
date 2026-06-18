@@ -3,10 +3,11 @@ use serde::{Deserialize, Serialize};
 
 use super::providers::LlmProvider;
 use super::rate_limiter::LlmRateLimiter;
-use crate::config::LlmProviderConfig;
+use crate::config::{LlmProviderConfig, ProviderKind};
 
 /// 消息角色
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MessageRole {
     System,
     User,
@@ -41,44 +42,33 @@ impl LlmMessage {
     }
 }
 
-pub struct LlmClientRequestConfig<'a> {
-    pub api_key: &'a str,
-    pub base_url: &'a str,
-    pub model_id: &'a str,
-    pub request_extra_param: Option<&'a serde_json::Value>,
+/// 降低心智负担, 使用clone而非引入生命周期
+pub struct LlmClientRequestConfig {
+    pub req_type: ProviderKind,
+    pub api_key: String,
+    pub base_url: String, 
+    pub model_id: String,
+    pub timeout_secs: u64,
+    pub extra_param: Option<serde_json::Value>,
 }
 
-impl<'a> LlmClientRequestConfig<'a> {
-    pub fn with_provider_config(model_id: &'a str, provider_config: &'a LlmProviderConfig) -> Self {
+impl LlmClientRequestConfig {
+    pub fn with_provider_config(model_id: &str, provider_config: impl AsRef<LlmProviderConfig>) -> Self {
         let mut instance = LlmClientRequestConfig {
-            api_key: &provider_config.api_key,
-            base_url: &provider_config.base_url,
-            model_id,
-            request_extra_param: None,
+            req_type: provider_config.as_ref().kind,
+            api_key: provider_config.as_ref().api_key.clone(),
+            base_url: provider_config.as_ref().base_url.clone(),
+            model_id: model_id.to_string(),
+            timeout_secs: provider_config.as_ref().timeout_seconds,
+            extra_param: None,
         };
 
-        let model_config = provider_config.models.get(model_id);
+        let model_config = provider_config.as_ref().models.get(model_id);
 
         if let Some(config) = model_config {
-            instance.request_extra_param = Some(&config.extra_params);
+            instance.extra_param = Some(config.extra_params.clone());
         }
         instance
-    } 
-}
-
-/// LLM 请求：message history + provider 差异参数
-#[derive(Debug, Clone)]
-pub struct LlmRequest<'a> {
-    pub messages: &'a Vec<LlmMessage>,
-    pub extra_params: Option<&'a serde_json::Value>,
-}
-
-impl<'a> LlmRequest<'a> {
-    pub fn new(messages: &'a Vec<LlmMessage>, extra_params: Option<&'a serde_json::Value>) -> Self {
-        Self {
-            messages,
-            extra_params,
-        }
     }
 }
 
@@ -89,7 +79,6 @@ impl<'a> LlmRequest<'a> {
 /// 不实现 Clone，通过 `Arc<LlmClient>` 共享。
 pub struct LlmClient {
     provider: LlmProvider,
-    model: String,
     limiter: Option<std::sync::Arc<LlmRateLimiter>>,
     max_retries: u32,
     /// bootstrap 单次调用参考文本大小（scalar 数）
@@ -97,34 +86,29 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
-    /// 从 provider 配置创建客户端，根据配置自动创建限流器
-    pub fn from_provider_config(cfg: &LlmProviderConfig) -> Self {
-        let limiter = Self::build_limiter(cfg);
+    pub fn with_provider(cfg: impl AsRef<LlmProviderConfig>, model_id: &str) -> Self {
+        let limiter = Self::build_limiter(&cfg);
+        let segment_size = cfg.as_ref().segment_size;
+        let request_config = LlmClientRequestConfig::with_provider_config(model_id, cfg);
         Self {
-            provider: LlmProvider::build(cfg),
-            model: cfg.default_model.clone(),
+            provider: LlmProvider::build(request_config),
             limiter,
             max_retries: 3,
-            segment_size: cfg.segment_size,
+            segment_size,
         }
     }
 
-    /// 创建一个使用不同 provider 的新客户端，各自独立限流
-    pub fn with_provider(&self, cfg: &LlmProviderConfig) -> Self {
-        let limiter = Self::build_limiter(cfg);
-        Self {
-            provider: LlmProvider::build(cfg),
-            model: cfg.default_model.clone(),
-            limiter,
-            max_retries: self.max_retries,
-            segment_size: cfg.segment_size,
-        }
+    /// 从 provider 配置创建客户端，根据配置自动创建限流器
+    pub fn with_provider_default_model(cfg: impl AsRef<LlmProviderConfig>) -> Self {
+        let cfg_clone = cfg.as_ref().clone();
+        let default_model = &cfg_clone.default_model;
+        Self::with_provider(cfg, default_model) 
     }
 
     /// 根据 provider 配置构建限流器，任一参数缺失则返回 None（不限流）
-    fn build_limiter(cfg: &LlmProviderConfig) -> Option<std::sync::Arc<LlmRateLimiter>> {
-        let per_min = cfg.rate_limit_per_min?;
-        let max_conc = cfg.max_concurrency.unwrap_or(per_min) as usize;
+    fn build_limiter(cfg: impl AsRef<LlmProviderConfig>) -> Option<std::sync::Arc<LlmRateLimiter>> {
+        let per_min = cfg.as_ref().rate_limit_per_min?;
+        let max_conc = cfg.as_ref().max_concurrency.unwrap_or(per_min) as usize;
         // burst 直接用 max_concurrency，信号量已经约束了并发上限
         Some(std::sync::Arc::new(LlmRateLimiter::new(
             max_conc as u32,
@@ -133,16 +117,9 @@ impl LlmClient {
         )))
     }
 
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-
-    pub fn provider_name(&self) -> &str {
-        self.provider.name()
-    }
 
     /// 发送请求到 LLM，自动处理限流和重试
-    pub async fn complete(&self, request: &LlmRequest<'_>) -> Result<String> {
+    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<String> {
         let mut attempts = 0u32;
         let mut delay = std::time::Duration::from_secs(1);
 
@@ -152,7 +129,7 @@ impl LlmClient {
                 Some(lim) => Some(lim.acquire().await),
                 None => None,
             };
-            match self.provider.complete(request, &self.model).await {
+            match self.provider.complete(messages).await {
                 Ok(text) => return Ok(text),
                 Err(e) => {
                     attempts += 1;

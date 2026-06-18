@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::Config,
-    modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest},
+    modules::translation::llm_client::{LlmClient, LlmMessage},
 };
 
 const MAX_RETRIES: usize = 5;
@@ -232,8 +232,7 @@ impl BootStrapAgent {
                 );
             }
 
-            let request = LlmRequest::new(&llm_history);
-            let raw = self.llm_client.complete(&request).await?;
+            let raw = self.llm_client.complete(&llm_history).await?;
 
             tracing::debug!(
                 chapter_idx,

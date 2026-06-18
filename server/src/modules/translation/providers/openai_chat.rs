@@ -1,39 +1,18 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
 use super::Usage;
-use crate::{modules::translation::llm_client::{LlmMessage, LlmRequest}, utils::json_helper::json_value_merge};
+use crate::{
+    modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage},
+    utils::json_helper::json_value_merge,
+};
 
-#[derive(Debug, Clone)]
 pub struct OpenAIChatProvider {
     client: Client,
-    api_key: String,
-    base_url: String,
-}
-
-impl OpenAIChatProvider {
-    pub fn new(api_key: &str, base_url: &str, timeout_secs: u64) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .build()
-            .expect("failed to create HTTP client");
-        Self {
-            client,
-            api_key: api_key.to_string(),
-            base_url: base_url.to_string(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct ChatRequest {
-    model: String,
-    messages: Vec<ChatMessage>,
-    #[serde(flatten)]
-    extra: serde_json::Value,
+    req_config: LlmClientRequestConfig,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,70 +43,81 @@ fn role_name(msg: &LlmMessage) -> &'static str {
 }
 
 impl OpenAIChatProvider {
-    pub async fn complete(&self, request: &LlmRequest<'_>, model: &str) -> Result<String> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+    pub fn new(
+        req_config: LlmClientRequestConfig 
+    ) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(req_config.timeout_secs))
+            .build()
+            .expect("failed to create HTTP client");
+        Self {
+            client,
+            req_config,
+        }
+    }
 
-        let messages: Vec<ChatMessage> = request
-            .messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: role_name(m).to_string(),
-                content: m.content.clone(),
-            })
-            .collect();
+    pub async fn complete(
+        &self,
+        messages: &Vec<LlmMessage>,
+    ) -> Result<String> {
+        let url = format!("{}/chat/completions", self.req_config.base_url.trim_end_matches('/'));
 
         // let chat_req = ChatRequest {
         //     model: model.to_string(),
         //     messages,
         //     extra: request.extra_params.clone(),
         // };
-        let chat_request_body = json!({
-            "model": model.to_string(),
-            "messages": messages,
-        });
 
-        json_value_merge(&mut chat_request_body, &request.extra_params);
+        let req_body_str = {
+            let mut chat_request_body = json!({
+                "model": self.req_config.model_id,
+                "messages": messages,
+            });
 
+            if let Some(extra_params) = &self.req_config.extra_param {
+                json_value_merge(&mut chat_request_body, extra_params);
+            }
+            serde_json::to_string(&chat_request_body)?
+        };
 
-        let req_body = serde_json::to_string(&chat_req).unwrap_or_default();
         tracing::debug!(
-            model = %model,
+            model = self.req_config.model_id,
             url = %url,
-            body_len = req_body.len(),
-            msg_count = chat_req.messages.len(),
+            msg_count = messages.len(),
             "LLM chat request sending"
         );
-        tracing::trace!(body = %req_body, "LLM chat request body");
+        tracing::trace!(body = %req_body_str, "LLM chat request body");
 
         let resp = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
+            .header("Authorization", format!("Bearer {}", &self.req_config.api_key))
             .header("Content-Type", "application/json")
-            .body(req_body)
+            .body(req_body_str)
             .send()
             .await
             .map_err(|e| {
-                tracing::error!(model = %model, url = %url, error = %e, "LLM chat request send failed");
+                tracing::error!(model = %self.req_config.model_id, url = %url, error = %e, "LLM chat request send failed");
                 anyhow!("OpenAI request failed: {}", e)
             })?;
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            tracing::error!(model = %model, status = %status, body = %body, "LLM chat API error response");
+            tracing::error!(model = %self.req_config.model_id, status = %status, body = %body, "LLM chat API error response");
             return Err(anyhow!("OpenAI API error {}: {}", status, body));
         }
 
-        let resp_body = resp.text().await
+        let resp_body = resp
+            .text()
+            .await
             .map_err(|e| anyhow!("failed to read OpenAI response: {}", e))?;
 
-        let chat_resp: ChatResponse = serde_json::from_str(&resp_body)
-            .map_err(|e| {
-                let preview = &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))];
-                tracing::error!(error = %e, body_preview = %preview, "LLM chat response parse failed");
-                anyhow!("failed to parse OpenAI response: {} | body: {}", e, preview)
-            })?;
+        let chat_resp: ChatResponse = serde_json::from_str(&resp_body).map_err(|e| {
+            let preview = &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))];
+            tracing::error!(error = %e, body_preview = %preview, "LLM chat response parse failed");
+            anyhow!("failed to parse OpenAI response: {} | body: {}", e, preview)
+        })?;
 
         let text = chat_resp
             .choices
@@ -136,7 +126,7 @@ impl OpenAIChatProvider {
             .unwrap_or_default();
 
         tracing::debug!(
-            model = %model,
+            model = %self.req_config.model_id,
             result_chars = text.chars().count(),
             prompt_tokens = chat_resp.usage.prompt_tokens,
             completion_tokens = chat_resp.usage.completion_tokens,

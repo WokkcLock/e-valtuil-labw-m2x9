@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 use super::Usage;
-use crate::modules::translation::llm_client::LlmRequest;
 
 #[derive(Debug, Clone)]
 pub struct OpenAIResponsesProvider {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use elab_server::admin;
 use elab_server::state::AppState;
 
@@ -79,7 +81,9 @@ fn main() {
             .await
             .expect("failed to initialize database");
 
-        let state = AppState::new(db, cfg.clone());
+        let server_addr = format!("{}:{}", cfg.app_host, cfg.app_port);
+
+        let state = AppState::new(db, Arc::new(cfg));
 
         // TODO: premium 模式不再使用统一的 fast worker；
         // 待 premium pipeline 接入主流程后，在此 spawn premium worker。
@@ -98,9 +102,8 @@ fn main() {
         }
 
         // Start server
-        let addr = format!("{}:{}", cfg.app_host, cfg.app_port);
-        let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-        tracing::info!("server listening on {}", addr);
+        let listener = tokio::net::TcpListener::bind(&server_addr).await.unwrap();
+        tracing::info!("server listening on {}", server_addr);
 
         let shutdown_token = state.cancel_token.clone();
         axum::serve(listener, router)

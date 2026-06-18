@@ -26,8 +26,10 @@ impl PremiumPipeline {
     /// 从 backend-config.toml 初始化：读取配置 → 连接 DB → 创建 LlmClient
     pub async fn run(&self, novel_id: &str) -> AppResult<()> {
         self.bootstrap(novel_id).await?;
-        let _orchestrator = orchestrator::Orchestrator::new(self.db.clone());
-        todo!("PremiumPipeline::run")
+        // 为了输出火焰图，这里直接返回
+        Ok(())
+        // let _orchestrator = orchestrator::Orchestrator::new(self.db.clone());
+        // todo!("PremiumPipeline::run")
     }
 
     /// 全书 bootstrap

@@ -149,22 +149,7 @@ pub async fn rate_limit_middleware(
 ) -> Response {
     let path = req.uri().path().to_string();
 
-    if let Some(group) = classify_path(&path) {
-        let ip = extract_client_ip(req.headers());
-
-        let allowed = state.rate_limiter.check(&ip, group).await;
-
-        if !allowed {
-            let body = json!({
-                "code": 42900,
-                "message": "rate_limit_exceeded",
-                "data": null,
-            });
-            return (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response();
-        }
-    }
-
-    next.run(req).await
+    todo!()
 }
 
 #[cfg(test)]

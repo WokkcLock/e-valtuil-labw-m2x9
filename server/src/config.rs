@@ -76,17 +76,21 @@ pub struct LlmProviderConfig {
     pub max_concurrency: Option<u32>,
 }
 
+impl AsRef<LlmProviderConfig> for LlmProviderConfig {
+    fn as_ref(&self) -> &LlmProviderConfig {
+        self
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LlmModelConfig {
-    pub temperature: Option<f32>,
     pub extra_params: serde_json::Value,
+    pub segment_size: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ResolvedModelConfig {
     pub model: String,
-    pub temperature: f32,
     pub extra_params: serde_json::Value,
 }
 
@@ -134,8 +138,8 @@ impl Config {
                 models.insert(
                     model_name,
                     LlmModelConfig {
-                        temperature: m.temperature,
                         extra_params,
+                        segment_size: m.segment_size,
                     },
                 );
             }
@@ -214,15 +218,11 @@ impl Config {
             .unwrap_or(&provider.default_model)
             .to_string();
         let override_cfg = provider.models.get(&model);
-        let temperature = override_cfg
-            .and_then(|m| m.temperature)
-            .unwrap_or(provider.default_temperature);
         let extra_params = override_cfg
             .map(|m| m.extra_params.clone())
             .unwrap_or_else(|| serde_json::json!({}));
         ResolvedModelConfig {
             model,
-            temperature,
             extra_params,
         }
     }
@@ -352,8 +352,8 @@ struct RawProviderConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawModelConfig {
-    temperature: Option<f32>,
     extra_params: Option<toml::Value>,
+    segment_size: Option<usize>,
 }
 
 fn default_log_level() -> String {

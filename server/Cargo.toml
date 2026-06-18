@@ -63,5 +63,8 @@ async-stream = "0.3.6"
 # JSON Schema generation
 schemars = "1.2"
 
+
 [dev-dependencies]
 axum-test = "20"
+# flame svg
+ pprof = { version = "0.15", features = ["flamegraph"] }

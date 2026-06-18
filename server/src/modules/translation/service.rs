@@ -4,7 +4,6 @@
 //! 当前仅保留小说语言检测（供 novel 模块在上传后异步调用）。
 //! premium 模式的翻译编排见 `premium/` 子模块。
 
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect,
@@ -63,30 +62,5 @@ pub async fn detect_novel_language(
         "detecting source language"
     );
 
-    let llm_request = super::llm_client::LlmRequest {
-        messages: vec![
-            super::llm_client::LlmMessage::system("You are a language detection assistant. Identify the language of the given text. Reply with ONLY the English name of the language (e.g. Japanese, Korean, Chinese, English, French). Do not add any explanation.".to_string()),
-            super::llm_client::LlmMessage::user(sample),
-        ],
-        extra_params: serde_json::json!({}),
-    };
-
-    let detected = llm.complete(&llm_request).await.map_err(AppError::Internal)?;
-    let detected = detected.trim().to_string();
-
-    tracing::info!(novel = %novel_id, detected = %detected, "source language detected");
-
-    let now = chrono::Utc::now().timestamp();
-    entities::novels::Entity::update_many()
-        .col_expr(
-            entities::novels::Column::SourceLanguage,
-            Expr::value(detected.clone()),
-        )
-        .col_expr(entities::novels::Column::UpdatedAt, Expr::value(now))
-        .filter(entities::novels::Column::Id.eq(novel_id))
-        .exec(db)
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
-
-    Ok(detected)
+    todo!("not implement!");
 }
