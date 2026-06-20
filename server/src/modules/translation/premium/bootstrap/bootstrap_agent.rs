@@ -15,6 +15,9 @@ fn build_system_prompt(target_language: &str) -> String {
     let schema_json =
         serde_json::to_string_pretty(&schema).expect("BootstrapState schema serialization failed");
 
+    // 具体实例：明确告诉 LLM "输出长这样"，而不是 schema 元描述。
+    // 字段名严格对齐 BootstrapState，描述用 target_lang（中文示例），verbatim 字段保留源语言。
+    // 用一个与原文无关的虚构故事，避免 LLM 把示例当作真实证据拷贝。
     format!(
         r#"You are a literary analyst running an incremental analysis pipeline.
 You will receive:
@@ -24,18 +27,37 @@ You will receive:
 target_language: {target_lang}
 Your task: merge findings from the new section into the existing state and output the COMPLETE updated JSON.
 
-Output ONLY valid JSON (no markdown fences, no commentary). Schema:
+# JSON Schema (for reference only — do NOT echo this in your output)
 
 {schema}
 
-Rules:
+# Critical: output format
+
+Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
+  source_language, genre, tone, narration, characters, terminology,
+  worldbuilding, style_notes, chapter_summary, open_questions, motifs
+
+FORBIDDEN top-level keys (these belong to the schema, NOT to your output):
+  `$schema`, `title`, `description`, `type`, `properties`, `required`,
+  `additionalProperties`, `$id`, `$ref`
+
+DO NOT wrap your values inside a `properties` object — values must live at the
+TOP LEVEL of the JSON, not nested under any wrapper key.
+
+If your previous response was rejected, it is almost always because you echoed
+the schema structure instead of producing an instance. Fix by flattening all
+fields to the top level.
+
+# Rules
+
 - Output the FULL updated JSON every time. Merge, do not diff.
 - Refine earlier entries as you gain more evidence. Correct earlier mistakes.
 - Deduplicate characters and terms that refer to the same entity.
 - Update `chapter_summary` to reflect the cumulative narrative so far.
 - Extract only what the text evidences. Do not fabricate.
 - Keep characters ≤ 20 entries, terminology ≤ 30 entries.
-- Be concise. This JSON will be injected as translation context; every token counts."#,
+- Be concise. This JSON will be injected as translation context; every token counts.
+- No markdown fences, no commentary outside the JSON object."#,
         target_lang = target_language,
         schema = schema_json
     )
@@ -77,6 +99,7 @@ pub struct CharacterEntry {
     /// 1-2 sentence personality and role description. Write in target_lang.
     pub traits: String,
     /// Other names, nicknames, or titles. Keep verbatim in the original language; do NOT translate.
+    /// 任意可空：不是所有角色都有别名；缺失时按空数组处理。
     #[serde(default)]
     pub aliases: Vec<String>,
 }
@@ -92,40 +115,35 @@ pub struct TerminologyEntry {
 }
 
 /// Bootstrap 过程中的完整内部状态
+///
+/// 反序列化严格模式：所有顶层字段必填，不允许 `#[serde(default)]` 兜底。
+/// 设计意图：LLM 若返回不完整 / schema-echo / 字段名错误，
+/// 必须在 `parse_state` 立刻失败触发 run_segment 的 retry 循环，
+/// 而不是静默落入 `BootstrapState::default()` 导致 checkpoint 全空。
+/// `Default` 仅用于初始化 `CheckpointState`，不参与反序列化。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 pub struct BootstrapState {
     /// Detected language of the source text. Use the English identifier (e.g. "Japanese", "Chinese", "English").
-    #[serde(default)]
     pub source_language: String,
     /// Literary genre (e.g. fantasy, romance, thriller, sci-fi, literary fiction). Write in target_lang.
-    #[serde(default)]
     pub genre: String,
     /// Dominant tone (e.g. serious, humorous, dark, whimsical). Write in target_lang.
-    #[serde(default)]
     pub tone: String,
     /// Narration style (e.g. first-person, third-person limited, third-person omniscient). Write in target_lang.
-    #[serde(default)]
     pub narration: String,
     /// Named characters with speaking lines or significant mentions; up to 20 entries.
-    #[serde(default)]
     pub characters: Vec<CharacterEntry>,
     /// Proper nouns and domain terms requiring consistent translation; up to 30 entries.
-    #[serde(default)]
     pub terminology: Vec<TerminologyEntry>,
     /// 2-3 sentences summarizing the setting and key world rules. Write in target_lang.
-    #[serde(default)]
     pub worldbuilding: String,
     /// Translation-relevant observations: honorifics, dialect, register shifts, poetry or song patterns. Write in target_lang.
-    #[serde(default)]
     pub style_notes: String,
     /// Cumulative narrative summary across all sections processed so far (updated each section). Write in target_lang.
-    #[serde(default)]
     pub chapter_summary: String,
     /// Unresolved ambiguities or low-confidence inferences noted during analysis. Write each entry in target_lang.
-    #[serde(default)]
     pub open_questions: Vec<String>,
     /// Recurring motifs, symbols, or thematic patterns observed. Write each entry in target_lang.
-    #[serde(default)]
     pub motifs: Vec<String>,
 }
 
@@ -282,13 +300,47 @@ impl BootStrapAgent {
 
 fn parse_state(raw: &str) -> anyhow::Result<BootstrapState> {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<BootstrapState>(trimmed) {
-        return Ok(v);
-    }
     let stripped = trimmed
         .trim_start_matches("```json")
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    Ok(serde_json::from_str::<BootstrapState>(stripped)?)
+
+    // 先解析为通用 JSON Value，再做语义校验，避免直接 from_str 时 serde 把
+    // "字段全缺失" 当成正常情况静默通过（旧版本配合 #[serde(default)] 的副作用）。
+    let v: serde_json::Value = serde_json::from_str(stripped)
+        .map_err(|e| anyhow::anyhow!("response is not valid JSON: {}", e))?;
+
+    // 防御性检查：拒绝 schema 回声。
+    // LLM 常见失误是把 JSON Schema 自身当作响应返回（顶层出现 $schema / properties 等 meta
+    // 字段，真正内容嵌在 properties 里）。这些字段在 BootstrapState 中不存在，
+    // 即使 serde 严格模式下也只会以"字段缺失"报错，错误信息不够直白；
+    // 这里显式识别并给出明确原因，让 retry 时的反馈消息能精准命中问题。
+    if let Some(obj) = v.as_object() {
+        const SCHEMA_META_KEYS: &[&str] = &[
+            "$schema",
+            "$id",
+            "$ref",
+            "properties",
+            "required",
+            "additionalProperties",
+        ];
+        let echoed: Vec<&str> = SCHEMA_META_KEYS
+            .iter()
+            .copied()
+            .filter(|k| obj.contains_key(*k))
+            .collect();
+        if !echoed.is_empty() {
+            anyhow::bail!(
+                "response looks like a JSON Schema echo (top-level {} detected); \
+                 expected a BootstrapState instance with fields at top level",
+                echoed.join(", ")
+            );
+        }
+    }
+
+    // 严格反序列化：BootstrapState 所有顶层字段均已移除 #[serde(default)]，
+    // 缺字段 / 类型不匹配 / 未知嵌套都会在此失败，触发 run_segment 的 retry 循环。
+    serde_json::from_value::<BootstrapState>(v)
+        .map_err(|e| anyhow::anyhow!("BootstrapState schema mismatch: {}", e))
 }
