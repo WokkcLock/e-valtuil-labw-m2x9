@@ -9,6 +9,7 @@ use crate::{
 };
 
 const MAX_RETRIES: usize = 5;
+const MAX_CONTINUATION_CHARS: usize = 60_000;
 
 fn build_system_prompt(target_language: &str) -> String {
     let schema = schemars::schema_for!(BootstrapState);
@@ -206,6 +207,46 @@ impl BootStrapAgent {
         Self { llm_client, config }
     }
 
+    /// 调用 LLM，若 finish_reason=length 则自动续写，返回完整拼接文本。
+    /// 续写轮次的 assistant/user 消息在内部管理，不修改调用方的 llm_history。
+    async fn complete_with_continuation(
+        &self,
+        history: &[LlmMessage],
+    ) -> anyhow::Result<String> {
+        let mut working_history: Vec<LlmMessage> = history.to_vec();
+        let mut accumulated = String::new();
+
+        loop {
+            let completion = self.llm_client.complete(&working_history).await?;
+            accumulated.push_str(&completion.text);
+
+            if !completion.truncated {
+                break;
+            }
+
+            if accumulated.chars().count() > MAX_CONTINUATION_CHARS {
+                anyhow::bail!(
+                    "bootstrap: accumulated response exceeded {} chars, likely infinite continuation",
+                    MAX_CONTINUATION_CHARS
+                );
+            }
+
+            tracing::warn!(
+                accumulated_chars = accumulated.chars().count(),
+                "bootstrap: LLM response truncated (finish_reason=length), requesting continuation"
+            );
+
+            working_history.push(LlmMessage::assistant(completion.text));
+            working_history.push(LlmMessage::user(
+                "Your response was cut off due to output length limit. \
+                 Continue outputting the JSON from exactly where you left off. \
+                 Do NOT restart from the beginning. Do NOT repeat what you already wrote.",
+            ));
+        }
+
+        Ok(accumulated)
+    }
+
     pub async fn run_segment(
         &mut self,
         chapter_idx: usize,
@@ -250,7 +291,7 @@ impl BootStrapAgent {
                 );
             }
 
-            let raw = self.llm_client.complete(&llm_history).await?;
+            let raw = self.complete_with_continuation(&llm_history).await?;
 
             tracing::debug!(
                 chapter_idx,

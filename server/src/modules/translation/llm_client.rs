@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::providers::LlmProvider;
+use super::providers::{LlmCompletion, LlmProvider};
 use super::rate_limiter::LlmRateLimiter;
 use crate::config::{LlmProviderConfig, ProviderKind};
 
@@ -119,7 +119,7 @@ impl LlmClient {
 
 
     /// 发送请求到 LLM，自动处理限流和重试
-    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<String> {
+    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<LlmCompletion> {
         let mut attempts = 0u32;
         let mut delay = std::time::Duration::from_secs(1);
 
@@ -130,7 +130,7 @@ impl LlmClient {
                 None => None,
             };
             match self.provider.complete(messages).await {
-                Ok(text) => return Ok(text),
+                Ok(completion) => return Ok(completion),
                 Err(e) => {
                     attempts += 1;
                     if attempts >= self.max_retries {

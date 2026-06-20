@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
-use super::Usage;
+use super::{LlmCompletion, Usage};
 use crate::{
     modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage},
     utils::json_helper::json_value_merge,
@@ -31,6 +31,8 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatMessage,
+    #[serde(default)]
+    finish_reason: Option<String>, // "stop" | "length" | "content_filter" | null
 }
 
 fn role_name(msg: &LlmMessage) -> &'static str {
@@ -59,7 +61,7 @@ impl OpenAIChatProvider {
     pub async fn complete(
         &self,
         messages: &Vec<LlmMessage>,
-    ) -> Result<String> {
+    ) -> Result<LlmCompletion> {
         let url = format!("{}/chat/completions", self.req_config.base_url.trim_end_matches('/'));
 
         // let chat_req = ChatRequest {
@@ -119,15 +121,25 @@ impl OpenAIChatProvider {
             anyhow!("failed to parse OpenAI response: {} | body: {}", e, preview)
         })?;
 
-        let text = chat_resp
-            .choices
-            .first()
-            .map(|c| c.message.content.clone())
-            .unwrap_or_default();
+        let choice = chat_resp.choices.first();
+        let text = choice.map(|c| c.message.content.clone()).unwrap_or_default();
+        let truncated = choice
+            .and_then(|c| c.finish_reason.as_deref())
+            .map(|r| r == "length")
+            .unwrap_or(false);
+
+        if truncated {
+            tracing::warn!(
+                model = %self.req_config.model_id,
+                text_chars = text.chars().count(),
+                "LLM response truncated (finish_reason=length)"
+            );
+        }
 
         tracing::debug!(
             model = %self.req_config.model_id,
             result_chars = text.chars().count(),
+            truncated,
             prompt_tokens = chat_resp.usage.prompt_tokens,
             completion_tokens = chat_resp.usage.completion_tokens,
             total_tokens = chat_resp.usage.total_tokens,
@@ -136,6 +148,6 @@ impl OpenAIChatProvider {
             "LLM chat response received"
         );
         tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM chat response text");
-        Ok(text)
+        Ok(LlmCompletion { text, truncated })
     }
 }

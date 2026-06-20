@@ -6,6 +6,13 @@ use crate::modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage
 use anyhow::Result;
 use serde::Deserialize;
 
+/// LLM 单次调用的完整返回结果
+pub struct LlmCompletion {
+    pub text: String,
+    /// true 表示 finish_reason == "length"，响应被截断，内容可能不完整
+    pub truncated: bool,
+}
+
 /// OpenAI 兼容 API 返回的 token 用量
 #[derive(Default, Deserialize)]
 pub struct Usage {
@@ -40,7 +47,7 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
-    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<String> {
+    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<LlmCompletion> {
         match self {
             LlmProvider::OpenAIChat(p) => p.complete(messages).await,
             LlmProvider::OpenAIResponses(_) => todo!("未实现resonses接口的provider"),
