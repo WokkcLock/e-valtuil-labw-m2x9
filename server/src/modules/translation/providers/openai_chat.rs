@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::warn;
 use std::time::Duration;
 
 use super::{LlmCompletion, Usage};
@@ -33,15 +34,6 @@ struct ChatChoice {
     message: ChatMessage,
     #[serde(default)]
     finish_reason: Option<String>, // "stop" | "length" | "content_filter" | null
-}
-
-fn role_name(msg: &LlmMessage) -> &'static str {
-    use crate::modules::translation::llm_client::MessageRole;
-    match msg.role {
-        MessageRole::System => "system",
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-    }
 }
 
 impl OpenAIChatProvider {
@@ -76,10 +68,20 @@ impl OpenAIChatProvider {
                 "messages": messages,
             });
 
+
+            // 打印trace日志
+
             if let Some(extra_params) = &self.req_config.extra_param {
                 json_value_merge(&mut chat_request_body, extra_params);
             }
-            serde_json::to_string(&chat_request_body)?
+
+            let json_text = serde_json::to_string(&chat_request_body)?;
+            tracing::trace!(body = %serde_json::to_string_pretty(&chat_request_body).unwrap_or_else(|e| {
+                warn!("chat request to string pretty fail: {}", e);
+                json_text.to_string()
+            }) , "LLM chat request body");
+
+            json_text
         };
 
         tracing::debug!(
@@ -88,7 +90,9 @@ impl OpenAIChatProvider {
             msg_count = messages.len(),
             "LLM chat request sending"
         );
-        tracing::trace!(body = %req_body_str, "LLM chat request body");
+
+
+        
 
         let resp = self
             .client

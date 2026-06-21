@@ -40,6 +40,14 @@ pub struct CompletionTokensDetails {
     pub reasoning_tokens: u32,
 }
 
+#[derive(thiserror::Error, Debug)]
+pub enum LlmProviderError {
+    #[error("模型返回被截断, 原始返回文本: {0}", )]
+    Truncated(String),  // 返回被截断
+    
+    
+}
+
 /// 运行时 LLM 后端实例枚举
 pub enum LlmProvider {
     OpenAIChat(openai_chat::OpenAIChatProvider),
