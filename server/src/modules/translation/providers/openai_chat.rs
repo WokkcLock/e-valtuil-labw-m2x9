@@ -1,13 +1,11 @@
 use reqwest::Client;
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
 use super::{ProviderExecConfig, ResponseFormatSpec, LlmProviderError, Usage};
-use crate::{
-    modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage},
-    utils::json_helper::json_value_merge,
-};
+use crate::modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage};
 
 pub struct OpenAIChatProvider {
     client: Client,
@@ -34,6 +32,68 @@ struct ChatChoice {
     finish_reason: Option<String>, // "stop" | "length" | "content_filter" | null
 }
 
+// ---------------------------------------------------------------------------
+// 零 clone 请求体序列化（教学版）
+// ---------------------------------------------------------------------------
+
+/// system message 序列化代理：`{"role":"system","content": content}`。
+/// content 借用 &str 直接序列化，**不 clone**（对比 `LlmMessage::system(system)` 会 `to_string`）。
+struct SysMsg<'a>(&'a str);
+
+impl<'a> Serialize for SysMsg<'a> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(2))?;
+        m.serialize_entry("role", "system")?;
+        m.serialize_entry("content", self.0)?;
+        m.end()
+    }
+}
+
+/// 借用 system &str + history，序列化为 `[{"role":"system","content": system}, ...history]`。
+/// system 与 history 都借用序列化，**全程零 clone**。
+struct MessagesRef<'a> {
+    system: &'a str,
+    history: &'a [LlmMessage],
+}
+
+impl<'a> Serialize for MessagesRef<'a> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(self.history.len() + 1))?;
+        seq.serialize_element(&SysMsg(self.system))?;
+        for m in self.history {
+            seq.serialize_element(m)?;
+        }
+        seq.end()
+    }
+}
+
+/// 完整请求体：借用 model / messages / response_format / extra_params，一次性序列化为 JSON 字符串。
+/// 不经过 `serde_json::Value` 中间结构，messages（system + history）零 clone。
+struct ChatRequestBody<'a> {
+    model: &'a str,
+    messages: MessagesRef<'a>,
+    response_format: Option<&'a serde_json::Value>,
+    extra_params: &'a serde_json::Value,
+}
+
+impl<'a> Serialize for ChatRequestBody<'a> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("model", self.model)?;
+        map.serialize_entry("messages", &self.messages)?;
+        if let Some(rf) = self.response_format {
+            map.serialize_entry("response_format", rf)?;
+        }
+        // extra_params 字段级 merge（后于 response_format 写入，agent overlay 可覆盖）
+        if let Some(obj) = self.extra_params.as_object() {
+            for (k, v) in obj {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
 impl OpenAIChatProvider {
     pub fn new(
         req_config: LlmClientRequestConfig 
@@ -48,8 +108,10 @@ impl OpenAIChatProvider {
         }
     }
 
-    /// 发送一次 chat 请求。system 现造（clone 字符串，廉价），与 history 引用拼接，**不 clone history**。
-    /// response_format 按 cfg 分级构造；extra_params 从 cfg（已合并）merge。
+    /// 发送一次 chat 请求。**零 clone**：system &str + history 借用序列化（[ChatRequestBody]），
+    /// 不构造中间 owned LlmMessage / serde_json::Value（messages 部分）。
+    /// response_format 按 cfg 分级构造（schema clone 一次进 Value，序列化借用）；
+    /// extra_params 从 cfg（已合并）字段级 merge。
     pub async fn execute(
         &self,
         system: &str,
@@ -59,41 +121,32 @@ impl OpenAIChatProvider {
         let url = format!("{}/chat/completions", self.req_config.base_url.trim_end_matches('/'));
 
         let req_body_str = {
-            // system 每次现造（仅 clone system 字符串）
-            let system_msg = LlmMessage::system(system);
-            // 引用拼接 [system, ...history]，不 clone history 内容
-            let msgs: Vec<&LlmMessage> = std::iter::once(&system_msg)
-                .chain(history.iter())
-                .collect();
-
-            let mut chat_request_body = json!({
-                "model": self.req_config.model_id,
-                "messages": msgs,
-            });
-
-            // response_format 按 cfg 分级构造
-            match &cfg.response_format {
-                ResponseFormatSpec::None => {}
-                ResponseFormatSpec::JsonObject => {
-                    chat_request_body["response_format"] = json!({ "type": "json_object" });
-                }
+            // response_format 预构造为 Value（schema clone 一次；序列化时借用，不重复 clone）
+            let response_format_value: Option<serde_json::Value> = match &cfg.response_format {
+                ResponseFormatSpec::None => None,
+                ResponseFormatSpec::JsonObject => Some(json!({ "type": "json_object" })),
                 ResponseFormatSpec::JsonSchema { schema } => {
                     // name 取自 schema 的 title（schemars 生成的 schema 含 title，如 "BootstrapState"）
                     let name = schema.get("title").and_then(|t| t.as_str()).unwrap_or("output");
-                    chat_request_body["response_format"] = json!({
+                    Some(json!({
                         "type": "json_schema",
                         "json_schema": { "name": name, "strict": true, "schema": schema }
-                    });
+                    }))
                 }
-            }
+            };
 
-            // extra_params（已由 client 合并 config ⊕ agent）merge 进请求体
-            json_value_merge(&mut chat_request_body, cfg.extra_params);
+            // 零 clone 请求体：messages 借用 system+history，response_format/extra 借用 Value
+            let body = ChatRequestBody {
+                model: &self.req_config.model_id,
+                messages: MessagesRef { system, history: history.as_slice() },
+                response_format: response_format_value.as_ref(),
+                extra_params: cfg.extra_params,
+            };
 
             // 序列化失败靠 #[from] 自动转 RequestSerialize
-            let json_text = serde_json::to_string(&chat_request_body)?;
+            let json_text = serde_json::to_string(&body)?;
             tracing::trace!(
-                body = %serde_json::to_string_pretty(&chat_request_body).unwrap_or_else(|e| {
+                body = %serde_json::to_string_pretty(&body).unwrap_or_else(|e| {
                     tracing::warn!("chat request to_string_pretty fail: {}", e);
                     json_text.clone()
                 }),
@@ -153,7 +206,7 @@ impl OpenAIChatProvider {
             reasoning_tokens = chat_resp.usage.completion_tokens_details.reasoning_tokens,
             "LLM chat response received"
         );
-        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM chat response text");
+        tracing::trace!(text_preview = %text[..text.floor_char_boundary(text.len())], "LLM chat response text");
 
         match finish {
             None | Some("stop") => Ok(text),

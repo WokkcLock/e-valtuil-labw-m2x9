@@ -194,6 +194,9 @@ impl LlmClient {
                 },
                 extra_params: &merged_extra,
             };
+
+            // 下面使用了再借用技巧, &*request.history, 因为方法需要的是一个不可变引用，但是
+            // request.history是一个可变引用, 通过再借用的方式进行降级
             match self
                 .provider
                 .execute(request.system, &*request.history, &cfg)
