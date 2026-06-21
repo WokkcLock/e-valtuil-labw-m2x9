@@ -9,7 +9,6 @@ use crate::{
 };
 
 const MAX_RETRIES: usize = 5;
-const MAX_CONTINUATION_CHARS: usize = 60_000;
 
 fn build_system_prompt(target_language: &str) -> String {
     let schema = schemars::schema_for!(BootstrapState);
@@ -207,46 +206,7 @@ impl BootStrapAgent {
         Self { llm_client, config }
     }
 
-    /// 调用 LLM，若 finish_reason=length 则自动续写，返回完整拼接文本。
-    /// 续写轮次的 assistant/user 消息在内部管理，不修改调用方的 llm_history。
-    async fn complete_with_continuation(
-        &self,
-        history: &[LlmMessage],
-    ) -> anyhow::Result<String> {
-        let mut working_history: Vec<LlmMessage> = history.to_vec();
-        let mut accumulated = String::new();
-
-        loop {
-            let completion = self.llm_client.complete(&working_history).await?;
-            accumulated.push_str(&completion.text);
-
-            if !completion.truncated {
-                break;
-            }
-
-            if accumulated.chars().count() > MAX_CONTINUATION_CHARS {
-                anyhow::bail!(
-                    "bootstrap: accumulated response exceeded {} chars, likely infinite continuation",
-                    MAX_CONTINUATION_CHARS
-                );
-            }
-
-            tracing::warn!(
-                accumulated_chars = accumulated.chars().count(),
-                "bootstrap: LLM response truncated (finish_reason=length), requesting continuation"
-            );
-
-            working_history.push(LlmMessage::assistant(completion.text));
-            working_history.push(LlmMessage::user(
-                "Your response was cut off due to output length limit. \
-                 Continue outputting the JSON from exactly where you left off. \
-                 Do NOT restart from the beginning. Do NOT repeat what you already wrote.",
-            ));
-        }
-
-        Ok(accumulated)
-    }
-
+    /// 调用 LLM，续写已下沉到 LlmClient::complete，此处直接调用。
     pub async fn run_segment(
         &mut self,
         chapter_idx: usize,
@@ -275,6 +235,7 @@ impl BootStrapAgent {
 
         let mut attempt_count = 0;
         let mut err_msg_flag = false; // 判断history中有没有 err_json_str信息的flag
+        let truncate_history_len = llm_history.len();
         while attempt_count < MAX_RETRIES {
             if let (Some(bad_json_str), Some(err)) = (last_bad_json, last_err) {
                 llm_history.push(LlmMessage::assistant(bad_json_str));
@@ -291,7 +252,12 @@ impl BootStrapAgent {
                 );
             }
 
-            let raw = self.complete_with_continuation(&llm_history).await?;
+            let raw = match self.llm_client.complete(&mut llm_history).await {
+                Ok(raw_res) => raw_res,
+                Err(err) => {
+                    todo!("[bootstrap_agent.run_segment] 未实现的llm_provider错误处理{:?}", err);
+                },
+            };
 
             tracing::debug!(
                 chapter_idx,
@@ -316,9 +282,8 @@ impl BootStrapAgent {
                 Err(e) => {
                     tracing::warn!(chapter_idx, segment_idx, attempt_count, error = %e, "bootstrap: JSON parse failed");
                     if err_msg_flag {
-                        // 上一次已经有bad_json，history退两个
-                        llm_history.pop();
-                        llm_history.pop();
+                        // 上一次已经有bad_json，history删除这部分内容，减小上下文
+                        llm_history.truncate(truncate_history_len);
                     }
                     err_msg_flag = true;
                     // 赋值新的last_bad_json，进入下一额循环会进入llm_history

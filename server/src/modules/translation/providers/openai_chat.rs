@@ -1,11 +1,9 @@
-use anyhow::{Result, anyhow};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::warn;
 use std::time::Duration;
 
-use super::{LlmCompletion, Usage};
+use super::{AbnormalFinishReason, LlmProviderError, Usage};
 use crate::{
     modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage},
     utils::json_helper::json_value_merge,
@@ -53,14 +51,8 @@ impl OpenAIChatProvider {
     pub async fn complete(
         &self,
         messages: &Vec<LlmMessage>,
-    ) -> Result<LlmCompletion> {
+    ) -> Result<String, LlmProviderError> {
         let url = format!("{}/chat/completions", self.req_config.base_url.trim_end_matches('/'));
-
-        // let chat_req = ChatRequest {
-        //     model: model.to_string(),
-        //     messages,
-        //     extra: request.extra_params.clone(),
-        // };
 
         let req_body_str = {
             let mut chat_request_body = json!({
@@ -68,18 +60,19 @@ impl OpenAIChatProvider {
                 "messages": messages,
             });
 
-
-            // 打印trace日志
-
             if let Some(extra_params) = &self.req_config.extra_param {
                 json_value_merge(&mut chat_request_body, extra_params);
             }
 
+            // 序列化失败靠 #[from] 自动转 RequestSerialize
             let json_text = serde_json::to_string(&chat_request_body)?;
-            tracing::trace!(body = %serde_json::to_string_pretty(&chat_request_body).unwrap_or_else(|e| {
-                warn!("chat request to string pretty fail: {}", e);
-                json_text.to_string()
-            }) , "LLM chat request body");
+            tracing::trace!(
+                body = %serde_json::to_string_pretty(&chat_request_body).unwrap_or_else(|e| {
+                    tracing::warn!("chat request to_string_pretty fail: {}", e);
+                    json_text.clone()
+                }),
+                "LLM chat request body"
+            );
 
             json_text
         };
@@ -91,9 +84,6 @@ impl OpenAIChatProvider {
             "LLM chat request sending"
         );
 
-
-        
-
         let resp = self
             .client
             .post(&url)
@@ -104,46 +94,33 @@ impl OpenAIChatProvider {
             .await
             .map_err(|e| {
                 tracing::error!(model = %self.req_config.model_id, url = %url, error = %e, "LLM chat request send failed");
-                anyhow!("OpenAI request failed: {}", e)
+                LlmProviderError::Network(e)
             })?;
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             tracing::error!(model = %self.req_config.model_id, status = %status, body = %body, "LLM chat API error response");
-            return Err(anyhow!("OpenAI API error {}: {}", status, body));
+            return Err(LlmProviderError::HttpStatus { status: status.as_u16(), body });
         }
 
-        let resp_body = resp
-            .text()
-            .await
-            .map_err(|e| anyhow!("failed to read OpenAI response: {}", e))?;
+        // 读响应体失败靠 #[from] 自动转 Network
+        let resp_body = resp.text().await?;
 
         let chat_resp: ChatResponse = serde_json::from_str(&resp_body).map_err(|e| {
             let preview = &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))];
             tracing::error!(error = %e, body_preview = %preview, "LLM chat response parse failed");
-            anyhow!("failed to parse OpenAI response: {} | body: {}", e, preview)
+            LlmProviderError::ResponseParse { source: e, body: preview.to_string() }
         })?;
 
         let choice = chat_resp.choices.first();
         let text = choice.map(|c| c.message.content.clone()).unwrap_or_default();
-        let truncated = choice
-            .and_then(|c| c.finish_reason.as_deref())
-            .map(|r| r == "length")
-            .unwrap_or(false);
-
-        if truncated {
-            tracing::warn!(
-                model = %self.req_config.model_id,
-                text_chars = text.chars().count(),
-                "LLM response truncated (finish_reason=length)"
-            );
-        }
+        let finish = choice.and_then(|c| c.finish_reason.as_deref());
 
         tracing::debug!(
-            model = %self.req_config.model_id,
+            model = self.req_config.model_id,
             result_chars = text.chars().count(),
-            truncated,
+            finish_reason = finish.unwrap_or("none"),
             prompt_tokens = chat_resp.usage.prompt_tokens,
             completion_tokens = chat_resp.usage.completion_tokens,
             total_tokens = chat_resp.usage.total_tokens,
@@ -152,6 +129,14 @@ impl OpenAIChatProvider {
             "LLM chat response received"
         );
         tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM chat response text");
-        Ok(LlmCompletion { text, truncated })
+
+        match finish {
+            None | Some("stop") => Ok(text),
+            Some("length") => Err(LlmProviderError::AbnormalFinish(AbnormalFinishReason::Length(text))),
+            Some(other) => {
+                tracing::warn!(finish_reason = other, "unhandled abnormal finish_reason, returning text as-is");
+                Ok(text)
+            }
+        }
     }
 }

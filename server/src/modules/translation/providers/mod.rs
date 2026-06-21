@@ -3,15 +3,7 @@ pub mod openai_responses;
 
 use crate::config::ProviderKind;
 use crate::modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage};
-use anyhow::Result;
 use serde::Deserialize;
-
-/// LLM 单次调用的完整返回结果
-pub struct LlmCompletion {
-    pub text: String,
-    /// true 表示 finish_reason == "length"，响应被截断，内容可能不完整
-    pub truncated: bool,
-}
 
 /// OpenAI 兼容 API 返回的 token 用量
 #[derive(Default, Deserialize)]
@@ -40,12 +32,66 @@ pub struct CompletionTokensDetails {
     pub reasoning_tokens: u32,
 }
 
-#[derive(thiserror::Error, Debug)]
+/// LLM 返回了非 "stop" 的异常 finish_reason。
+/// 本期仅实现 Length；未来 ContentFilter 等在此枚举扩展即可，
+/// 无需改动 LlmProviderError 其他变体或 LlmClient 主 match 骨架（OCP）。
+#[derive(Debug, thiserror::Error)]
+pub enum AbnormalFinishReason {
+    /// finish_reason=length：因最大长度被截断，携带已生成的部分文本。
+    /// 由 LlmClient 续写拼接，不向上层暴露。
+    #[error("finish_reason=length")]
+    Length(String),
+
+    // —— 未来扩展（本期不实现，仅预留位置）——
+    // #[error("finish_reason=content_filter")]
+    // ContentFilter { partial: String },
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum LlmProviderError {
-    #[error("模型返回被截断, 原始返回文本: {0}", )]
-    Truncated(String),  // 返回被截断
-    
-    
+    /// 请求体序列化失败（输入不合法）。
+    #[error("LLM request body serialize failed: {0}")]
+    RequestSerialize(#[from] serde_json::Error),
+
+    /// 网络层错误：连接失败 / 超时 / 读响应体失败。
+    #[error("LLM network request failed: {0}")]
+    Network(#[from] reqwest::Error),
+
+    /// API 返回非 2xx，保留状态码供上层重试判断
+    #[error("LLM API error: status={status}, body={body}")]
+    HttpStatus { status: u16, body: String },
+
+    /// 响应 JSON 解析失败。body 为调用方提供的预览文本，便于排查。
+    #[error("LLM response parse failed: {source}, body={body}")]
+    ResponseParse {
+        source: serde_json::Error,
+        body: String,
+    },
+
+    /// 异常 finish_reason（聚合入口）
+    #[error("abnormal finish: {0}")]
+    AbnormalFinish(AbnormalFinishReason),
+
+    /// 续写累积长度超过安全上限，防 LLM 死循环。
+    /// 参数为触发上限的阈值（MAX_CONTINUATION_CHARS），非实际累积长度。
+    #[error("LLM continuation exceeded {0} chars")]
+    ContinuationExceeded(usize),
+
+    /// 续写轮次超过上限，防 LLM 无限续写。
+    /// 参数为轮次上限（MAX_CONTINUATION_ROUNDS）。
+    #[error("LLM continuation exceeded {0} rounds")]
+    ContinuationRoundsExceeded(usize),
+}
+
+impl LlmProviderError {
+    /// 重试决策依据：仅网络错误与 5xx/429 值得重试。
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            LlmProviderError::Network(_) => true,
+            LlmProviderError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
+            _ => false,
+        }
+    }
 }
 
 /// 运行时 LLM 后端实例枚举
@@ -55,10 +101,10 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
-    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<LlmCompletion> {
+    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<String, LlmProviderError> {
         match self {
             LlmProvider::OpenAIChat(p) => p.complete(messages).await,
-            LlmProvider::OpenAIResponses(_) => todo!("未实现resonses接口的provider"),
+            LlmProvider::OpenAIResponses(_) => todo!("未实现responses接口的provider"),
         }
     }
 
