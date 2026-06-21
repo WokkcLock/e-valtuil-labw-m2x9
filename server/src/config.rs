@@ -46,6 +46,21 @@ pub enum ProviderKind {
     OpenaiResponses,
 }
 
+/// model 支持的 response_format 能力上限。默认 None（不支持）。
+/// strict 模式当前仅在 JsonSchema 档触发；JsonObject 档为预留，续写路径不启用 strict。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseFormatTier {
+    None,
+    JsonObject,
+    JsonSchema,
+}
+impl Default for ResponseFormatTier {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
 impl ProviderKind {
     fn parse(value: &str) -> Result<Self> {
         match value {
@@ -86,6 +101,8 @@ impl AsRef<LlmProviderConfig> for LlmProviderConfig {
 pub struct LlmModelConfig {
     pub extra_params: serde_json::Value,
     pub segment_size: Option<usize>,
+    /// model 支持的 response_format 能力上限，默认 None
+    pub response_format: ResponseFormatTier,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +157,7 @@ impl Config {
                     LlmModelConfig {
                         extra_params,
                         segment_size: m.segment_size,
+                        response_format: m.response_format,
                     },
                 );
             }
@@ -354,6 +372,8 @@ struct RawProviderConfig {
 struct RawModelConfig {
     extra_params: Option<toml::Value>,
     segment_size: Option<usize>,
+    #[serde(default)]
+    response_format: ResponseFormatTier,
 }
 
 fn default_log_level() -> String {
@@ -437,4 +457,36 @@ fn default_true() -> bool {
 }
 fn default_false() -> bool {
     false
+}
+
+#[cfg(test)]
+mod response_format_tests {
+    use super::*;
+
+    #[test]
+    fn tier_serde_snake_case() {
+        let none: ResponseFormatTier = serde_json::from_str("\"none\"").unwrap();
+        assert_eq!(none, ResponseFormatTier::None);
+        let obj: ResponseFormatTier = serde_json::from_str("\"json_object\"").unwrap();
+        assert_eq!(obj, ResponseFormatTier::JsonObject);
+        let schema: ResponseFormatTier = serde_json::from_str("\"json_schema\"").unwrap();
+        assert_eq!(schema, ResponseFormatTier::JsonSchema);
+    }
+
+    #[test]
+    fn tier_default_is_none() {
+        assert_eq!(ResponseFormatTier::default(), ResponseFormatTier::None);
+    }
+
+    #[test]
+    fn tier_serde_roundtrip() {
+        let s = serde_json::to_string(&ResponseFormatTier::JsonSchema).unwrap();
+        assert_eq!(s, "\"json_schema\"");
+    }
+
+    #[test]
+    fn tier_unknown_rejected() {
+        // 锁定：不接受 OpenAI 的 "auto" 档等未知值，防用户误填后静默降级为 None
+        assert!(serde_json::from_str::<ResponseFormatTier>("\"auto\"").is_err());
+    }
 }

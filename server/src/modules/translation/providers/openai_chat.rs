@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
-use super::{AbnormalFinishReason, LlmProviderError, Usage};
+use super::{ProviderExecConfig, ResponseFormatSpec, LlmProviderError, Usage};
 use crate::{
     modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage},
     utils::json_helper::json_value_merge,
@@ -48,21 +48,47 @@ impl OpenAIChatProvider {
         }
     }
 
-    pub async fn complete(
+    /// 发送一次 chat 请求。system 现造（clone 字符串，廉价），与 history 引用拼接，**不 clone history**。
+    /// response_format 按 cfg 分级构造；extra_params 从 cfg（已合并）merge。
+    pub async fn execute(
         &self,
-        messages: &Vec<LlmMessage>,
+        system: &str,
+        history: &Vec<LlmMessage>,
+        cfg: &ProviderExecConfig<'_>,
     ) -> Result<String, LlmProviderError> {
         let url = format!("{}/chat/completions", self.req_config.base_url.trim_end_matches('/'));
 
         let req_body_str = {
+            // system 每次现造（仅 clone system 字符串）
+            let system_msg = LlmMessage::system(system);
+            // 引用拼接 [system, ...history]，不 clone history 内容
+            let msgs: Vec<&LlmMessage> = std::iter::once(&system_msg)
+                .chain(history.iter())
+                .collect();
+
             let mut chat_request_body = json!({
                 "model": self.req_config.model_id,
-                "messages": messages,
+                "messages": msgs,
             });
 
-            if let Some(extra_params) = &self.req_config.extra_param {
-                json_value_merge(&mut chat_request_body, extra_params);
+            // response_format 按 cfg 分级构造
+            match &cfg.response_format {
+                ResponseFormatSpec::None => {}
+                ResponseFormatSpec::JsonObject => {
+                    chat_request_body["response_format"] = json!({ "type": "json_object" });
+                }
+                ResponseFormatSpec::JsonSchema { schema } => {
+                    // name 取自 schema 的 title（schemars 生成的 schema 含 title，如 "BootstrapState"）
+                    let name = schema.get("title").and_then(|t| t.as_str()).unwrap_or("output");
+                    chat_request_body["response_format"] = json!({
+                        "type": "json_schema",
+                        "json_schema": { "name": name, "strict": true, "schema": schema }
+                    });
+                }
             }
+
+            // extra_params（已由 client 合并 config ⊕ agent）merge 进请求体
+            json_value_merge(&mut chat_request_body, cfg.extra_params);
 
             // 序列化失败靠 #[from] 自动转 RequestSerialize
             let json_text = serde_json::to_string(&chat_request_body)?;
@@ -73,14 +99,13 @@ impl OpenAIChatProvider {
                 }),
                 "LLM chat request body"
             );
-
             json_text
         };
 
         tracing::debug!(
             model = self.req_config.model_id,
             url = %url,
-            msg_count = messages.len(),
+            msg_count = history.len() + 1, // +1 for system
             "LLM chat request sending"
         );
 
@@ -132,7 +157,9 @@ impl OpenAIChatProvider {
 
         match finish {
             None | Some("stop") => Ok(text),
-            Some("length") => Err(LlmProviderError::AbnormalFinish(AbnormalFinishReason::Length(text))),
+            Some("length") => Err(LlmProviderError::AbnormalFinish(
+                super::AbnormalFinishReason::Length(text),
+            )),
             Some(other) => {
                 tracing::warn!(finish_reason = other, "unhandled abnormal finish_reason, returning text as-is");
                 Ok(text)

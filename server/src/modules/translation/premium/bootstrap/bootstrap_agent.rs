@@ -5,19 +5,48 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::Config,
-    modules::translation::llm_client::{LlmClient, LlmMessage},
+    modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest},
 };
 
 const MAX_RETRIES: usize = 5;
 
-fn build_system_prompt(target_language: &str) -> String {
-    let schema = schemars::schema_for!(BootstrapState);
-    let schema_json =
-        serde_json::to_string_pretty(&schema).expect("BootstrapState schema serialization failed");
+/// Phase 1（strict）用：任务 + 字段说明，不含 JSON Schema 文本、不含防御文案。
+/// strict 由 response_format 在解码层强制合规，无需 prompt 提示 schema/防御。
+fn build_system_prompt_strict(target_language: &str) -> String {
+    format!(
+        r#"You are a literary analyst running an incremental analysis pipeline.
+You will receive:
+1. The current analysis state (JSON), or a notice that this is the first section.
+2. A new section of text to analyze.
 
-    // 具体实例：明确告诉 LLM "输出长这样"，而不是 schema 元描述。
-    // 字段名严格对齐 BootstrapState，描述用 target_lang（中文示例），verbatim 字段保留源语言。
-    // 用一个与原文无关的虚构故事，避免 LLM 把示例当作真实证据拷贝。
+target_language: {target_lang}
+Your task: merge findings from the new section into the existing state and output the COMPLETE updated JSON.
+
+# Output format
+
+Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
+  source_language, genre, tone, narration, characters, terminology,
+  worldbuilding, style_notes, chapter_summary, open_questions, motifs
+
+# Rules
+
+- Output the FULL updated JSON every time. Merge, do not diff.
+- Refine earlier entries as you gain more evidence. Correct earlier mistakes.
+- Deduplicate characters and terms that refer to the same entity.
+- Update `chapter_summary` to reflect the cumulative narrative so far.
+- Extract only what the text evidences. Do not fabricate.
+- Keep characters ≤ 20 entries, terminology ≤ 30 entries.
+- Be concise. This JSON will be injected as translation context; every token counts.
+- No markdown fences, no commentary outside the JSON object."#,
+        target_lang = target_language,
+    )
+}
+
+/// Phase 2（fallback）用：任务 + 字段说明 + 完整 JSON Schema + 防御文案。
+/// schema 由调用方传入（BootStrapAgent 缓存），不再内部 schema_for!。
+fn build_system_prompt_fallback(target_language: &str, schema: &serde_json::Value) -> String {
+    let schema_json =
+        serde_json::to_string_pretty(schema).expect("BootstrapState schema serialization failed");
     format!(
         r#"You are a literary analyst running an incremental analysis pipeline.
 You will receive:
@@ -59,7 +88,7 @@ fields to the top level.
 - Be concise. This JSON will be injected as translation context; every token counts.
 - No markdown fences, no commentary outside the JSON object."#,
         target_lang = target_language,
-        schema = schema_json
+        schema = schema_json,
     )
 }
 
@@ -198,12 +227,21 @@ fn gen_user_text(state: &BootstrapState, segement_text: &str) -> anyhow::Result<
 pub struct BootStrapAgent {
     llm_client: Arc<LlmClient>,
     config: Arc<Config>,
+    /// 启动时缓存 BootstrapState 的 JSON Schema，所有 run_segment 复用（避免每次 schema_for!）。
+    schema: serde_json::Value,
 }
 
 impl BootStrapAgent {
     /// 从已有的 BootstrapState 恢复（断点续传）
     pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
-        Self { llm_client, config }
+        // schema_for! 只在此执行一次（运行时类型反射，昂贵）
+        let schema = serde_json::to_value(schemars::schema_for!(BootstrapState))
+            .expect("BootstrapState schema serialization failed");
+        Self {
+            llm_client,
+            config,
+            schema,
+        }
     }
 
     /// 调用 LLM，续写已下沉到 LlmClient::complete，此处直接调用。
@@ -222,13 +260,11 @@ impl BootStrapAgent {
         );
 
         let user_content = gen_user_text(state, segment_text)?;
-        // 稳定前缀：system 固定 → KV cache 命中
-        // state_json 在单 section retry 期间不变 → 也命中
-        let system_prompt = build_system_prompt(&self.config.translation_target_language);
-        let mut llm_history = vec![
-            LlmMessage::system(system_prompt),
-            LlmMessage::user(user_content),
-        ];
+        // history 不含 system（system 由 LlmRequest 单独传，按 Phase 切换 strict/fallback）
+        let mut llm_history: Vec<LlmMessage> = vec![LlmMessage::user(user_content)];
+        let strict_prompt = build_system_prompt_strict(&self.config.translation_target_language);
+        let fallback_prompt =
+            build_system_prompt_fallback(&self.config.translation_target_language, &self.schema);
 
         let mut last_bad_json: Option<String> = None;
         let mut last_err: Option<String> = None;
@@ -252,11 +288,21 @@ impl BootStrapAgent {
                 );
             }
 
-            let raw = match self.llm_client.complete(&mut llm_history).await {
+            let raw = match self
+                .llm_client
+                .complete(LlmRequest {
+                    history: &mut llm_history,
+                    system: &strict_prompt,
+                    fallback_system: Some(&fallback_prompt),
+                    schema: Some(&self.schema),
+                    extra_param_overlay: None,
+                })
+                .await
+            {
                 Ok(raw_res) => raw_res,
                 Err(err) => {
-                    todo!("[bootstrap_agent.run_segment] 未实现的llm_provider错误处理{:?}", err);
-                },
+                    anyhow::bail!("[bootstrap_agent.run_segment] llm error: {:?}", err);
+                }
             };
 
             tracing::debug!(

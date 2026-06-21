@@ -94,6 +94,23 @@ impl LlmProviderError {
     }
 }
 
+/// 一次 provider 请求的执行配置。client 按 Phase 构造，借用 LlmRequest 的数据。
+pub struct ProviderExecConfig<'a> {
+    pub response_format: ResponseFormatSpec<'a>,
+    /// 合并后的 extra_params（config ⊕ agent overlay）
+    pub extra_params: &'a serde_json::Value,
+}
+
+/// response_format 的具体形态。Phase 1 用 JsonSchema；Phase 2 续写用 None。
+pub enum ResponseFormatSpec<'a> {
+    None,
+    /// 本期 client 不构造此变体（续写路径用 None，strict 用 JsonSchema）。
+    /// 预留给未来「不续写的单次结构化」场景（provider 已支持构造）。
+    JsonObject,
+    /// json_schema strict：schema 借用 LlmRequest.schema，不 clone
+    JsonSchema { schema: &'a serde_json::Value },
+}
+
 /// 运行时 LLM 后端实例枚举
 pub enum LlmProvider {
     OpenAIChat(openai_chat::OpenAIChatProvider),
@@ -101,9 +118,15 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
-    pub async fn complete(&self, messages: &Vec<LlmMessage>) -> Result<String, LlmProviderError> {
+    /// 发送一次请求。system 与 history 分离：system 按 Phase 切换，history 借用续写。
+    pub async fn execute(
+        &self,
+        system: &str,
+        history: &Vec<LlmMessage>,
+        cfg: &ProviderExecConfig<'_>,
+    ) -> Result<String, LlmProviderError> {
         match self {
-            LlmProvider::OpenAIChat(p) => p.complete(messages).await,
+            LlmProvider::OpenAIChat(p) => p.execute(system, history, cfg).await,
             LlmProvider::OpenAIResponses(_) => todo!("未实现responses接口的provider"),
         }
     }
