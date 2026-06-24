@@ -28,5 +28,42 @@ echo "=== smoke tests ==="
 # Task 断言将在后续步骤追加于此标记下方
 # __APPEND_POINT__
 
+# --- Task 2: lib.jq ---
+# safe_fromjson: 合法 JSON 字符串 → 解析；非法 → null
+# 注意：jq 默认按 JSON 解析输入。要喂"字符串"输入，需用 JSON 字符串字面量
+# （外层引号包裹），否则裸 token / 对象会被 jq 当作已解析值，fromjson 报错。
+out=$(printf '%s' '"{\"a\":1}"' | jq -c "$(cat "$SCRIPTS/lib.jq")
+(. | safe_fromjson)")
+assert_eq "lib: safe_fromjson parses json" '{"a":1}' "$out"
+
+out=$(printf '%s' '"not-json"' | jq -c "$(cat "$SCRIPTS/lib.jq")
+(. | safe_fromjson)")
+assert_eq "lib: safe_fromjson returns null on bad" 'null' "$out"
+
+# trunc: 长字符串截断并标注
+out=$(echo '"abcdefghij"' | jq -r "$(cat "$SCRIPTS/lib.jq")
+(. | trunc(5))")
+assert_contains "lib: trunc marks tail" "$out" "truncated 5 chars"
+
+# trunc_body: .fields.body 被截断
+out=$(printf '%s' '{"fields":{"body":"'"$(printf 'x%.0s' {1..1000})"'"}}' \
+  | jq -r "$(cat "$SCRIPTS/lib.jq")
+trunc_body(50) | .fields.body | length")
+# 截断后 body 长度 = 50 前缀 + 24 后缀("...[truncated 950 chars]") = 74
+assert_eq "lib: trunc_body caps length" "74" "$out"
+
+# project: 丢弃 body，保留 message 与其它 fields
+out=$(printf '%s' '{"timestamp":"t","level":"INFO","target":"tg","fields":{"message":"m","body":"BIG","k":1}}' \
+  | jq -c "$(cat "$SCRIPTS/lib.jq")
+project")
+assert_eq "lib: project drops body" \
+  '{"timestamp":"t","level":"INFO","target":"tg","message":"m","fields":{"k":1}}' "$out"
+
+# project_with_body: 保留截断后的 body
+out=$(printf '%s' '{"timestamp":"t","level":"INFO","target":"tg","fields":{"message":"m","body":"'"$(printf 'x%.0s' {1..100})"'","k":1}}' \
+  | jq -c "$(cat "$SCRIPTS/lib.jq")
+project_with_body(20)")
+assert_contains "lib: project_with_body keeps truncated body" "$out" "truncated"
+
 echo "=== result: $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]] || exit 1
