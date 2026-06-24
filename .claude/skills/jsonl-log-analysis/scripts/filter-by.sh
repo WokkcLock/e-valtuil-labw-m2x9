@@ -43,11 +43,13 @@ for i in "${!keys[@]}"; do
     *) rgpat="\"${k}\":\"${v}\"";;
   esac
   if [[ "$k" =~ $top_level_re ]]; then jpath=".${k}"; else jpath=".fields.${k}"; fi
-  selects+="select(${jpath} == ${jval}) and "
+  # 用管道链 select() 实现 AND：jq 中 `and` 优先级高于 `|` 且会把对象求值为布尔，
+  # 因此多条件必须链式 select(c1) | select(c2)，每个 select 原样透传匹配的输入。
+  selects+="select(${jpath} == ${jval}) | "
   # 用第一个 rg 模式粗筛（多条件时其余由 jq 兜底）
   [[ $i -eq 0 ]] && primary="$rgpat"
 done
-selects="${selects% and }"   # 去尾 " and "
+selects="${selects% | }"   # 去尾 " | "
 
 # 2) 两段式：rg 粗筛 -> jq 精确 select + project
 rg -F -N -- "$primary" "$LOG" 2>/dev/null \

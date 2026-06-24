@@ -86,6 +86,14 @@ assert_contains "filter-by: level=ERROR hits api error" "$fb2" 'LLM chat API err
 fb3="$("$SCRIPTS/filter-by.sh" "$FIXTURE" --key chapter_idx --val 999 --val-type number)"
 assert_eq "filter-by: no-match yields empty" "" "$(printf '%s' "$fb3" | tr -d ' \n')"
 
+# 多条件 AND：level=ERROR 且 target=openai_chat —— 命中 LLM chat API error response，
+# 且输出必须是真实数据（非 jq `and` 优先级 bug 产生的 null 对象）
+fb4="$("$SCRIPTS/filter-by.sh" "$FIXTURE" --key level --val ERROR \
+        --key target --val 'elab_server::modules::translation::providers::openai_chat')"
+assert_contains "filter-by: multi-AND hits api error" "$fb4" 'LLM chat API error response'
+assert_eq "filter-by: multi-AND preserves real level (not null-bug)" "1" \
+  "$(printf '%s\n' "$fb4" | jq -r 'select(.level=="ERROR") | 1' 2>/dev/null | head -1)"
+
 # --- Task 5: errors.sh ---
 er="$("$SCRIPTS/errors.sh" "$FIXTURE")"
 err_lines=$(printf '%s\n' "$er" | grep -cE '"level":"(ERROR|WARN)"')
