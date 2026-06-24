@@ -65,5 +65,14 @@ out=$(printf '%s' '{"timestamp":"t","level":"INFO","target":"tg","fields":{"mess
 project_with_body(20)")
 assert_contains "lib: project_with_body keeps truncated body" "$out" "truncated"
 
+# --- Task 3: overview.sh ---
+ov="$("$SCRIPTS/overview.sh" "$FIXTURE")"
+# level 计数行存在
+assert_contains "overview: lists DEBUG count"  "$ov" 'DEBUG'
+assert_contains "overview: lists level header" "$ov" '== level counts =='
+assert_contains "overview: time span header"   "$ov" '== time span =='
+assert_contains "overview: big lines header"   "$ov" '== big lines'
+assert_contains "overview: detects big body line" "$ov" 'LLM chat request body'
+
 echo "=== result: $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]] || exit 1
