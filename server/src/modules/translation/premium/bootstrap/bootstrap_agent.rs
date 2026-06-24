@@ -128,7 +128,7 @@ pub struct CharacterEntry {
     /// 1-2 sentence personality and role description. Write in target_lang.
     pub traits: String,
     /// Other names, nicknames, or titles. Keep verbatim in the original language; do NOT translate.
-    /// 任意可空：不是所有角色都有别名；缺失时按空数组处理。
+    /// Optional by default: Not all characters have aliases; treat as empty array when missing
     #[serde(default)]
     pub aliases: Vec<String>,
 }

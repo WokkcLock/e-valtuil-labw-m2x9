@@ -14,6 +14,9 @@ use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConne
 use tracing::info;
 use uuid::Uuid;
 
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
+
 use elab_server::config::Config;
 use elab_server::contants::{chapter_section_status, chapter_status};
 use elab_server::db;
@@ -30,19 +33,22 @@ const DB_PATH: &str = "tmp-dir/premium_test.db";
 async fn main() -> Result<()> {
     // 初始化火焰图
 
-    // 初始化日志不然看不见,
-    // 这里配置了elab_server和premium(本example模块)因为上面的trace只配置了elab_server模块下的日志等级
-    // 注意假如不配置 premium 的日志等级，使用类似info!打印的日志是看不到的
-    tracing_subscriber::fmt()
-        .with_env_filter("elab_server=trace,premium=info")
+    // 初始化日志：文件（JSON，持久化可查询）+ console（人类可读）
+    // 日志写到 ./logs/premium.log.YYYY-MM-DD（按天 rolling）
+    // let now_time_str = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    // let file_appender = tracing_appender::rolling::never("tmp-dir/logs", & format!("premium-example-{}.log", now_time_str));
+
+    // 暂时固定一个日志
+    /let file_appender = tracing_appender::rolling::never("tmp-dir/logs", "premium-example-20260624-175444.log");
+    let (file_writer, _log_guard) = tracing_appender::non_blocking(file_appender);
+
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "elab_server=trace,premium=trace".into()))
+        .with(tracing_subscriber::fmt::layer().json().with_writer(file_writer))   // 文件：JSON（jq 可查）
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))      // console：人类可读
         .init();
 
-    // let epub_path = Path::new("tmp-dir/exak.epub");
-    //
-    // let epub_path = Path::new("tmp-dir/exac.epub"); // 小市民
-    // let db = init_db(true).await?;
-    // let novel_id = import_epub(&db, epub_path).await?;
-    // println!("novel_id: {}", novel_id);
     
     clear_run().await?;
     Ok(())
@@ -54,13 +60,13 @@ async fn int_run(novel_id: &str) -> Result<()> {
     
     let db = init_db(false).await?;
     let (config, llm_client) = init_dep_mid()?;
-    let guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
+    let _flame_guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
 
 
     run_with_id(novel_id, db, config, llm_client).await?;
 
     // 输出火焰图
-    if let Ok(report) = guard.report().build() {
+    if let Ok(report) = _flame_guard.report().build() {
         // 本模块是premium，然后, 上面没有配置 premium 的 env, 下面日志打印不出来。
         // 因为上面的trace只配置了elab_server模块下的日志等级
         info!("开始输出premium example 火焰图");
@@ -78,13 +84,13 @@ async fn clear_run() -> Result<()> {
     let db = init_db(true).await?;
     let novel_id = import_epub(&db, epub_path).await?;
     let (config, llm_client) = init_dep_mid()?;
-    let guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
+    let _flame_guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
 
 
     run_with_id(&novel_id, db, config, llm_client).await?;
 
     // 输出火焰图
-    if let Ok(report) = guard.report().build() {
+    if let Ok(report) = _flame_guard.report().build() {
         // 本模块是premium，然后, 上面没有配置 premium 的 env, 下面日志打印不出来。
         // 因为上面的trace只配置了elab_server模块下的日志等级
         info!("开始输出premium example 火焰图");

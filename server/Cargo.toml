@@ -29,8 +29,9 @@ rand = "0.9"
 
 # Utils
 uuid = { version = "1", features = ["v7", "serde"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "time", "local-time"] }
+tracing = { version = "0.1", features = ["max_level_trace"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "time", "local-time", "json"] }
+tracing-appender = "0.2"
 time = { version = "0.3", features = ["local-offset"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"

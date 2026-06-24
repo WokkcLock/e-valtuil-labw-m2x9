@@ -1,0 +1,47 @@
+{
+	"name": "main",
+	"columns": [
+		{
+			"id": "624901",
+			"name": "timestamp",
+			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['timestamp'] }\n}",
+			"idx": 1,
+			"width": 150
+		},
+		{
+			"id": "177136",
+			"name": "level",
+			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['level'] }\n}",
+			"idx": 2,
+			"width": 150,
+			"faceted": true
+		},
+		{
+			"id": "448922",
+			"name": "fields",
+			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['fields'] }\n}",
+			"idx": 3,
+			"width": 550
+		},
+		{
+			"id": "524073",
+			"name": "target",
+			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['target'] }\n}",
+			"idx": 4,
+			"width": 321
+		}
+	],
+	"settings": {
+		"leftColWidth": 300,
+		"drawerColWidth": 900,
+		"maxMessages": 1000,
+		"middlewares": [
+			{
+				"id": "m_226986",
+				"name": "parse_field_body",
+				"handlerTsCode": "(line: Message): Message | void => {\n    const body = line.json_content?.fields?.body;\n    if (body && typeof body === 'string') {\n      try {\n        line.json_content.fields.body = JSON.parse(body); // 字符串变对象\n      } catch(e) {}\n    }\n    return line;\n  }"
+			}
+		],
+		"entriesOrder": "desc"
+	}
+}
