@@ -98,5 +98,19 @@ erc="$("$SCRIPTS/errors.sh" "$FIXTURE" --context 2)"
 ctx_lines=$(printf '%s\n' "$erc" | grep -c '"level"')
 assert_eq "errors: --context widens output (>8)" "1" "$([ $(printf '%s\n' "$erc" | grep -c '"level"') -gt 8 ] && echo 1 || echo 0)"
 
+# --- Task 6: trace-flow.sh ---
+tf="$("$SCRIPTS/trace-flow.sh" "$FIXTURE" --chapter-idx 0)"
+assert_contains "trace-flow: chapter 0 shows bootstrap state" "$tf" 'bootstrap: state updated'
+# 默认不含完整 body
+assert_eq "trace-flow: default excludes body field" "1" \
+  "$([ -z "$(printf '%s\n' "$tf" | jq -r '.fields.body // empty' 2>/dev/null)" ] && echo 1 || echo 0)"
+
+# --with-body 出现截断 body
+# 注：fixture 中带 body 的 LLM 行（openai_chat target）不带 chapter_idx，故此处
+# 仅按 target 过滤以获得含 body 的行，验证 --with-body 机制。
+tfb="$("$SCRIPTS/trace-flow.sh" "$FIXTURE" --target 'elab_server::modules::translation::providers::openai_chat' --with-body)"
+assert_eq "trace-flow: --with-body includes body field" "1" \
+  "$([ -n "$(printf '%s\n' "$tfb" | jq -r '.fields.body // empty' 2>/dev/null)" ] && echo 1 || echo 0)"
+
 echo "=== result: $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]] || exit 1
