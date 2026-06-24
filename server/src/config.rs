@@ -85,6 +85,8 @@ pub struct LlmProviderConfig {
     /// bootstrap 一次 LLM 调用的参考文本大小（scalar 数），
     /// 按 section 累积逼近但不超过此值。与模型上下文窗口相关，留有余量。
     pub segment_size: usize,
+    /// 翻译 segment 目标大小（scalar 数）；翻译输出规模相关，默认 10000
+    pub translation_segment_size: usize,
     /// 每分钟允许的 LLM 请求总数，None 则不限流
     pub rate_limit_per_min: Option<u32>,
     /// 同时进行的最大 LLM 请求数
@@ -171,6 +173,7 @@ impl Config {
                     default_model: p.default_model,
                     default_temperature: p.default_temperature,
                     segment_size: p.segment_size,
+                    translation_segment_size: p.translation_segment_size,
                     rate_limit_per_min: p.rate_limit_per_min,
 
                     max_concurrency: p.max_concurrency,
@@ -359,6 +362,8 @@ struct RawProviderConfig {
     /// bootstrap 单次调用参考文本大小（scalar 数），留余量约为上下文窗口的 30-40%
     #[serde(default = "default_segment_size")]
     segment_size: usize,
+    #[serde(default = "default_translation_segment_size")]
+    translation_segment_size: usize,
     /// 每分钟允许的 LLM 请求总数，不配置则不限流
     rate_limit_per_min: Option<u32>,
     /// 同时进行的最大 LLM 请求数
@@ -424,6 +429,9 @@ fn default_section_split_target_scalar_count() -> i32 {
 /// 128k context window 约留 30% 给 segment，约 40k scalar（1 汉字 ≈ 1.5 token）
 fn default_segment_size() -> usize {
     20_000
+}
+fn default_translation_segment_size() -> usize {
+    10000
 }
 fn default_prefetch_window_size() -> i32 {
     3

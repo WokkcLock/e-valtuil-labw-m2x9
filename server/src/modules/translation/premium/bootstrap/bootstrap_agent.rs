@@ -143,13 +143,13 @@ pub struct TerminologyEntry {
     pub description: String,
 }
 
-/// Bootstrap 过程中的完整内部状态
-///
-/// 反序列化严格模式：所有顶层字段必填，不允许 `#[serde(default)]` 兜底。
-/// 设计意图：LLM 若返回不完整 / schema-echo / 字段名错误，
-/// 必须在 `parse_state` 立刻失败触发 run_segment 的 retry 循环，
-/// 而不是静默落入 `BootstrapState::default()` 导致 checkpoint 全空。
-/// `Default` 仅用于初始化 `CheckpointState`，不参与反序列化。
+//Bootstrap 过程中的完整内部状态
+//
+//反序列化严格模式：所有顶层字段必填，不允许 `#[serde(default)]` 兜底。
+//设计意图：LLM 若返回不完整 / schema-echo / 字段名错误，
+//必须在 `parse_state` 立刻失败触发 run_segment 的 retry 循环，
+//而不是静默落入 `BootstrapState::default()` 导致 checkpoint 全空。
+//`Default` 仅用于初始化 `CheckpointState`，不参与反序列化。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 pub struct BootstrapState {
     /// Detected language of the source text. Use the English identifier (e.g. "Japanese", "Chinese", "English").

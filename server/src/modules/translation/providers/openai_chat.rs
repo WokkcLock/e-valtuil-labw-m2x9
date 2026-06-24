@@ -206,7 +206,7 @@ impl OpenAIChatProvider {
             reasoning_tokens = chat_resp.usage.completion_tokens_details.reasoning_tokens,
             "LLM chat response received"
         );
-        tracing::trace!(text_preview = %text[..text.floor_char_boundary(text.len())], "LLM chat response text");
+        tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM chat response text");
 
         match finish {
             None | Some("stop") => Ok(text),

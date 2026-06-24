@@ -37,7 +37,7 @@ pub mod glossary_term_type {
 
 pub mod glossary_status {
     pub const FROZEN: &str = "frozen";
-    pub const APPROVED: &str = "aprroved";
+    pub const APPROVED: &str = "approved";
     pub const REJECTED: &str = "rejected";
     pub const SUPERSEDED: &str = "superseded";
 }

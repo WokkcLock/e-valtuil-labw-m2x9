@@ -2,6 +2,8 @@ pub mod agents;
 pub mod context;
 pub mod orchestrator;
 pub mod bootstrap;
+pub mod segment;
+pub mod types;
 
 use std::sync::Arc;
 
@@ -26,10 +28,13 @@ impl PremiumPipeline {
     /// 从 backend-config.toml 初始化：读取配置 → 连接 DB → 创建 LlmClient
     pub async fn run(&self, novel_id: &str) -> AppResult<()> {
         self.bootstrap(novel_id).await?;
-        // 为了输出火焰图，这里直接返回
+        let orch = orchestrator::Orchestrator::new(
+            self.db.clone(),
+            Arc::clone(&self.llm_client),
+            Arc::clone(&self.config),
+        );
+        orch.run_chapter_loop(novel_id).await?;
         Ok(())
-        // let _orchestrator = orchestrator::Orchestrator::new(self.db.clone());
-        // todo!("PremiumPipeline::run")
     }
 
     /// 全书 bootstrap

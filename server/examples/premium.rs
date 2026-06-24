@@ -29,7 +29,6 @@ const DB_PATH: &str = "tmp-dir/premium_test.db";
 #[tokio::main]
 async fn main() -> Result<()> {
     // 初始化火焰图
-    let guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
 
     // 初始化日志不然看不见,
     // 这里配置了elab_server和premium(本example模块)因为上面的trace只配置了elab_server模块下的日志等级
@@ -39,15 +38,24 @@ async fn main() -> Result<()> {
         .init();
 
     // let epub_path = Path::new("tmp-dir/exak.epub");
-
+    //
     // let epub_path = Path::new("tmp-dir/exac.epub"); // 小市民
     // let db = init_db(true).await?;
     // let novel_id = import_epub(&db, epub_path).await?;
     // println!("novel_id: {}", novel_id);
+    
+    clear_run().await?;
+    Ok(())
+    
+}
 
-    let novel_id = "n_test_019ed167-afb1-7f12-aa16-70446e5f509f";
+/// 通过novel_id 中断重新运行
+async fn int_run(novel_id: &str) -> Result<()> {
+    
+    let db = init_db(false).await?;
+    let (config, llm_client) = init_dep_mid()?;
+    let guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
 
-    let (config, db, llm_client) = init_dep_mid().await?;
 
     run_with_id(novel_id, db, config, llm_client).await?;
 
@@ -63,14 +71,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn init_dep_mid() -> Result<(Config, DatabaseConnection, LlmClient)> {
+/// 清理数据库后重新运行
+async fn clear_run() -> Result<()> {
+
+    let epub_path = Path::new("tmp-dir/exac.epub"); // 小市民
+    let db = init_db(true).await?;
+    let novel_id = import_epub(&db, epub_path).await?;
+    let (config, llm_client) = init_dep_mid()?;
+    let guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
+
+
+    run_with_id(&novel_id, db, config, llm_client).await?;
+
+    // 输出火焰图
+    if let Ok(report) = guard.report().build() {
+        // 本模块是premium，然后, 上面没有配置 premium 的 env, 下面日志打印不出来。
+        // 因为上面的trace只配置了elab_server模块下的日志等级
+        info!("开始输出premium example 火焰图");
+        report
+            .flamegraph(std::fs::File::create("flame_su.svg").unwrap())
+            .unwrap();
+    }
+
+    Ok(())
+}
+
+fn init_dep_mid() -> Result<(Config, LlmClient)> {
     let config = Config::load()?;
 
     // 连接数据库/
-    let db = init_db(false).await?;
     let llm_client = LlmClient::with_provider_default_model(config.active_provider());
 
-    Ok((config, db, llm_client))
+    Ok((config, llm_client))
 }
 
 // ── 以下是实现 ──────────────────────────────────────────────────────────

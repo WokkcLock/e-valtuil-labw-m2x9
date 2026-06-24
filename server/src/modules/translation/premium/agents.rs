@@ -1,6 +1,9 @@
+use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use crate::config::Config;
 use crate::error::AppResult;
+use crate::modules::translation::llm_client::{LlmClient, LlmMessage, LlmRequest};
 
 /// Agent 上下文：每次 agent 调用接收的输入
 #[derive(Debug, Clone)]
@@ -23,37 +26,135 @@ pub trait TranslationAgent: Send + Sync {
     fn role(&self) -> &str;
 }
 
-/// section 翻译 agent（骨架）
-pub struct TranslatorAgent;
+use crate::modules::translation::premium::types::{
+    QaIssue, QaIssueKind, QaReport, Segment, TranslationOutput,
+};
 
-#[async_trait]
-impl TranslationAgent for TranslatorAgent {
-    async fn run(&self, _ctx: &AgentContext) -> AppResult<AgentOutput> {
-        todo!("TranslatorAgent: 调用 LLM 翻译 section")
-    }
-    fn role(&self) -> &str { "translator" }
+/// section 翻译 agent：调 LLM（response_format strict，per-section id 对齐）
+pub struct TranslatorAgent {
+    llm_client: Arc<LlmClient>,
+    config: Arc<Config>,
+    schema: serde_json::Value, // TranslationOutput 的 JSON Schema，启动时缓存
 }
 
-/// QA 检查 agent（骨架，程序优先）
+impl TranslatorAgent {
+    pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
+        let schema = serde_json::to_value(schemars::schema_for!(
+            crate::modules::translation::premium::types::TranslationOutput
+        ))
+        .expect("TranslationOutput schema serialization failed");
+        Self { llm_client, config, schema }
+    }
+
+    /// 翻译一个 segment。返回 per-section 译文（id 对齐）。
+    /// `book_prefix` / `chapter_prefix` 来自 ContextBuilder；`left_context` 是左邻已译（可选衔接）。
+    /// `qa_feedback`：repair 时传 QA 报告（首次翻译传 None）。
+    pub async fn translate(
+        &self,
+        segment: &Segment,
+        book_prefix: &str,
+        chapter_prefix: &str,
+        left_context: Option<&str>,
+        qa_feedback: Option<&str>,
+    ) -> anyhow::Result<TranslationOutput> {
+        let target_lang = &self.config.translation_target_language;
+        let system = format!(
+            "You are a literary translator. Target language: {target_lang}.\n\
+             Translate each section, keeping the section ids and order. Output per-section JSON.\n\n\
+             {book_prefix}\n\nChapter summary: {chapter_prefix}\n\n\
+             Output ONLY a JSON object: {{\"sections\":[{{\"id\":...,\"translation\":...}}]}} matching input section ids."
+        );
+        let mut user = format!("{}\n", segment.original_text_marked());
+        if let Some(lc) = left_context {
+            user.push_str(&format!("\nPrevious section's translation (for continuity):\n{}\n", lc));
+        }
+        if let Some(fb) = qa_feedback {
+            user.push_str(&format!("\nYour previous output failed QA:\n{}\nFix and re-output.\n", fb));
+        }
+
+        let mut history: Vec<LlmMessage> = vec![LlmMessage::user(user)];
+        let request = LlmRequest {
+            history: &mut history,
+            system: &system,
+            fallback_system: None,       // strict 失败直接 Err（不降级，靠上层 repair）
+            schema: Some(&self.schema),
+            extra_param_overlay: None,
+        };
+        let raw = self.llm_client.complete(request).await?;
+        let out: TranslationOutput = serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("parse TranslationOutput failed: {} | raw: {}", e, &raw[..raw.len().min(300)]))?;
+        Ok(out)
+    }
+}
+
+/// QA 检查 agent：纯程序检查（无 LLM）
 pub struct QaAgent;
 
-#[async_trait]
-impl TranslationAgent for QaAgent {
-    async fn run(&self, _ctx: &AgentContext) -> AppResult<AgentOutput> {
-        todo!("QaAgent: 检查段落数/schema/术语/引号/长度/漏译")
+impl QaAgent {
+    const LENGTH_RATIO_MIN: f64 = 0.3;
+    const LENGTH_RATIO_MAX: f64 = 3.0;
+
+    pub fn check(&self, segment: &Segment, output: &TranslationOutput) -> QaReport {
+        let mut issues = Vec::new();
+
+        // 1. id 集合匹配
+        let expected: std::collections::HashSet<&str> = segment.section_ids().into_iter().collect();
+        let actual: std::collections::HashSet<&str> =
+            output.sections.iter().map(|s| s.id.as_str()).collect();
+        if expected != actual {
+            let missing: Vec<&&str> = expected.difference(&actual).collect();
+            let extra: Vec<&&str> = actual.difference(&expected).collect();
+            issues.push(QaIssue {
+                kind: QaIssueKind::IdMismatch,
+                detail: format!("missing={:?} extra={:?}", missing, extra),
+            });
+        }
+
+        // 2. 长度比例（译文/原文，合理区间 0.3-3.0）
+        let orig_chars = segment.total_original_chars();
+        let trans_chars: usize = output.sections.iter().map(|s| s.translation.chars().count()).sum();
+        if orig_chars > 0 {
+            let ratio = trans_chars as f64 / orig_chars as f64;
+            if ratio < Self::LENGTH_RATIO_MIN || ratio > Self::LENGTH_RATIO_MAX {
+                issues.push(QaIssue {
+                    kind: QaIssueKind::LengthRatio,
+                    detail: format!("译文/原文 = {:.2}（orig={}, trans={}）", ratio, orig_chars, trans_chars),
+                });
+            }
+        }
+
+        if issues.is_empty() {
+            QaReport::pass()
+        } else {
+            QaReport::fail(issues)
+        }
     }
-    fn role(&self) -> &str { "qa" }
 }
 
-/// 修复 agent（骨架）
-pub struct RepairAgent;
+/// 修复 agent：带 QA 报告重译（复用 translator）
+pub struct RepairAgent {
+    translator: Arc<TranslatorAgent>,
+}
 
-#[async_trait]
-impl TranslationAgent for RepairAgent {
-    async fn run(&self, _ctx: &AgentContext) -> AppResult<AgentOutput> {
-        todo!("RepairAgent: QA 失败时定向修复")
+impl RepairAgent {
+    pub fn new(translator: Arc<TranslatorAgent>) -> Self {
+        Self { translator }
     }
-    fn role(&self) -> &str { "repair" }
+
+    /// 用 QA 报告作为反馈，重新翻译 segment
+    pub async fn repair(
+        &self,
+        segment: &Segment,
+        book_prefix: &str,
+        chapter_prefix: &str,
+        left_context: Option<&str>,
+        qa_report: &QaReport,
+    ) -> anyhow::Result<TranslationOutput> {
+        let feedback = qa_report.to_feedback();
+        self.translator
+            .translate(segment, book_prefix, chapter_prefix, left_context, Some(&feedback))
+            .await
+    }
 }
 
 /// 章级审校 agent（骨架）
@@ -87,4 +188,115 @@ impl TranslationAgent for BootstrapAgent {
         todo!("BootstrapAgent: 扫全书抽人物表/专名表/文风/摘要")
     }
     fn role(&self) -> &str { "bootstrap" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::translation::premium::types::*;
+
+    fn seg_with(ids: &[&str]) -> Segment {
+        Segment {
+            sections: ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (i, id.to_string(), format!("原文{}", id)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn qa_passes_when_all_ids_present() {
+        let seg = seg_with(&["s0", "s1"]);
+        let out = TranslationOutput {
+            sections: vec![
+                TranslatedSection { id: "s0".into(), translation: "译文0".into() },
+                TranslatedSection { id: "s1".into(), translation: "译文1".into() },
+            ],
+        };
+        let report = QaAgent.check(&seg, &out);
+        assert!(report.passed);
+    }
+
+    #[test]
+    fn qa_fails_on_missing_id() {
+        let seg = seg_with(&["s0", "s1"]);
+        let out = TranslationOutput {
+            sections: vec![
+                TranslatedSection { id: "s0".into(), translation: "译文0".into() },
+            ],
+        };
+        let report = QaAgent.check(&seg, &out);
+        assert!(!report.passed);
+        assert!(report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::IdMismatch)));
+    }
+
+    #[test]
+    fn qa_fails_on_extra_id() {
+        let seg = seg_with(&["s0"]);
+        let out = TranslationOutput {
+            sections: vec![
+                TranslatedSection { id: "s0".into(), translation: "译文0".into() },
+                TranslatedSection { id: "s9".into(), translation: "extra".into() },
+            ],
+        };
+        let report = QaAgent.check(&seg, &out);
+        assert!(!report.passed);
+    }
+
+    #[test]
+    fn qa_fails_on_length_ratio_too_short() {
+        let seg = seg_with(&["s0"]); // 原文 ~3 字符（"原文s0"）
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection { id: "s0".into(), translation: "x".into() }], // 1 字符，比例 <0.3
+        };
+        let report = QaAgent.check(&seg, &out);
+        assert!(!report.passed);
+    }
+
+    #[test]
+    fn qa_fails_on_id_misalignment() {
+        // 错位：输出了不存在的 id 同时漏了真正的 id（missing + extra 都非空）
+        let seg = seg_with(&["s0", "s1"]);
+        let out = TranslationOutput {
+            sections: vec![
+                TranslatedSection { id: "s0".into(), translation: "译文0".into() },
+                TranslatedSection { id: "so".into(), translation: "译文错位".into() }, // so≠s1
+            ],
+        };
+        let report = QaAgent.check(&seg, &out);
+        assert!(!report.passed);
+        let id_issue = report.issues.iter().find(|i| matches!(i.kind, QaIssueKind::IdMismatch));
+        assert!(id_issue.is_some(), "应有 IdMismatch issue");
+        let detail = id_issue.unwrap().detail.as_str();
+        assert!(detail.contains("s1"), "missing 应含 s1: {}", detail);  // s1 是 missing
+        assert!(detail.contains("so"), "extra 应含 so: {}", detail);   // so 是 extra
+    }
+
+    #[test]
+    fn qa_fails_on_length_ratio_too_long() {
+        // 原文短、译文过长 → ratio > 3.0
+        let seg = Segment {
+            sections: vec![(0, "s0".into(), "短".into())], // 1 字符
+        };
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection { id: "s0".into(), translation: "很长很长的译文内容".into() }], // 9 字符，ratio=9.0
+        };
+        let report = QaAgent.check(&seg, &out);
+        assert!(!report.passed);
+        assert!(report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::LengthRatio)));
+    }
+
+    #[test]
+    fn qa_passes_length_in_normal_range() {
+        // ratio 落在 [0.3, 3.0] → 不触发 LengthRatio
+        let seg = Segment {
+            sections: vec![(0, "s0".into(), "原文四个字".into())], // 5 字符
+        };
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection { id: "s0".into(), translation: "译文五个字哦".into() }], // 6 字符，ratio=1.2
+        };
+        let report = QaAgent.check(&seg, &out);
+        assert!(report.passed, "ratio=1.2 应在正常区间，但 issues={:?}", report.issues);
+    }
 }
