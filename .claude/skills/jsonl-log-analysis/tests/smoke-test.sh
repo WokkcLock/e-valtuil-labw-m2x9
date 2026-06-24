@@ -74,5 +74,17 @@ assert_contains "overview: time span header"   "$ov" '== time span =='
 assert_contains "overview: big lines header"   "$ov" '== big lines'
 assert_contains "overview: detects big body line" "$ov" 'LLM chat request body'
 
+# --- Task 4: filter-by.sh ---
+fb="$("$SCRIPTS/filter-by.sh" "$FIXTURE" --key chapter_idx --val 0 --val-type number)"
+assert_contains "filter-by: numeric chapter_idx=0 hits bootstrap" "$fb" 'bootstrap: state updated'
+
+# 字符串类型
+fb2="$("$SCRIPTS/filter-by.sh" "$FIXTURE" --key level --val ERROR)"
+assert_contains "filter-by: level=ERROR hits api error" "$fb2" 'LLM chat API error response'
+
+# 无匹配返回空但不崩
+fb3="$("$SCRIPTS/filter-by.sh" "$FIXTURE" --key chapter_idx --val 999 --val-type number)"
+assert_eq "filter-by: no-match yields empty" "" "$(printf '%s' "$fb3" | tr -d ' \n')"
+
 echo "=== result: $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]] || exit 1
