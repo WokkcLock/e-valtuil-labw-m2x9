@@ -112,5 +112,20 @@ tfb="$("$SCRIPTS/trace-flow.sh" "$FIXTURE" --target 'elab_server::modules::trans
 assert_eq "trace-flow: --with-body includes body field" "1" \
   "$([ -n "$(printf '%s\n' "$tfb" | jq -r '.fields.body // empty' 2>/dev/null)" ] && echo 1 || echo 0)"
 
+# --- Task 7: body-drill.sh ---
+# 默认安全投影：取第 2 行（首条 request body 行需先用 overview 定位；此处用 --message）
+bd="$("$SCRIPTS/body-drill.sh" "$FIXTURE" --message 'LLM chat request body' --count 1)"
+assert_eq "body-drill: default model" 'doubao-seed-2-0-lite-260428' \
+  "$(printf '%s\n' "$bd" | jq -r '.model // empty' | head -1)"
+assert_eq "body-drill: default messages_count=2" "2" \
+  "$(printf '%s\n' "$bd" | jq -r '.messages_count // empty' | head -1)"
+assert_eq "body-drill: default roles" '["system","user"]' \
+  "$(printf '%s\n' "$bd" | jq -c '.roles // empty' | head -1)"
+
+# 自定义路径
+bd2="$("$SCRIPTS/body-drill.sh" "$FIXTURE" --message 'LLM chat request body' --count 1 --path model,max_tokens)"
+assert_eq "body-drill: custom max_tokens" "30000" \
+  "$(printf '%s\n' "$bd2" | jq -r '.max_tokens // empty' | head -1)"
+
 echo "=== result: $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]] || exit 1
