@@ -86,5 +86,17 @@ assert_contains "filter-by: level=ERROR hits api error" "$fb2" 'LLM chat API err
 fb3="$("$SCRIPTS/filter-by.sh" "$FIXTURE" --key chapter_idx --val 999 --val-type number)"
 assert_eq "filter-by: no-match yields empty" "" "$(printf '%s' "$fb3" | tr -d ' \n')"
 
+# --- Task 5: errors.sh ---
+er="$("$SCRIPTS/errors.sh" "$FIXTURE")"
+err_lines=$(printf '%s\n' "$er" | grep -cE '"level":"(ERROR|WARN)"')
+assert_eq "errors: extracts exactly 8 ERROR/WARN" "8" "$err_lines"
+assert_contains "errors: includes translate failure" "$er" 'translate segment failed'
+assert_contains "errors: includes api error response" "$er" 'LLM chat API error response'
+
+# 上下文窗口
+erc="$("$SCRIPTS/errors.sh" "$FIXTURE" --context 2)"
+ctx_lines=$(printf '%s\n' "$erc" | grep -c '"level"')
+assert_eq "errors: --context widens output (>8)" "1" "$([ $(printf '%s\n' "$erc" | grep -c '"level"') -gt 8 ] && echo 1 || echo 0)"
+
 echo "=== result: $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]] || exit 1
