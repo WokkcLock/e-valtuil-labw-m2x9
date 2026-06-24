@@ -19,9 +19,11 @@ jq -r "${JQLIB}
 .target" "$LOG" | sort | uniq -c | sort -rn | head -15
 
 echo "== message counts (top 20) =="
-# 强制单行：把多行 message 折叠（换行→空格），避免污染频次统计
+# 强制单行：把多行 message 折叠（换行→空格），避免污染频次统计；
+# 并截断超长 message 值（个别 debug 行的 message 本身是巨大 JSON），防止灌入大正文
 jq -r "${JQLIB}
-.fields.message | gsub(\"\\n\"; \" \") | gsub(\"\\r\"; \" \")" "$LOG" \
+.fields.message | gsub(\"\\n\"; \" \") | gsub(\"\\r\"; \" \")
+| if length > 200 then .[0:200] + \"...\" else . end" "$LOG" \
   | sort | uniq -c | sort -rn | head -20
 
 echo "== time span =="

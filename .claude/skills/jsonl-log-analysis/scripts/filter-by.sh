@@ -52,6 +52,12 @@ done
 selects="${selects% | }"   # 去尾 " | "
 
 # 2) 两段式：rg 粗筛 -> jq 精确 select + project
-rg -F -N -- "$primary" "$LOG" 2>/dev/null \
+# 过滤后的结果集通常很小，可收集后判断是否空匹配并给出提示（spec §6）
+result=$(rg -F -N -- "$primary" "$LOG" 2>/dev/null \
   | jq -c "${JQLIB}
-${selects} | trunc_body(500) | project"
+${selects} | trunc_body(500) | project")
+if [[ -z "$result" ]]; then
+  echo "no matching lines for ${keys[*]} = ${vals[*]}" >&2
+else
+  printf '%s\n' "$result"
+fi

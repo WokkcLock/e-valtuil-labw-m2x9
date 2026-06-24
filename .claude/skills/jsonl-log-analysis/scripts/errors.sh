@@ -13,11 +13,11 @@ ctx=0; target=""; tgt_filter=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --context) ctx="$2"; shift 2;;
-    --target)  target="$2"; tgt_filter="select(.target==\"$2\") and "; shift 2;;
+    # tgt_filter 带尾随 " | "：非空时拼成 `select(...) | trunc_body | project`，空时直接 `trunc_body | project`
+    --target)  target="$2"; tgt_filter="select(.target==\"$2\") | "; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
-tgt_filter="${tgt_filter% and }"
 
 # 命中 ERROR/WARN 的行号（兼容 bash 3.2，不使用 mapfile）
 NRS=()

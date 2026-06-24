@@ -8,8 +8,8 @@
 # 按级别抽行（流式）
 jq -c 'select(.level=="ERROR")' app.log
 
-# 统计 message 频次
-jq -r '.fields.message' app.log | sort | uniq -c | sort -rn | head
+# 统计 message 频次（gsub 折叠多行 message，否则按物理行统计会出垃圾）
+jq -r '.fields.message | gsub("\n";" ")' app.log | sort | uniq -c | sort -rn | head
 
 # 时间区间过滤
 jq -c 'select(.timestamp >= "2026-06-24T18:00" and .timestamp < "2026-06-24T18:05")' app.log

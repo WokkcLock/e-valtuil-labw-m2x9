@@ -1,5 +1,9 @@
 # lib.jq — jsonl-log-analysis 共享 jq 函数库
 # 由各脚本通过文本拼接到 jq 程序前部加载（见各脚本的 JQLIB 用法）。
+#
+# spec §4.1 API 契约说明：
+#   - drill(path) / compact(max)：未单独导出。drill 能力由 body-drill.sh 内联实现
+#     （fromjson + 动态路径投影）；compact 能力由 trunc(max) 覆盖。故此处不保留死代码。
 
 # 安全 fromjson：解析失败返回 null，不抛错
 def safe_fromjson:

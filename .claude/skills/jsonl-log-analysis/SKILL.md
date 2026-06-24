@@ -22,6 +22,12 @@ description: 分析本项目 tracing 输出的 JSONL 日志（*.log）。在排�
 3. `rg` 粗筛结果都经 `jq` 二次 `select` 校验，不轻信文本匹配。
 4. 遇到未知 `fields.*` 字段，先 `overview.sh` 探查，不臆测字段含义。
 
+## 依赖
+
+本 skill 依赖 `jq`（≥1.6）与 `ripgrep`（`rg`）、`awk`、`sed`。
+- `rg` 未安装时 `filter-by.sh` / `errors.sh` 会静默失败。安装：`brew install ripgrep`。
+- 缺 `rg` 时可降级为纯 `jq` 配方（见 `references/recipes.md`），但会失去两段式过滤的速度优势。
+
 ## 字段契约
 
 - `level`: TRACE | DEBUG | INFO | WARN | ERROR

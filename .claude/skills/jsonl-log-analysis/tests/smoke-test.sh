@@ -73,6 +73,13 @@ assert_contains "overview: lists level header" "$ov" '== level counts =='
 assert_contains "overview: time span header"   "$ov" '== time span =='
 assert_contains "overview: big lines header"   "$ov" '== big lines'
 assert_contains "overview: detects big body line" "$ov" 'LLM chat request body'
+# §7.1 精确计数：DEBUG 应为 73
+debug_cnt=$(printf '%s\n' "$ov" | awk '/== level counts ==/{f=1;next} /== target counts/{f=0} f' \
+  | awk '$2=="DEBUG"{print $1}')
+assert_eq "overview: DEBUG count is 73" "73" "$debug_cnt"
+# §7.5 不灌入大正文：overview 任意单行 < 100000 字符
+maxln=$(printf '%s\n' "$ov" | awk '{print length}' | sort -n | tail -1)
+assert_eq "overview: no 80K body leak (max line < 100000)" "1" "$([ -z "$maxln" -o "$maxln" -lt 100000 ] && echo 1 || echo 0)"
 
 # --- Task 4: filter-by.sh ---
 fb="$("$SCRIPTS/filter-by.sh" "$FIXTURE" --key chapter_idx --val 0 --val-type number)"
@@ -105,6 +112,12 @@ assert_contains "errors: includes api error response" "$er" 'LLM chat API error 
 erc="$("$SCRIPTS/errors.sh" "$FIXTURE" --context 2)"
 ctx_lines=$(printf '%s\n' "$erc" | grep -c '"level"')
 assert_eq "errors: --context widens output (>8)" "1" "$([ $(printf '%s\n' "$erc" | grep -c '"level"') -gt 8 ] && echo 1 || echo 0)"
+
+# --target 过滤：只保留指定 target 的错误行（防 jq 拼接语法回归）
+ert="$("$SCRIPTS/errors.sh" "$FIXTURE" --target 'elab_server::modules::translation::providers::openai_chat')"
+assert_contains "errors: --target keeps openai_chat api error" "$ert" 'LLM chat API error response'
+assert_eq "errors: --target excludes other targets" "1" \
+  "$([ -z "$(printf '%s\n' "$ert" | grep -F 'translate segment failed')" ] && echo 1 || echo 0)"
 
 # --- Task 6: trace-flow.sh ---
 tf="$("$SCRIPTS/trace-flow.sh" "$FIXTURE" --chapter-idx 0)"
