@@ -90,12 +90,12 @@ impl BootStrapNode {
         Ok(indices.into_iter().map(move |i| all_ids[i].clone()))
     }
 
-    /// 取指定章节的 section 原文，按 `segment_size` 累积后拆分为多组。
-    /// 每组合计 scalar 数逼近但不超过 `segment_size`，单个超限的 section 单独成组。
+    /// 取指定章节的 section 原文，按 `bootstrap_segment_size` 累积后拆分为多组。
+    /// 每组合计 scalar 数逼近但不超过 `bootstrap_segment_size`，单个超限的 section 单独成组。
     async fn get_segments(
         &self,
         chapter_id: &str,
-        segment_size: usize,
+        bootstrap_segment_size: usize,
     ) -> Result<Vec<ChapterSegment>> {
         let rows: Vec<(String, String)> = OrmSection::Entity::find()
             .filter(OrmSection::Column::ChapterId.eq(chapter_id))
@@ -116,7 +116,7 @@ impl BootStrapNode {
         for (id, text) in rows {
             let scalars = text.chars().count();
 
-            if scalars >= segment_size {
+            if scalars >= bootstrap_segment_size {
                 if !buf.is_empty() {
                     segments.push(ChapterSegment {
                         section_ids: std::mem::take(&mut buf_ids),
@@ -127,7 +127,7 @@ impl BootStrapNode {
                 tracing::debug!(
                     chapter_id,
                     scalars,
-                    segment_size,
+                    bootstrap_segment_size,
                     "bootstrap: oversized section, single segment"
                 );
                 segments.push(ChapterSegment {
@@ -137,7 +137,7 @@ impl BootStrapNode {
                 continue;
             }
 
-            if buf_scalars + scalars > segment_size && !buf.is_empty() {
+            if buf_scalars + scalars > bootstrap_segment_size && !buf.is_empty() {
                 segments.push(ChapterSegment {
                     section_ids: std::mem::take(&mut buf_ids),
                     text: std::mem::take(&mut buf),
@@ -162,15 +162,15 @@ impl BootStrapNode {
         tracing::debug!(
             chapter_id,
             segment_count = segments.len(),
-            segment_size,
+            bootstrap_segment_size,
             "bootstrap: chapter split into segments"
         );
         Ok(segments)
     }
 
     pub async fn do_bootstrap(&self, novel_id: &str) -> Result<()> {
-        let segment_size = self.llm_client.segment_size;
-        tracing::debug!(novel_id, segment_size, "bootstrap: start");
+        let bootstrap_segment_size = self.llm_client.bootstrap_segment_size;
+        tracing::debug!(novel_id, bootstrap_segment_size, "bootstrap: start");
 
         // 更新chapter状态 为 premuim_running
 
@@ -203,7 +203,7 @@ impl BootStrapNode {
                 skip_to = None;
             }
 
-            let segments = self.get_segments(&chapter_id, segment_size).await?;
+            let segments = self.get_segments(&chapter_id, bootstrap_segment_size).await?;
             if segments.is_empty() {
                 continue;
             }

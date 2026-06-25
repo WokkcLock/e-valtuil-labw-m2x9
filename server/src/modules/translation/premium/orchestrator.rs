@@ -26,7 +26,8 @@ impl Orchestrator {
     pub fn new(db: DatabaseConnection, llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
         let translator = Arc::new(TranslatorAgent::new(Arc::clone(&llm_client), Arc::clone(&config)));
         let repair = Arc::new(RepairAgent::new(Arc::clone(&translator)));
-        let translation_segment_size = config.active_provider().translation_segment_size;
+        // 翻译段大小：从 LlmClient 读 effective 值（model 级 → provider 级 → 默认 10000）
+        let translation_segment_size = llm_client.translation_segment_size;
         Self {
             db: db.clone(),
             translator,

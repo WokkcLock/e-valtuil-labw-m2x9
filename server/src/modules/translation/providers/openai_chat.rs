@@ -280,19 +280,31 @@ impl OpenAIChatProvider {
         resp: reqwest::Response,
     ) -> Result<(String, Option<String>, Usage), LlmProviderError> {
         use futures::StreamExt;
+        use std::time::Instant;
 
+        let start = Instant::now();
         let mut stream = resp.bytes_stream();
         let mut text = String::new();
         let mut finish: Option<String> = None;
         let mut usage = Usage::default();
         let mut line_buf = String::new();
 
+        // 流式可观测性：用首 token 延迟 / chunk 计数 / 总耗时体现"首字节早到、持续流回"的特征，
+        // 这是流式规避中转代理 524 超时的核心证据。
+        let mut raw_chunk_count = 0u64;        // 收到的 HTTP chunk 数
+        let mut content_chunk_count = 0u64;    // 含非空 delta.content 的 SSE 事件数
+        let mut first_token_ms: Option<u64> = None; // 首个有内容的 chunk 距发送的耗时（TTFB）
+
+        tracing::debug!(model = %self.req_config.model_id, "LLM chat response streaming started");
+
+        let mut done_received = false;
         while let Some(chunk_res) = stream.next().await {
             // chunk 读取失败（连接中断等）→ Network，上层可重试
             let chunk = chunk_res.map_err(|e| {
-                tracing::error!(model = %self.req_config.model_id, error = %e, "LLM stream chunk receive failed");
+                tracing::error!(model = %self.req_config.model_id, error = %e, elapsed_ms = start.elapsed().as_millis() as u64, "LLM stream chunk receive failed");
                 LlmProviderError::Network(e)
             })?;
+            raw_chunk_count += 1;
             line_buf.push_str(&String::from_utf8_lossy(&chunk));
 
             // SSE 按行解析；跨 chunk 的不完整行留在 line_buf 等下一轮
@@ -309,13 +321,20 @@ impl OpenAIChatProvider {
                     continue;
                 }
                 if payload == "[DONE]" {
-                    return Ok((text, finish, usage));
+                    done_received = true;
+                    break;
                 }
 
                 match serde_json::from_str::<StreamChunk>(payload) {
                     Ok(c) => {
                         if let Some(choice) = c.choices.first() {
                             if let Some(content) = choice.delta.content.as_deref() {
+                                if !content.is_empty() {
+                                    content_chunk_count += 1;
+                                    if first_token_ms.is_none() {
+                                        first_token_ms = Some(start.elapsed().as_millis() as u64);
+                                    }
+                                }
                                 text.push_str(content);
                             }
                             if let Some(fr) = choice.finish_reason.as_deref() {
@@ -333,10 +352,31 @@ impl OpenAIChatProvider {
                     }
                 }
             }
+            if done_received {
+                break;
+            }
         }
 
-        // 流自然结束（未收到 [DONE]）：返回已累积内容，finish 由末尾 chunk 决定（可能为 None）
-        tracing::warn!(model = %self.req_config.model_id, "LLM stream ended without [DONE] sentinel");
+        // 统一收尾：两条结束路径（[DONE] 哨兵 / 流自然结束）都打一条流式统计
+        let duration_ms = start.elapsed().as_millis() as u64;
+        tracing::debug!(
+            model = %self.req_config.model_id,
+            first_token_ms = first_token_ms.unwrap_or(0),
+            duration_ms = duration_ms,
+            raw_chunk_count = raw_chunk_count,
+            content_chunk_count = content_chunk_count,
+            final_chars = text.chars().count(),
+            finish_reason = finish.as_deref().unwrap_or("none"),
+            done_sentinel = done_received,
+            "LLM stream completed"
+        );
+        if !done_received {
+            tracing::warn!(
+                model = %self.req_config.model_id,
+                duration_ms = duration_ms,
+                "LLM stream ended without [DONE] sentinel (possibly truncated)"
+            );
+        }
         Ok((text, finish, usage))
     }
 }

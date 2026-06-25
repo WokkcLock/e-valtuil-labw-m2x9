@@ -73,17 +73,60 @@ impl TranslatorAgent {
         }
 
         let mut history: Vec<LlmMessage> = vec![LlmMessage::user(user)];
-        let request = LlmRequest {
-            history: &mut history,
-            system: &system,
-            fallback_system: None,       // strict 失败直接 Err（不降级，靠上层 repair）
-            schema: Some(&self.schema),
-            extra_param_overlay: None,
-        };
-        let raw = self.llm_client.complete(request).await?;
-        let out: TranslationOutput = serde_json::from_str(&raw)
-            .map_err(|e| anyhow::anyhow!("parse TranslationOutput failed: {} | raw: {}", e, &raw[..raw.len().min(300)]))?;
-        Ok(out)
+        let base_history_len = history.len();
+
+        // Parse retry：流式 + strict JSON 下，LLM 偶尔在长译文里输出未转义引号破坏 JSON。
+        // 把坏输出 + 错误反馈进 history 让 LLM 修正重输出；history truncate 回 base 再 push，
+        // 保证只含"本轮 base + 上一条 bad 反馈"，不会随轮次无限增长（仿 bootstrap_agent）。
+        const MAX_PARSE_RETRIES: usize = 3;
+        let mut last_bad: Option<String> = None;
+        let mut last_err: Option<String> = None;
+
+        for attempt in 0..MAX_PARSE_RETRIES {
+            if let (Some(bad), Some(err)) = (last_bad.as_ref(), last_err.as_ref()) {
+                history.truncate(base_history_len);
+                history.push(LlmMessage::assistant(bad.clone()));
+                history.push(LlmMessage::user(format!(
+                    "Your previous response was not valid JSON: {err}\n\
+                     Likely cause: unescaped \" inside the translation text — every \" inside a \
+                     string value must be escaped as \\\".\n\
+                     Re-output ONLY valid JSON with the same section ids and order:\n\
+                     {{\"sections\":[{{\"id\":...,\"translation\":...}}]}}"
+                )));
+                tracing::warn!(attempt, error = %err, "translator: output not valid JSON, retrying");
+            }
+
+            let raw = self.llm_client
+                .complete(LlmRequest {
+                    history: &mut history,
+                    system: &system,
+                    fallback_system: None,       // strict 失败直接 Err（不降级，靠上层 repair）
+                    schema: Some(&self.schema),
+                    extra_param_overlay: None,
+                })
+                .await?;
+
+            match serde_json::from_str::<TranslationOutput>(&raw) {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    last_bad = Some(raw);
+                }
+            }
+        }
+
+        // 重试用尽：带预览 bail。预览走 char boundary，避免切断中文 panic。
+        let preview_end = last_bad
+            .as_deref()
+            .map(|r| r.floor_char_boundary(r.len().min(500)))
+            .unwrap_or(0);
+        let preview = last_bad.as_deref().map(|r| &r[..preview_end]).unwrap_or("");
+        anyhow::bail!(
+            "translate parse failed after {} attempts: {} | last_raw_preview: {}",
+            MAX_PARSE_RETRIES,
+            last_err.unwrap_or_default(),
+            preview,
+        );
     }
 }
 

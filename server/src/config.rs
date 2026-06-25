@@ -86,7 +86,7 @@ pub struct LlmProviderConfig {
     pub models: HashMap<String, LlmModelConfig>,
     /// bootstrap 一次 LLM 调用的参考文本大小（scalar 数），
     /// 按 section 累积逼近但不超过此值。与模型上下文窗口相关，留有余量。
-    pub segment_size: usize,
+    pub bootstrap_segment_size: usize,
     /// 翻译 segment 目标大小（scalar 数）；翻译输出规模相关，默认 10000
     pub translation_segment_size: usize,
     /// 每分钟允许的 LLM 请求总数，None 则不限流
@@ -104,7 +104,9 @@ impl AsRef<LlmProviderConfig> for LlmProviderConfig {
 #[derive(Debug, Clone)]
 pub struct LlmModelConfig {
     pub extra_params: serde_json::Value,
-    pub segment_size: Option<usize>,
+    pub bootstrap_segment_size: Option<usize>,
+    /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级
+    pub translation_segment_size: Option<usize>,
     /// model 支持的 response_format 能力上限，默认 None
     pub response_format: ResponseFormatTier,
 }
@@ -160,7 +162,8 @@ impl Config {
                     model_name,
                     LlmModelConfig {
                         extra_params,
-                        segment_size: m.segment_size,
+                        bootstrap_segment_size: m.bootstrap_segment_size,
+                        translation_segment_size: m.translation_segment_size,
                         response_format: m.response_format,
                     },
                 );
@@ -175,7 +178,7 @@ impl Config {
                     stream: p.stream,
                     default_model: p.default_model,
                     default_temperature: p.default_temperature,
-                    segment_size: p.segment_size,
+                    bootstrap_segment_size: p.bootstrap_segment_size,
                     translation_segment_size: p.translation_segment_size,
                     rate_limit_per_min: p.rate_limit_per_min,
 
@@ -367,8 +370,8 @@ struct RawProviderConfig {
     #[serde(default = "default_temperature")]
     default_temperature: f32,
     /// bootstrap 单次调用参考文本大小（scalar 数），留余量约为上下文窗口的 30-40%
-    #[serde(default = "default_segment_size")]
-    segment_size: usize,
+    #[serde(default = "default_bootstrap_segment_size")]
+    bootstrap_segment_size: usize,
     #[serde(default = "default_translation_segment_size")]
     translation_segment_size: usize,
     /// 每分钟允许的 LLM 请求总数，不配置则不限流
@@ -383,7 +386,9 @@ struct RawProviderConfig {
 #[derive(Debug, Clone, Deserialize)]
 struct RawModelConfig {
     extra_params: Option<toml::Value>,
-    segment_size: Option<usize>,
+    bootstrap_segment_size: Option<usize>,
+    /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级 translation_segment_size
+    translation_segment_size: Option<usize>,
     #[serde(default)]
     response_format: ResponseFormatTier,
 }
@@ -434,7 +439,7 @@ fn default_section_split_target_scalar_count() -> i32 {
     400
 }
 /// 128k context window 约留 30% 给 segment，约 40k scalar（1 汉字 ≈ 1.5 token）
-fn default_segment_size() -> usize {
+fn default_bootstrap_segment_size() -> usize {
     20_000
 }
 fn default_translation_segment_size() -> usize {
