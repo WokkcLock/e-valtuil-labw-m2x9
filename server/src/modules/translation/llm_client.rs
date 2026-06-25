@@ -63,6 +63,8 @@ pub struct LlmClientRequestConfig {
     pub base_url: String, 
     pub model_id: String,
     pub timeout_secs: u64,
+    /// 是否启用流式（SSE）响应，规避代理层 524 超时。
+    pub stream: bool,
     pub extra_param: Option<serde_json::Value>,
 }
 
@@ -74,6 +76,7 @@ impl LlmClientRequestConfig {
             base_url: provider_config.as_ref().base_url.clone(),
             model_id: model_id.to_string(),
             timeout_secs: provider_config.as_ref().timeout_seconds,
+            stream: provider_config.as_ref().stream,
             extra_param: None,
         };
 

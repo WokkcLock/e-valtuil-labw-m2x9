@@ -79,6 +79,8 @@ pub struct LlmProviderConfig {
     pub api_key: String,
     pub base_url: String,
     pub timeout_seconds: u64,
+    /// 是否启用流式（SSE）响应，规避代理层 524 超时。
+    pub stream: bool,
     pub default_model: String,
     pub default_temperature: f32,
     pub models: HashMap<String, LlmModelConfig>,
@@ -170,6 +172,7 @@ impl Config {
                     api_key: p.api_key,
                     base_url: p.base_url,
                     timeout_seconds: p.timeout_seconds,
+                    stream: p.stream,
                     default_model: p.default_model,
                     default_temperature: p.default_temperature,
                     segment_size: p.segment_size,
@@ -356,6 +359,10 @@ struct RawProviderConfig {
     base_url: String,
     #[serde(default = "default_openai_timeout_seconds")]
     timeout_seconds: u64,
+    /// 是否对流式响应（stream=true）以规避代理层 524 超时（如 windhub.cc 的 125s 阈值）。
+    /// 流式下首字节几秒即到，长输出生成不会再被中转代理掐断。默认开启。
+    #[serde(default = "default_true")]
+    stream: bool,
     default_model: String,
     #[serde(default = "default_temperature")]
     default_temperature: f32,

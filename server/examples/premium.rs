@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use elab_server::modules::translation::llm_client::LlmClient;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, Statement};
-use tracing::info;
+use tracing_subscriber::fmt::time::ChronoLocal;
 use uuid::Uuid;
 
 use tracing_subscriber::EnvFilter;
@@ -39,65 +39,53 @@ async fn main() -> Result<()> {
     // let file_appender = tracing_appender::rolling::never("tmp-dir/logs", & format!("premium-example-{}.log", now_time_str));
 
     // 暂时固定一个日志
-    /let file_appender = tracing_appender::rolling::never("tmp-dir/logs", "premium-example-20260624-175444.log");
+    let file_appender = tracing_appender::rolling::never("tmp-dir/logs", "premium-example.log");
     let (file_writer, _log_guard) = tracing_appender::non_blocking(file_appender);
 
+    // 定义好 timer，两个 layer 都用同一个格式
+    // 此处为读取系统时区
+    let timer = ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string());
+
     tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "elab_server=trace,premium=trace".into()))
-        .with(tracing_subscriber::fmt::layer().json().with_writer(file_writer))   // 文件：JSON（jq 可查）
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))      // console：人类可读
+        .with(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "elab_server=trace,premium=trace".into()),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_timer(timer.clone())
+                .with_writer(file_writer),
+        ) // 文件：JSON（jq 可查）
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_timer(timer)
+                .with_writer(std::io::stderr),
+        ) // console：人类可读
         .init();
 
-    
     clear_run().await?;
     Ok(())
-    
 }
 
 /// 通过novel_id 中断重新运行
 async fn int_run(novel_id: &str) -> Result<()> {
-    
     let db = init_db(false).await?;
     let (config, llm_client) = init_dep_mid()?;
-    let _flame_guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
-
 
     run_with_id(novel_id, db, config, llm_client).await?;
 
-    // 输出火焰图
-    if let Ok(report) = _flame_guard.report().build() {
-        // 本模块是premium，然后, 上面没有配置 premium 的 env, 下面日志打印不出来。
-        // 因为上面的trace只配置了elab_server模块下的日志等级
-        info!("开始输出premium example 火焰图");
-        report
-            .flamegraph(std::fs::File::create("flame_su.svg").unwrap())
-            .unwrap();
-    }
     Ok(())
 }
 
 /// 清理数据库后重新运行
 async fn clear_run() -> Result<()> {
-
     let epub_path = Path::new("tmp-dir/exac.epub"); // 小市民
     let db = init_db(true).await?;
     let novel_id = import_epub(&db, epub_path).await?;
     let (config, llm_client) = init_dep_mid()?;
-    let _flame_guard = pprof::ProfilerGuard::new(1000).unwrap(); // 100Hz 采样
-
 
     run_with_id(&novel_id, db, config, llm_client).await?;
-
-    // 输出火焰图
-    if let Ok(report) = _flame_guard.report().build() {
-        // 本模块是premium，然后, 上面没有配置 premium 的 env, 下面日志打印不出来。
-        // 因为上面的trace只配置了elab_server模块下的日志等级
-        info!("开始输出premium example 火焰图");
-        report
-            .flamegraph(std::fs::File::create("flame_su.svg").unwrap())
-            .unwrap();
-    }
 
     Ok(())
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
-use super::{ProviderExecConfig, ResponseFormatSpec, LlmProviderError, Usage};
+use super::{AbnormalFinishReason, ProviderExecConfig, ResponseFormatSpec, LlmProviderError, Usage};
 use crate::modules::translation::llm_client::{LlmClientRequestConfig, LlmMessage};
 
 pub struct OpenAIChatProvider {
@@ -30,6 +30,34 @@ struct ChatChoice {
     message: ChatMessage,
     #[serde(default)]
     finish_reason: Option<String>, // "stop" | "length" | "content_filter" | null
+}
+
+// ---------------------------------------------------------------------------
+// 流式（SSE）响应解析
+// ---------------------------------------------------------------------------
+
+/// 单个 SSE chunk：`data: { ... }`。choices 可能为空（仅含 usage 的尾部 chunk）。
+#[derive(Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+    /// 仅在 stream_options.include_usage=true 时，最后一个 chunk 携带
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -74,6 +102,7 @@ struct ChatRequestBody<'a> {
     messages: MessagesRef<'a>,
     response_format: Option<&'a serde_json::Value>,
     extra_params: &'a serde_json::Value,
+    stream: bool,
 }
 
 impl<'a> Serialize for ChatRequestBody<'a> {
@@ -81,6 +110,12 @@ impl<'a> Serialize for ChatRequestBody<'a> {
         let mut map = s.serialize_map(None)?;
         map.serialize_entry("model", self.model)?;
         map.serialize_entry("messages", &self.messages)?;
+        if self.stream {
+            // 在自定义请求中添加流式
+            map.serialize_entry("stream", &true)?;
+            // 请求在末尾 chunk 回传 usage，便于 token 统计与限流
+            map.serialize_entry("stream_options", &json!({ "include_usage": true }))?;
+        }
         if let Some(rf) = self.response_format {
             map.serialize_entry("response_format", rf)?;
         }
@@ -141,6 +176,7 @@ impl OpenAIChatProvider {
                 messages: MessagesRef { system, history: history.as_slice() },
                 response_format: response_format_value.as_ref(),
                 extra_params: cfg.extra_params,
+                stream: self.req_config.stream,
             };
 
             // 序列化失败靠 #[from] 自动转 RequestSerialize
@@ -182,41 +218,125 @@ impl OpenAIChatProvider {
             return Err(LlmProviderError::HttpStatus { status: status.as_u16(), body });
         }
 
-        // 读响应体失败靠 #[from] 自动转 Network
-        let resp_body = resp.text().await?;
-
-        let chat_resp: ChatResponse = serde_json::from_str(&resp_body).map_err(|e| {
-            let preview = &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))];
-            tracing::error!(error = %e, body_preview = %preview, "LLM chat response parse failed");
-            LlmProviderError::ResponseParse { source: e, body: preview.to_string() }
-        })?;
-
-        let choice = chat_resp.choices.first();
-        let text = choice.map(|c| c.message.content.clone()).unwrap_or_default();
-        let finish = choice.and_then(|c| c.finish_reason.as_deref());
+        // 成功响应：按 stream 配置分流。两条路径都产出 (text, finish_reason, usage)，
+        // 后续日志与 finish 判定统一处理。
+        let (text, finish, usage) = if self.req_config.stream {
+            self.consume_stream(resp).await?
+        } else {
+            self.consume_full(resp).await?
+        };
 
         tracing::debug!(
             model = self.req_config.model_id,
             result_chars = text.chars().count(),
-            finish_reason = finish.unwrap_or("none"),
-            prompt_tokens = chat_resp.usage.prompt_tokens,
-            completion_tokens = chat_resp.usage.completion_tokens,
-            total_tokens = chat_resp.usage.total_tokens,
-            cached_tokens = chat_resp.usage.prompt_tokens_details.cached_tokens,
-            reasoning_tokens = chat_resp.usage.completion_tokens_details.reasoning_tokens,
+            finish_reason = finish.as_deref().unwrap_or("none"),
+            prompt_tokens = usage.prompt_tokens,
+            completion_tokens = usage.completion_tokens,
+            total_tokens = usage.total_tokens,
+            cached_tokens = usage.prompt_tokens_details.cached_tokens,
+            reasoning_tokens = usage.completion_tokens_details.reasoning_tokens,
             "LLM chat response received"
         );
         tracing::trace!(text_preview = %&text[..text.floor_char_boundary(text.len())], "LLM chat response text");
 
-        match finish {
+        match finish.as_deref() {
             None | Some("stop") => Ok(text),
             Some("length") => Err(LlmProviderError::AbnormalFinish(
-                super::AbnormalFinishReason::Length(text),
+                AbnormalFinishReason::Length(text),
             )),
             Some(other) => {
                 tracing::warn!(finish_reason = other, "unhandled abnormal finish_reason, returning text as-is");
                 Ok(text)
             }
         }
+    }
+
+    /// 非流式：一次性读 body 并解析为完整 `ChatResponse`。
+    async fn consume_full(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<(String, Option<String>, Usage), LlmProviderError> {
+        // 读响应体失败靠 #[from] 自动转 Network
+        let resp_body = resp.text().await?;
+
+        let chat_resp: ChatResponse = serde_json::from_str(&resp_body).map_err(|e| {
+            let preview = &resp_body[..resp_body.floor_char_boundary(resp_body.len().min(500))];
+            tracing::error!(error = %e, body_preview = %preview, "LLM response parse failed");
+            LlmProviderError::ResponseParse { source: e, body: preview.to_string() }
+        })?;
+
+        let choice = chat_resp.choices.first();
+        let text = choice.map(|c| c.message.content.clone()).unwrap_or_default();
+        let finish = choice.and_then(|c| c.finish_reason.clone());
+        Ok((text, finish, chat_resp.usage))
+    }
+
+    /// 流式（SSE）：逐 chunk 累积 `delta.content`，捕获末尾 `finish_reason` 与 `usage`。
+    ///
+    /// 流式下首字节几秒即到，后续 chunk 持续流回，可规避中转代理（如 windhub.cc）
+    /// 对整请求的 524 超时。`[DONE]` 为正常终止哨兵；若流提前结束则返回已累积文本。
+    async fn consume_stream(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<(String, Option<String>, Usage), LlmProviderError> {
+        use futures::StreamExt;
+
+        let mut stream = resp.bytes_stream();
+        let mut text = String::new();
+        let mut finish: Option<String> = None;
+        let mut usage = Usage::default();
+        let mut line_buf = String::new();
+
+        while let Some(chunk_res) = stream.next().await {
+            // chunk 读取失败（连接中断等）→ Network，上层可重试
+            let chunk = chunk_res.map_err(|e| {
+                tracing::error!(model = %self.req_config.model_id, error = %e, "LLM stream chunk receive failed");
+                LlmProviderError::Network(e)
+            })?;
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            // SSE 按行解析；跨 chunk 的不完整行留在 line_buf 等下一轮
+            while let Some(nl) = line_buf.find('\n') {
+                let line: String = line_buf[..nl].trim_end_matches('\r').to_string();
+                line_buf = line_buf[nl + 1..].to_string();
+
+                // 仅认 `data: ` 前缀的事件行，其余（注释/空行/event: 等）忽略
+                let payload = match line.strip_prefix("data:").map(str::trim) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                if payload.is_empty() {
+                    continue;
+                }
+                if payload == "[DONE]" {
+                    return Ok((text, finish, usage));
+                }
+
+                match serde_json::from_str::<StreamChunk>(payload) {
+                    Ok(c) => {
+                        if let Some(choice) = c.choices.first() {
+                            if let Some(content) = choice.delta.content.as_deref() {
+                                text.push_str(content);
+                            }
+                            if let Some(fr) = choice.finish_reason.as_deref() {
+                                finish = Some(fr.to_string());
+                            }
+                        }
+                        if let Some(u) = c.usage {
+                            usage = u;
+                        }
+                    }
+                    Err(e) => {
+                        // 单 chunk 解析失败不致命（跳过），避免整条响应作废
+                        let preview = &payload[..payload.floor_char_boundary(payload.len().min(200))];
+                        tracing::warn!(error = %e, chunk_preview = %preview, "LLM stream chunk parse failed, skipped");
+                    }
+                }
+            }
+        }
+
+        // 流自然结束（未收到 [DONE]）：返回已累积内容，finish 由末尾 chunk 决定（可能为 None）
+        tracing::warn!(model = %self.req_config.model_id, "LLM stream ended without [DONE] sentinel");
+        Ok((text, finish, usage))
     }
 }

@@ -58,7 +58,7 @@ max_concurrency = 2
 
 [providers.ark.models."doubao-seed-2-0-lite-260428" ]
 segment_size = 20000
-extra_params = { temperature = 1.0, max_tokens = 30000 }
+extra_params = { temperature = 1.0, max_tokens = 30000, stream = true }
 response_format = "json_schema"
 
 [providers.ark.models."deepseek-v3-2-251201"]

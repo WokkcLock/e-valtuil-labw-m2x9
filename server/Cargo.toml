@@ -30,7 +30,7 @@ rand = "0.9"
 # Utils
 uuid = { version = "1", features = ["v7", "serde"] }
 tracing = { version = "0.1", features = ["max_level_trace"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "time", "local-time", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono", "json"] }
 tracing-appender = "0.2"
 time = { version = "0.3", features = ["local-offset"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -46,7 +46,7 @@ html2text = "0.14"
 scraper = "0.22"
 
 # HTTP client (for translation API)
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 async-trait = "0.1"
 
 # Caching
@@ -67,5 +67,4 @@ schemars = "1.2"
 
 [dev-dependencies]
 axum-test = "20"
-# flame svg
- pprof = { version = "0.15", features = ["flamegraph"] }
+# pprof = { version = "0.15", features = ["flamegraph"] }  # 暂时移除：perf 采样在 release 下崩溃，后续性能阶段再恢复

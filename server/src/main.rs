@@ -5,6 +5,7 @@ use elab_server::state::AppState;
 
 #[allow(unused_imports)]
 use elab_server::modules;
+use tracing_subscriber::fmt::time::ChronoLocal;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -33,8 +34,7 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_timer(
-            tracing_subscriber::fmt::time::OffsetTime::local_rfc_3339()
-                .expect("could not get local utc offset"),
+            ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string())
         )
         .init();
     tracing::info!(
