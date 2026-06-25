@@ -171,6 +171,40 @@ impl LlmClient {
     }
 
 
+    /// 带 network retry 的 execute 包装（传输层关注点）。
+    /// provider.execute 返回可重试错误（Network/5xx/429）→ 指数退避后重发；不可重试错误立即返回。
+    /// 下沉至此使所有 agent（bootstrap / translate / ...）自动获得抖动容错，无需各自实现。
+    /// 退避必须 sleep：代理瞬时熔断有窗口期，立即重试会撞同一窗口。
+    async fn execute_with_retry<'a>(
+        &self,
+        system: &str,
+        history: &Vec<LlmMessage>,
+        cfg: &ProviderExecConfig<'a>,
+    ) -> Result<String, LlmProviderError> {
+        const MAX_NETWORK_RETRIES: usize = 4;
+        let mut fails: usize = 0;
+        loop {
+            match self.provider.execute(system, history, cfg).await {
+                Ok(s) => return Ok(s),
+                Err(e) if e.is_retryable() => {
+                    fails += 1;
+                    if fails >= MAX_NETWORK_RETRIES {
+                        return Err(e);
+                    }
+                    let backoff = 2u64.saturating_pow(fails as u32).min(30);
+                    tracing::warn!(
+                        network_fails = fails,
+                        backoff_secs = backoff,
+                        error = %e,
+                        "LLM execute: retryable error, backing off"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// 发送请求到 LLM，自动处理限流、续写、重试，并支持 response_format 降级兜底。
     ///
     /// **两阶段**（client 透明，agent 只看 Ok/Err）：
@@ -208,8 +242,7 @@ impl LlmClient {
             // 下面使用了再借用技巧, &*request.history, 因为方法需要的是一个不可变引用，但是
             // request.history是一个可变引用, 通过再借用的方式进行降级
             match self
-                .provider
-                .execute(request.system, &*request.history, &cfg)
+                .execute_with_retry(request.system, &*request.history, &cfg)
                 .await
             {
                 Ok(text) => {
@@ -249,7 +282,7 @@ impl LlmClient {
                 None => None,
             };
 
-            match self.provider.execute(system, &*request.history, &cfg).await {
+            match self.execute_with_retry(system, &*request.history, &cfg).await {
                 Ok(text) => {
                     accumulated.push_str(&text);
                     // 成功：清理续写期间追加的消息，history 恢复到调用前状态

@@ -10,9 +10,22 @@ use std::sync::Arc;
 use sea_orm::DatabaseConnection;
 
 use crate::config::Config;
+use crate::contants::{chapter_section_status, chapter_status, premium_job_status};
 use crate::error::AppResult;
 use crate::modules::translation::llm_client::LlmClient;
 use crate::modules::translation::premium::bootstrap::BootStrapNode;
+use crate::modules::translation::premium::orchestrator::Orchestrator;
+
+/// 断点续跑选项
+pub struct ResumeOptions {
+    /// true: 入口层先把 failed section 重置为 no_translate 再续跑（重试失败段）
+    pub retry_failed: bool,
+}
+impl Default for ResumeOptions {
+    fn default() -> Self {
+        Self { retry_failed: false }
+    }
+}
 
 /// 精翻 pipeline 入口
 pub struct PremiumPipeline {
@@ -22,30 +35,383 @@ pub struct PremiumPipeline {
 }
 
 impl PremiumPipeline {
-    pub fn new (db: DatabaseConnection, config: Arc<Config>, llm_client: Arc<LlmClient>) -> Self {
-        PremiumPipeline {db, config, llm_client}
+    pub fn new(db: DatabaseConnection, config: Arc<Config>, llm_client: Arc<LlmClient>) -> Self {
+        PremiumPipeline { db, config, llm_client }
     }
-    /// 从 backend-config.toml 初始化：读取配置 → 连接 DB → 创建 LlmClient
-    pub async fn run(&self, novel_id: &str) -> AppResult<()> {
-        self.bootstrap(novel_id).await?;
-        let orch = orchestrator::Orchestrator::new(
+
+    /// 统一入口：根据当前进度决定走 bootstrap 还是直接续跑翻译。
+    /// - retry_failed=true 时先把 failed section 重置为 no_translate
+    /// - job 不存在或仍在 bootstrap 阶段时补做 bootstrap
+    /// - 调用 Orchestrator::resume_chapter_loop 续跑（幂等：跳过已 translated）
+    /// - 全部章节 settled 时标 job 为 done
+    pub async fn resume(&self, novel_id: &str, options: &ResumeOptions) -> AppResult<()> {
+        // 1. failed 策略
+        if options.retry_failed {
+            self.reset_failed_sections(novel_id).await?;
+        }
+        // 2. 决定是否需要 bootstrap（job 不存在 或 还在 bootstrap 阶段）
+        let job_status = self.find_premium_job_status(novel_id).await?;
+        if matches!(job_status.as_deref(), None | Some(premium_job_status::BOOTSRAP)) {
+            let node = BootStrapNode::new(
+                self.db.clone(),
+                Arc::clone(&self.llm_client),
+                Arc::clone(&self.config),
+            );
+            let job = node.get_or_create_job(novel_id).await?;
+            // do_bootstrap 完成时会把 status 推进到 translating
+            node.do_bootstrap(&job, novel_id).await?;
+        }
+        // 3. 翻译续跑（幂等：跳过已 translated，处理未完成 / failed-reset）
+        let orch = Orchestrator::new(
             self.db.clone(),
             Arc::clone(&self.llm_client),
             Arc::clone(&self.config),
         );
-        orch.run_chapter_loop(novel_id).await?;
+        orch.resume_chapter_loop(novel_id).await?;
+        // 4. 全部章节 settled（无 no_translate/translating）时标 done
+        if self.all_chapters_settled(novel_id).await? {
+            self.mark_job_done(novel_id).await?;
+        }
         Ok(())
     }
 
-    /// 全书 bootstrap
-    pub async fn bootstrap(&self, novel_id: &str) -> AppResult<()> {
-        let node = BootStrapNode::new(
-            self.db.clone(),
-            Arc::clone(&self.llm_client),
-            Arc::clone(&self.config),
-        );
-        // TODO: 当前直接以 novel_id 创建临时 job 行运行，接入主流程后改为从 translation_jobs 读取
-        node.do_bootstrap(novel_id).await?;
-        Ok(())
+    /// 查询当前 novel 的 premium job 状态；无 job 返回 None
+    async fn find_premium_job_status(&self, novel_id: &str) -> AppResult<Option<String>> {
+        find_premium_job_status(&self.db, novel_id).await
+    }
+
+    /// 把指定 novel 下所有 failed section 重置为 no_translate，便于续跑时重试
+    async fn reset_failed_sections(&self, novel_id: &str) -> AppResult<()> {
+        reset_failed_sections(&self.db, novel_id).await
+    }
+
+    /// 全部章节是否都已 settled（既非 no_translate 也非 translating）
+    async fn all_chapters_settled(&self, novel_id: &str) -> AppResult<bool> {
+        all_chapters_settled(&self.db, novel_id).await
+    }
+
+    /// 把 novel 下的 premium job 标记为 done
+    async fn mark_job_done(&self, novel_id: &str) -> AppResult<()> {
+        mark_job_done(&self.db, novel_id).await
+    }
+}
+
+// ── helpers（free function 形式，便于单测直接构造 db 即可验证）──
+
+/// 查询当前 novel 的 premium job 状态；无 job 返回 None
+async fn find_premium_job_status(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> AppResult<Option<String>> {
+    use crate::entities::translation_jobs as J;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let job = J::Entity::find()
+        .filter(J::Column::NovelId.eq(novel_id))
+        .filter(J::Column::JobKind.eq("premium"))
+        .one(db)
+        .await?;
+    Ok(job.map(|j| j.status))
+}
+
+/// 把指定 novel 下所有 failed section 重置为 no_translate，便于续跑时重试
+async fn reset_failed_sections(db: &DatabaseConnection, novel_id: &str) -> AppResult<()> {
+    use crate::entities::chapter_sections as S;
+    use sea_orm::sea_query::Expr;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    S::Entity::update_many()
+        .col_expr(
+            S::Column::TranslationStatus,
+            Expr::value(chapter_section_status::NO_TRANSLATE),
+        )
+        .filter(S::Column::NovelId.eq(novel_id))
+        .filter(S::Column::TranslationStatus.eq(chapter_section_status::FAILED))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// 全部章节是否都已 settled（既非 no_translate 也非 translating）
+async fn all_chapters_settled(db: &DatabaseConnection, novel_id: &str) -> AppResult<bool> {
+    use crate::entities::chapters as C;
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    let unsettled = C::Entity::find()
+        .filter(C::Column::NovelId.eq(novel_id))
+        .filter(C::Column::TranslationStatus.is_in(vec![
+            chapter_status::NO_TRANSLATE.to_string(),
+            chapter_status::TRANSLATING.to_string(),
+        ]))
+        .count(db)
+        .await?;
+    Ok(unsettled == 0)
+}
+
+/// 把 novel 下的 premium job 标记为 done
+async fn mark_job_done(db: &DatabaseConnection, novel_id: &str) -> AppResult<()> {
+    use crate::entities::translation_jobs as J;
+    use sea_orm::sea_query::Expr;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let now = chrono::Utc::now().timestamp();
+    J::Entity::update_many()
+        .col_expr(J::Column::Status, Expr::value(premium_job_status::DONE))
+        .col_expr(J::Column::UpdatedAt, Expr::value(now))
+        .filter(J::Column::NovelId.eq(novel_id))
+        .filter(J::Column::JobKind.eq("premium"))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod test_support {
+    use sea_orm::DatabaseConnection;
+    use crate::db;
+
+    /// 建一个跑过 migration 的临时 DB（文件型，唯一路径避免测试间污染）。
+    pub async fn setup_test_db() -> DatabaseConnection {
+        // init_db 的 mode=rwc 会创建 db 文件，但目录要先存在
+        std::fs::create_dir_all("tmp-dir").ok();
+        // 并发跑多个测试时纳秒精度可能碰撞 → 同一 DB 被并发 migrate 报
+        // UNIQUE constraint failed: _sqlx_migrations.version。
+        // 叠加线程 id + 计数器保证唯一。
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let thread_id = format!("{:?}", std::thread::current().id());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = format!("tmp-dir/test_{nanos}_{seq}_{thread_id}.db");
+        let url = format!("sqlite:{path}?mode=rwc");
+        db::init_db(&url).await.expect("init test db failed")
+    }
+}
+
+#[cfg(test)]
+mod test_support_tests {
+    use super::test_support::setup_test_db;
+    use crate::entities::novels;
+    use sea_orm::{ActiveModelTrait, EntityTrait, ActiveValue::Set};
+
+    #[tokio::test]
+    async fn setup_test_db_runs_migrations() {
+        let db = setup_test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let am = novels::ActiveModel {
+            id: Set("n_test_smoke".into()),
+            user_id: Set("u".into()),
+            folder_id: Set(None),
+            title: Set("t".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("t.epub".into()),
+            storage_path: Set("t".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            all_prefetched: Set(false),
+            series_id: Set(None),
+        };
+        am.insert(&db).await.expect("insert novel");
+        let one = novels::Entity::find_by_id("n_test_smoke").one(&db).await.unwrap();
+        assert!(one.is_some(), "novel 应能查回，说明 migration 已跑通");
+    }
+}
+
+#[cfg(test)]
+mod resume_helpers_tests {
+    use super::test_support::setup_test_db;
+    use super::{all_chapters_settled, mark_job_done, reset_failed_sections};
+    use crate::contants::{chapter_section_status, chapter_status, premium_job_status};
+    use crate::entities::{chapter_sections, chapters, novels, translation_jobs};
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, EntityTrait, ActiveValue::Set,
+       sea_query::Expr, QueryFilter,
+    };
+    use uuid::Uuid;
+
+    fn uid(prefix: &str) -> String {
+        format!("{}_{}", prefix, Uuid::now_v7())
+    }
+
+    async fn insert_novel(db: &sea_orm::DatabaseConnection, novel_id: &str) {
+        let now = chrono::Utc::now().timestamp();
+        novels::ActiveModel {
+            id: Set(novel_id.into()),
+            user_id: Set("u".into()),
+            folder_id: Set(None),
+            title: Set("t".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("t.epub".into()),
+            storage_path: Set("t".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            all_prefetched: Set(false),
+            series_id: Set(None),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_chapter(
+        db: &sea_orm::DatabaseConnection,
+        chapter_id: &str,
+        novel_id: &str,
+        idx: i64,
+        status: &str,
+    ) {
+        chapters::ActiveModel {
+            id: Set(chapter_id.into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(idx),
+            title: Set(Some("t".into())),
+            source_text: Set("".into()),
+            source_text_hash: Set("".into()),
+            normalized_text: Set("".into()),
+            source_text_scalar_count: Set(0),
+            is_prefetch: Set(false),
+            translated_title: Set(None),
+            summary: Set(None),
+            translation_text: Set("".into()),
+            translation_status: Set(status.into()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_section(
+        db: &sea_orm::DatabaseConnection,
+        section_id: &str,
+        chapter_id: &str,
+        novel_id: &str,
+        idx: i64,
+        status: &str,
+    ) {
+        let now = chrono::Utc::now().timestamp();
+        chapter_sections::ActiveModel {
+            id: Set(section_id.into()),
+            chapter_id: Set(chapter_id.into()),
+            novel_id: Set(novel_id.into()),
+            section_idx: Set(idx),
+            source_text_scalar_start: Set(0),
+            source_text_scalar_end: Set(0),
+            source_text: Set("".into()),
+            source_text_scalar_count: Set(0),
+            status: Set("active".into()),
+            translation_text: Set("".into()),
+            translation_status: Set(status.into()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    async fn section_status(
+        db: &sea_orm::DatabaseConnection,
+        section_id: &str,
+    ) -> String {
+        chapter_sections::Entity::find_by_id(section_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .translation_status
+    }
+
+    #[tokio::test]
+    async fn reset_failed_sections_resets_only_failed() {
+        let db = setup_test_db().await;
+        let novel_id = uid("n");
+        insert_novel(&db, &novel_id).await;
+        let ch_id = uid("ch");
+        insert_chapter(&db, &ch_id, &novel_id, 0, chapter_status::NO_TRANSLATE).await;
+
+        // s0=failed, s1=translated, s2=no_translate
+        let s0 = uid("s");
+        let s1 = uid("s");
+        let s2 = uid("s");
+        insert_section(&db, &s0, &ch_id, &novel_id, 0, chapter_section_status::FAILED).await;
+        insert_section(&db, &s1, &ch_id, &novel_id, 1, chapter_section_status::TRANSLATED).await;
+        insert_section(&db, &s2, &ch_id, &novel_id, 2, chapter_section_status::NO_TRANSLATE).await;
+
+        reset_failed_sections(&db, &novel_id).await.unwrap();
+
+        assert_eq!(section_status(&db, &s0).await, chapter_section_status::NO_TRANSLATE);
+        assert_eq!(section_status(&db, &s1).await, chapter_section_status::TRANSLATED);
+        assert_eq!(section_status(&db, &s2).await, chapter_section_status::NO_TRANSLATE);
+    }
+
+    #[tokio::test]
+    async fn all_chapters_settled_correct() {
+        let db = setup_test_db().await;
+        let novel_id = uid("n");
+        insert_novel(&db, &novel_id).await;
+        let c0 = uid("ch");
+        let c1 = uid("ch");
+        insert_chapter(&db, &c0, &novel_id, 0, chapter_status::TRANSLATED).await;
+        insert_chapter(&db, &c1, &novel_id, 1, chapter_status::TRANSLATING).await;
+
+        // 还有 translating 章 → 未 settled
+        assert!(!all_chapters_settled(&db, &novel_id).await.unwrap());
+
+        // 把 c1 推进到 translated → 全部 settled
+        chapters::Entity::update_many()
+            .col_expr(
+                chapters::Column::TranslationStatus,
+                Expr::value(chapter_status::TRANSLATED),
+            )
+            .filter(chapters::Column::Id.eq(c1.clone()))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(all_chapters_settled(&db, &novel_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mark_job_done_sets_status() {
+        let db = setup_test_db().await;
+        let novel_id = uid("n");
+        let now = chrono::Utc::now().timestamp();
+        insert_novel(&db, &novel_id).await;
+
+        // 插一条 premium job（状态=translating）
+        let job_id = uid("j");
+        translation_jobs::ActiveModel {
+            id: Set(job_id.clone()),
+            user_id: Set("u".into()),
+            novel_id: Set(novel_id.clone()),
+            status: Set(premium_job_status::TRANSLATING.into()),
+            retry_count: Set(0),
+            max_retries: Set(3),
+            last_error_message: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            job_kind: Set("premium".into()),
+            checkpoint_json: Set("[]".into()),
+            attempt_total: Set(0),
+            attempt_done: Set(0),
+            last_error_code: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        mark_job_done(&db, &novel_id).await.unwrap();
+
+        let job = translation_jobs::Entity::find_by_id(job_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, premium_job_status::DONE);
     }
 }

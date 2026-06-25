@@ -1,8 +1,7 @@
 mod bootstrap_agent;
-
-use std::mem;
 use std::sync::Arc;
 
+use crate::modules::translation::premium::segment::group_by_scalar;
 use crate::config::Config;
 use crate::contants::chapter_status;
 use crate::contants::glossary_default_priority;
@@ -26,7 +25,9 @@ use sea_orm::{
     QueryOrder, QuerySelect,
 };
 
-pub use bootstrap_agent::{BootStrapAgent, BootstrapAnalysis, ChapterSegment, CheckpointState};
+pub use bootstrap_agent::{
+    BootStrapAgent, BootstrapAnalysis, BootstrapState, ChapterSegment, CheckpointState,
+};
 use tracing::debug;
 
 pub struct BootStrapNode {
@@ -108,56 +109,24 @@ impl BootStrapNode {
             .all(&self.db)
             .await?;
 
-        let mut segments: Vec<ChapterSegment> = Vec::new();
-        let mut buf = String::new();
-        let mut buf_ids: Vec<String> = Vec::new();
-        let mut buf_scalars = 0usize;
-
-        for (id, text) in rows {
-            let scalars = text.chars().count();
-
-            if scalars >= bootstrap_segment_size {
-                if !buf.is_empty() {
-                    segments.push(ChapterSegment {
-                        section_ids: std::mem::take(&mut buf_ids),
-                        text: std::mem::take(&mut buf),
-                    });
-                    buf_scalars = 0;
-                }
-                tracing::debug!(
-                    chapter_id,
-                    scalars,
-                    bootstrap_segment_size,
-                    "bootstrap: oversized section, single segment"
-                );
-                segments.push(ChapterSegment {
-                    section_ids: vec![id],
-                    text,
-                });
-                continue;
-            }
-
-            if buf_scalars + scalars > bootstrap_segment_size && !buf.is_empty() {
-                segments.push(ChapterSegment {
-                    section_ids: std::mem::take(&mut buf_ids),
-                    text: std::mem::take(&mut buf),
-                });
-                buf_scalars = 0;
-            }
-
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            buf.push_str(&text);
-            buf_scalars += scalars;
-            buf_ids.push(id);
-        }
-        if !buf.is_empty() {
-            segments.push(ChapterSegment {
-                section_ids: buf_ids,
-                text: buf,
-            });
-        }
+        // 复用 premium::segment::group_by_scalar：核心"按字符累积拆组、单超限单独成组"算法统一。
+        // 适配为 ChapterSegment：每组的 section 用 \n 拼接成单段文本 + 收集 id 列表。
+        let segments: Vec<ChapterSegment> =
+            group_by_scalar(
+                &rows,
+                bootstrap_segment_size,
+                |(_, text)| text.chars().count(),
+            )
+            .into_iter()
+            .map(|group| ChapterSegment {
+                section_ids: group.iter().map(|(id, _)| id.clone()).collect(),
+                text: group
+                    .iter()
+                    .map(|(_, t)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            })
+            .collect();
 
         tracing::debug!(
             chapter_id,
@@ -168,7 +137,14 @@ impl BootStrapNode {
         Ok(segments)
     }
 
-    pub async fn do_bootstrap(&self, novel_id: &str) -> Result<()> {
+    /// 执行 bootstrap 主循环。
+    /// `job` 为已确定（查到或新建）的 premium job，本方法不再负责查/建 job。
+    /// 从 `job.checkpoint_json` 反序列化 CheckpointState（空串得默认空 checkpoint）后开始续跑。
+    pub async fn do_bootstrap(
+        &self,
+        job: &OrmTranslationJob::Model,
+        novel_id: &str,
+    ) -> Result<()> {
         let bootstrap_segment_size = self.llm_client.bootstrap_segment_size;
         tracing::debug!(novel_id, bootstrap_segment_size, "bootstrap: start");
 
@@ -183,7 +159,9 @@ impl BootStrapNode {
             .exec(&self.db)
             .await?;
 
-        let (job_id, mut checkpoint) = self.init_checkpoint(novel_id).await?;
+        // job 已由调用方确定，这里只反序列化 checkpoint
+        let job_id = job.id.clone();
+        let mut checkpoint = parse_checkpoint_json_str(&job.checkpoint_json)?;
 
         let mut agent = BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
 
@@ -254,53 +232,55 @@ impl BootStrapNode {
         Ok(())
     }
 
-    /// 查找已有 job 或创建新 job，返回 (job_id, checkpoint, analysis_state)
-    async fn init_checkpoint(&self, novel_id: &str) -> Result<(String, CheckpointState)> {
+    /// 查同 novel 的 premium job；无则新建 status=bootstrap 的 job。
+    /// （不再 filter status=bootstrap——resume 已决定需要跑 bootstrap）
+    pub async fn get_or_create_job(
+        &self,
+        novel_id: &str,
+    ) -> Result<OrmTranslationJob::Model> {
+        // 取该 novel 下任意状态的 premium job（resume 场景下 bootstrap 可能已完成、需续跑 translating）
         let existing_job = OrmTranslationJob::Entity::find()
             .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
-            .filter(OrmTranslationJob::Column::Status.eq(premium_job_status::BOOTSRAP)) // 仅还在bootstrap状态的job有效
+            .filter(OrmTranslationJob::Column::JobKind.eq("premium"))
             .one(&self.db)
             .await?;
 
-        match existing_job {
-            Some(job) => {
-                let cp = parse_checkpoint_json_str(&job.checkpoint_json)?;
-                tracing::debug!(
-                    novel_id,
-                    job_id = job.id,
-                    checkpoint_chapter = ?cp.current_chapter_id,
-                    has_analysis = !cp.analysis.source_language.is_empty(),
-                    "bootstrap: loaded checkpoint from existing job"
-                );
-                Ok((job.id, cp))
-            }
-            None => {
-                let job_id = crate::utils::uuid::new_translation_job_id();
-                let now = chrono::Utc::now().timestamp();
-                let new_job = OrmTranslationJob::ActiveModel {
-                    id: Set(job_id.clone()),
-                    user_id: Set(String::new()),
-                    novel_id: Set(novel_id.to_string()),
-                    status: Set("bootstrap".to_string()),
-                    retry_count: Set(0),
-                    max_retries: Set(0),
-                    last_error_message: Set(None),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                    job_kind: Set("premium".to_string()),
-                    checkpoint_json: Set(String::new()),
-                    attempt_total: Set(0),
-                    attempt_done: Set(0),
-                    last_error_code: Set(None),
-                };
-                new_job.insert(&self.db).await?;
-                tracing::info!(novel_id, job_id, "bootstrap: created new job for fresh run");
-                Ok((job_id, CheckpointState::default()))
-            }
+        if let Some(job) = existing_job {
+            tracing::debug!(
+                novel_id,
+                job_id = job.id,
+                job_status = %job.status,
+                "bootstrap: reuse existing premium job"
+            );
+            return Ok(job);
         }
+
+        // 无则新建 status=bootstrap 的 job
+        let job_id = crate::utils::uuid::new_translation_job_id();
+        let now = chrono::Utc::now().timestamp();
+        let new_job = OrmTranslationJob::ActiveModel {
+            id: Set(job_id.clone()),
+            user_id: Set(String::new()),
+            novel_id: Set(novel_id.to_string()),
+            status: Set(premium_job_status::BOOTSRAP.to_string()),
+            retry_count: Set(0),
+            max_retries: Set(0),
+            last_error_message: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            job_kind: Set("premium".to_string()),
+            checkpoint_json: Set(String::new()),
+            attempt_total: Set(0),
+            attempt_done: Set(0),
+            last_error_code: Set(None),
+        };
+        let inserted = new_job.insert(&self.db).await?;
+        tracing::info!(novel_id, job_id, "bootstrap: created new job for fresh run");
+        Ok(inserted)
     }
 
-    /// bootstrap 完成，将 job 状态改为 running，准备进入正式翻译
+    /// bootstrap 完成，将 job 状态改为 translating，准备进入正式翻译。
+    /// 持久化逻辑委托给自由函数 [`persist_bootstrap_result`]，便于直接测试幂等性。
     async fn finish_bootstrap(
         &self,
         job_id: String,
@@ -311,90 +291,7 @@ impl BootStrapNode {
             "finish_boorstrap debug, analysis_state {}",
             serde_json::to_string_pretty(&checkpoint)?
         );
-        let now = chrono::Utc::now().timestamp();
-        OrmTranslationJob::Entity::update_many()
-            .col_expr(
-                OrmTranslationJob::Column::Status,
-                Expr::value(premium_job_status::RUNNING),
-            )
-            .col_expr(OrmTranslationJob::Column::UpdatedAt, Expr::value(now))
-            .filter(OrmTranslationJob::Column::Id.eq(job_id))
-            .exec(&self.db)
-            .await?;
-
-        let mut analysis_state = checkpoint.analysis;
-
-        let now_ts = chrono::Utc::now().timestamp();
-
-        // 1. 插入文风 glossary 和 基础语言 glossary
-        let base_glossary = format!(
-            "原始语言: {}, 文风翻译提示: {}",
-            analysis_state.source_language, analysis_state.style_notes
-        );
-
-        let insert_model = OrmGlossaryEntry::ActiveModel {
-            id: Set(new_glossary_entry_id()),
-            scope_type: Set(glossary_scope_type::NOVEL.into()),
-            scope_id: Set(Some(novel_id.into())),
-            source_term: NotSet,
-            target_term: NotSet,
-            term_type: Set(glossary_term_type::PERSON.into()),
-            prompt_hint: Set(Some(base_glossary)),
-            description: NotSet,
-            status: Set(glossary_status::FROZEN.into()),
-            origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
-            priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
-            note: NotSet,
-            created_at: Set(now_ts),
-            updated_at: Set(now_ts),
-        };
-
-        insert_model.insert(&self.db).await?;
-
-        // 2.插入角色glossary 信息
-        if !analysis_state.characters.is_empty() {
-            // 1.获取所有角色信息
-            let mut character_glossary = String::from("[已知角色信息]\n");
-            let mut idx = 1;
-            for entry in analysis_state.characters.iter_mut() {
-                let mut entry_glossary = format!(
-                    "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}",
-                    idx, entry.name, entry.role, entry.traits
-                );
-
-                let alias_list: Vec<String> =
-                    mem::replace(&mut entry.aliases, Vec::with_capacity(0));
-                if !alias_list.is_empty() {
-                    let aliases_str = alias_list.join(", ");
-                    entry_glossary.push_str(&format!("\n与名字等效的称呼:{}", aliases_str));
-                }
-                entry_glossary.push_str("\n\n");
-                character_glossary.push_str(&entry_glossary);
-                idx += 1;
-            }
-
-            // 2. 将角色相关的glossary插入表
-            let insert_model = OrmGlossaryEntry::ActiveModel {
-                id: Set(new_glossary_entry_id()),
-                scope_type: Set(glossary_scope_type::NOVEL.into()),
-                scope_id: Set(Some(novel_id.into())),
-                source_term: NotSet,
-                target_term: NotSet,
-                term_type: Set(glossary_term_type::PERSON.into()),
-                prompt_hint: Set(Some(character_glossary)),
-                description: NotSet,
-                status: Set(glossary_status::FROZEN.into()),
-                origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
-                priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
-                note: NotSet,
-                created_at: Set(now_ts),
-                updated_at: Set(now_ts),
-            };
-
-            insert_model.insert(&self.db).await?;
-        }
-
-        Ok(())
+        persist_bootstrap_result(&self.db, &job_id, &checkpoint.analysis, novel_id).await
     }
 
     /// 将 CheckpointState 序列化后写入 translation_jobs.checkpoint_json
@@ -423,4 +320,256 @@ fn parse_checkpoint_json_str(json: &str) -> Result<CheckpointState> {
         return Ok(CheckpointState::default());
     }
     Ok(serde_json::from_str(json)?)
+}
+
+/// 把 bootstrap 结果持久化：幂等地写 glossary + 置 job status=translating。
+///
+/// 幂等保证：开头先删除该 novel 下所有 `origin='bootstrap_agent'` 的旧 glossary 条目，
+/// 再插入本次分析得到的文风 / 角色 glossary。这样 bootstrap 重跑（断点重启、resume）
+/// 不会导致 glossary 翻倍。
+///
+/// - `db`：数据库连接
+/// - `job_id`：对应的 translation_jobs.id
+/// - `analysis`：bootstrap 分析结果（文风 + 角色）
+/// - `novel_id`：glossary 的 scope_id
+pub(super) async fn persist_bootstrap_result(
+    db: &DatabaseConnection,
+    job_id: &str,
+    analysis: &BootstrapState,
+    novel_id: &str,
+) -> Result<()> {
+    let now = chrono::Utc::now().timestamp();
+
+    // 1. job 状态置为 translating（进入正式翻译阶段）
+    OrmTranslationJob::Entity::update_many()
+        .col_expr(
+            OrmTranslationJob::Column::Status,
+            Expr::value(premium_job_status::TRANSLATING),
+        )
+        .col_expr(OrmTranslationJob::Column::UpdatedAt, Expr::value(now))
+        .filter(OrmTranslationJob::Column::Id.eq(job_id))
+        .exec(db)
+        .await?;
+
+    // 2. 幂等清理：删除该 novel 下所有 bootstrap_agent 产出的旧 glossary，避免重跑翻倍
+    OrmGlossaryEntry::Entity::delete_many()
+        .filter(OrmGlossaryEntry::Column::ScopeType.eq(glossary_scope_type::NOVEL))
+        .filter(OrmGlossaryEntry::Column::ScopeId.eq(novel_id))
+        .filter(OrmGlossaryEntry::Column::Origin.eq(glossary_origin::BOOTSTRAP_AGENT))
+        .exec(db)
+        .await?;
+
+    let now_ts = chrono::Utc::now().timestamp();
+
+    // 3. 插入文风 glossary（原始语言 + 文风翻译提示）
+    let base_glossary = format!(
+        "原始语言: {}, 文风翻译提示: {}",
+        analysis.source_language, analysis.style_notes
+    );
+    let style_model = OrmGlossaryEntry::ActiveModel {
+        id: Set(new_glossary_entry_id()),
+        scope_type: Set(glossary_scope_type::NOVEL.into()),
+        scope_id: Set(Some(novel_id.into())),
+        source_term: NotSet,
+        target_term: NotSet,
+        term_type: Set(glossary_term_type::PERSON.into()),
+        prompt_hint: Set(Some(base_glossary)),
+        description: NotSet,
+        status: Set(glossary_status::FROZEN.into()),
+        origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
+        priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
+        note: NotSet,
+        created_at: Set(now_ts),
+        updated_at: Set(now_ts),
+    };
+    style_model.insert(db).await?;
+
+    // 4. 插入角色 glossary（仅在非空时）
+    if !analysis.characters.is_empty() {
+        let mut character_glossary = String::from("[已知角色信息]\n");
+        for (idx, entry) in analysis.characters.iter().enumerate() {
+            let mut entry_glossary = format!(
+                "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}",
+                idx + 1,
+                entry.name,
+                entry.role,
+                entry.traits
+            );
+            if !entry.aliases.is_empty() {
+                let aliases_str = entry.aliases.join(", ");
+                entry_glossary.push_str(&format!("\n与名字等效的称呼:{}", aliases_str));
+            }
+            entry_glossary.push_str("\n\n");
+            character_glossary.push_str(&entry_glossary);
+        }
+
+        let char_model = OrmGlossaryEntry::ActiveModel {
+            id: Set(new_glossary_entry_id()),
+            scope_type: Set(glossary_scope_type::NOVEL.into()),
+            scope_id: Set(Some(novel_id.into())),
+            source_term: NotSet,
+            target_term: NotSet,
+            term_type: Set(glossary_term_type::PERSON.into()),
+            prompt_hint: Set(Some(character_glossary)),
+            description: NotSet,
+            status: Set(glossary_status::FROZEN.into()),
+            origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
+            priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
+            note: NotSet,
+            created_at: Set(now_ts),
+            updated_at: Set(now_ts),
+        };
+        char_model.insert(db).await?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::persist_bootstrap_result;
+    use crate::contants::glossary_origin;
+    use crate::contants::glossary_scope_type;
+    use crate::contants::premium_job_status;
+    use crate::entities::{glossary_entries as OrmGlossaryEntry, novels as OrmNovel,
+        translation_jobs as OrmTranslationJob};
+    use crate::modules::translation::premium::bootstrap::BootstrapState;
+    use crate::modules::translation::premium::test_support::setup_test_db;
+    // bootstrap_agent 是 bootstrap mod 的私有子模块，tests 同属 bootstrap，
+    // 可通过 super:: 相对路径访问其 pub 项。
+    use super::bootstrap_agent::CharacterEntry;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    use sea_orm::ActiveValue::Set;
+
+    /// 构造一条最小的 novels 行用于测试。
+    async fn seed_novel(db: &sea_orm::DatabaseConnection, novel_id: &str) {
+        let now = chrono::Utc::now().timestamp();
+        let am = OrmNovel::ActiveModel {
+            id: Set(novel_id.into()),
+            user_id: Set("u_test".into()),
+            folder_id: Set(None),
+            title: Set("test novel".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("t.epub".into()),
+            storage_path: Set("t".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            all_prefetched: Set(false),
+            series_id: Set(None),
+        };
+        am.insert(db).await.expect("insert novel");
+    }
+
+    /// 构造一条 translation_jobs 行（status=bootstrap）。
+    async fn seed_job(db: &sea_orm::DatabaseConnection, job_id: &str, novel_id: &str) {
+        let now = chrono::Utc::now().timestamp();
+        let am = OrmTranslationJob::ActiveModel {
+            id: Set(job_id.into()),
+            user_id: Set(String::new()),
+            novel_id: Set(novel_id.into()),
+            status: Set(premium_job_status::BOOTSRAP.into()),
+            retry_count: Set(0),
+            max_retries: Set(0),
+            last_error_message: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            job_kind: Set("premium".into()),
+            checkpoint_json: Set(String::new()),
+            attempt_total: Set(0),
+            attempt_done: Set(0),
+            last_error_code: Set(None),
+        };
+        am.insert(db).await.expect("insert job");
+    }
+
+    /// 构造一份带 1 个角色的 BootstrapState。
+    fn sample_analysis() -> BootstrapState {
+        let mut state = BootstrapState::default();
+        state.source_language = "English".into();
+        state.style_notes = "formal literary tone".into();
+        state.characters.push(CharacterEntry {
+            name: "Alice".into(),
+            role: "protagonist".into(),
+            traits: "brave and curious".into(),
+            aliases: vec!["Al".into()],
+        });
+        state
+    }
+
+    /// 统计 novel 作用域下 bootstrap_agent 产出的 glossary 条数。
+    async fn count_bootstrap_glossary(
+        db: &sea_orm::DatabaseConnection,
+        novel_id: &str,
+    ) -> u64 {
+        OrmGlossaryEntry::Entity::find()
+            .filter(OrmGlossaryEntry::Column::ScopeType.eq(glossary_scope_type::NOVEL))
+            .filter(OrmGlossaryEntry::Column::ScopeId.eq(novel_id))
+            .filter(OrmGlossaryEntry::Column::Origin.eq(glossary_origin::BOOTSTRAP_AGENT))
+            .count(db)
+            .await
+            .expect("count glossary")
+    }
+
+    /// 多次调用 persist_bootstrap_result 不应让 glossary 翻倍（先删后插幂等）。
+    #[tokio::test]
+    async fn persist_bootstrap_result_is_idempotent() {
+        let db = setup_test_db().await;
+        let novel_id = "n_boot";
+        let job_id = "j_boot";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+        let analysis = sample_analysis();
+
+        // 第一次持久化：应得到 2 条（文风 + 角色）
+        persist_bootstrap_result(&db, job_id, &analysis, novel_id)
+            .await
+            .expect("first persist");
+        let after_first = count_bootstrap_glossary(&db, novel_id).await;
+        assert_eq!(after_first, 2, "首次持久化应有 2 条 glossary");
+
+        // 第二次持久化（模拟 bootstrap 重跑 / 断点重启）
+        persist_bootstrap_result(&db, job_id, &analysis, novel_id)
+            .await
+            .expect("second persist");
+        let after_second = count_bootstrap_glossary(&db, novel_id).await;
+        assert_eq!(
+            after_second, 2,
+            "重跑后 glossary 条数不应翻倍（期望幂等）"
+        );
+
+        // 第三次仍应稳定
+        persist_bootstrap_result(&db, job_id, &analysis, novel_id)
+            .await
+            .expect("third persist");
+        let after_third = count_bootstrap_glossary(&db, novel_id).await;
+        assert_eq!(after_third, 2, "第三次持久化仍应有 2 条");
+    }
+
+    /// persist_bootstrap_result 应把 job 状态从 bootstrap 推进到 translating。
+    #[tokio::test]
+    async fn persist_bootstrap_result_sets_status_to_translating() {
+        let db = setup_test_db().await;
+        let novel_id = "n_status";
+        let job_id = "j_status";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+
+        persist_bootstrap_result(&db, job_id, &sample_analysis(), novel_id)
+            .await
+            .expect("persist");
+
+        let job = OrmTranslationJob::Entity::find_by_id(job_id)
+            .one(&db)
+            .await
+            .expect("query job")
+            .expect("job exists");
+        assert_eq!(
+            job.status, premium_job_status::TRANSLATING,
+            "job 状态应为 translating"
+        );
+    }
 }

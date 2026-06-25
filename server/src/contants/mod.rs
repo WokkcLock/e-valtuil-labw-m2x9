@@ -4,19 +4,29 @@ pub mod chapter_status {
     pub const PREMIUM_TRANSLATE_DONE: &str = "premium_translate_done";
     pub const FLEX_TRANSLATE_RUNNING: &str = "flex_translate_running";
     pub const FLEX_TRANSLATE_DONE: &str = "flex_translate_done";
+    // —— premium 断点重启用 ——
+    pub const TRANSLATING: &str = "translating";
+    pub const TRANSLATED: &str = "translated";
+    pub const QA_FAILED: &str = "qa_failed";
 }
 
 pub mod chapter_section_status {
     pub const NO_TRANSLATE: &str = "no_translate";
-    pub const TRANSLATE_RUNNING: &str = "tranlate_running";
-    pub const TRANSLATE_DONE: &str = "translate_done";
+    pub const TRANSLATE_RUNNING: &str = "tranlate_running";   // 保留（旧值）
+    pub const TRANSLATE_DONE: &str = "translate_done";         // 保留
+    // —— 新增 ——
+    pub const TRANSLATING: &str = "translating";
+    pub const TRANSLATED: &str = "translated";
+    pub const FAILED: &str = "failed";
 }
 
 
 pub mod premium_job_status {
-    pub const BOOTSRAP: &str = "bootstrap";
-    pub const RUNNING: &str = "running";
+    pub const BOOTSRAP: &str = "bootstrap";   // 保留现有拼写
+    pub const RUNNING: &str = "running";       // 保留（弃用，不再新增引用）
     pub const DONE: &str = "done";
+    // —— 新增 ——
+    pub const TRANSLATING: &str = "translating";
 }
 
 pub mod glossary_scope_type {

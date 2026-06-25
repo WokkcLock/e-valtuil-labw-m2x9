@@ -22,7 +22,7 @@ use elab_server::contants::{chapter_section_status, chapter_status};
 use elab_server::db;
 use elab_server::entities;
 use elab_server::modules::novel::parser;
-use elab_server::modules::translation::premium::PremiumPipeline;
+use elab_server::modules::translation::premium::{PremiumPipeline, ResumeOptions};
 use elab_server::modules::translation::splitter::split_by_sentences;
 
 const DB_PATH: &str = "tmp-dir/premium_test.db";
@@ -64,29 +64,40 @@ async fn main() -> Result<()> {
         ) // console：人类可读
         .init();
 
-    clear_run().await?;
+    // 按需二选一：
+    //   clear_run()                 —— 清库重导，从头跑完整流程
+    int_run("n_test_019f0505-8847-7ac2-a844-ffeab6d28787").await?;       // —— 断点续跑（不清库，重试失败段）；novel_id 从 DB 查
+    // clear_run().await?;
     Ok(())
 }
 
-/// 通过novel_id 中断重新运行
+/// 通过 novel_id 中断重新运行（重试失败段）
 async fn int_run(novel_id: &str) -> Result<()> {
     let db = init_db(false).await?;
     let (config, llm_client) = init_dep_mid()?;
 
-    run_with_id(novel_id, db, config, llm_client).await?;
+    let pipeline = PremiumPipeline::new(db, Arc::new(config), Arc::new(llm_client));
+    pipeline
+        .resume(novel_id, &ResumeOptions { retry_failed: true })
+        .await?;
 
+    println!("\n=== Done ===");
+    println!("db: {}", DB_PATH);
     Ok(())
 }
 
-/// 清理数据库后重新运行
+/// 清理数据库后重新运行（全新导入 + 全流程）
 async fn clear_run() -> Result<()> {
     let epub_path = Path::new("tmp-dir/exac.epub"); // 小市民
     let db = init_db(true).await?;
     let novel_id = import_epub(&db, epub_path).await?;
     let (config, llm_client) = init_dep_mid()?;
 
-    run_with_id(&novel_id, db, config, llm_client).await?;
+    let pipeline = PremiumPipeline::new(db, Arc::new(config), Arc::new(llm_client));
+    pipeline.resume(&novel_id, &ResumeOptions::default()).await?;
 
+    println!("\n=== Done ===");
+    println!("db: {}", DB_PATH);
     Ok(())
 }
 
@@ -97,26 +108,6 @@ fn init_dep_mid() -> Result<(Config, LlmClient)> {
     let llm_client = LlmClient::with_provider_default_model(config.active_provider());
 
     Ok((config, llm_client))
-}
-
-// ── 以下是实现 ──────────────────────────────────────────────────────────
-async fn run_with_id(
-    novel_id: &str,
-    db: DatabaseConnection,
-    config: Config,
-    llm_client: LlmClient,
-) -> Result<()> {
-    println!("\n--- Premium Pipeline ---");
-
-    let config = Arc::new(config);
-    let llm_client = Arc::new(llm_client);
-    let pipeline = PremiumPipeline::new(db, config, llm_client);
-
-    pipeline.run(&novel_id).await?;
-
-    println!("\n=== Done ===");
-    println!("db: {}", DB_PATH);
-    Ok(())
 }
 
 /// 初始化临时数据库，可选清空数据。

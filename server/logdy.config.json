@@ -13,22 +13,39 @@
 			"name": "level",
 			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['level'] }\n}",
 			"idx": 2,
-			"width": 150,
+			"width": 50,
 			"faceted": true
-		},
-		{
-			"id": "448922",
-			"name": "fields",
-			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['fields'] }\n}",
-			"idx": 3,
-			"width": 550
 		},
 		{
 			"id": "524073",
 			"name": "target",
 			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['target'] }\n}",
 			"idx": 4,
-			"width": 321
+			"width": 100
+		},
+		{
+			"id": "059181",
+			"name": "body_json",
+			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['fields'][\"body\"] }\n}",
+			"faceted": false,
+			"idx": 5,
+			"width": 150
+		},
+		{
+			"id": "471012",
+			"name": "log_msg",
+			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['fields']['message'] }\n}",
+			"faceted": false,
+			"width": 200,
+			"idx": 6
+		},
+		{
+			"id": "448922",
+			"name": "fields",
+			"handlerTsCode": "(line: Message): CellHandler => {\n    return { text: line.json_content['fields'] }\n}",
+			"idx": 3,
+			"width": 550,
+			"hidden": false
 		}
 	],
 	"settings": {
@@ -39,7 +56,7 @@
 			{
 				"id": "m_226986",
 				"name": "parse_field_body",
-				"handlerTsCode": "(line: Message): Message | void => {\n    const body = line.json_content?.fields?.body;\n    if (body && typeof body === 'string') {\n      try {\n        line.json_content.fields.body = JSON.parse(body); // 字符串变对象\n      } catch(e) {}\n    }\n    return line;\n  }"
+				"handlerTsCode": "(line: Message): Message | void => {\n  const body = line.json_content?.fields?.body;\n  if (body && typeof body === 'string') {\n    try {\n      const parse_json = JSON.parse(body);\n      line.json_content.fields.body = parse_json;\n      // 调试用：标记成功\n    } catch (e) { }\n  }\n  return line;\n}"
 			}
 		],
 		"entriesOrder": "desc"

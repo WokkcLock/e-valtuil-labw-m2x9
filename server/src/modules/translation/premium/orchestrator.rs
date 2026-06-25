@@ -1,16 +1,120 @@
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::contants::{chapter_section_status, chapter_status};
 use crate::entities::chapters as OrmChapter;
 use crate::error::AppResult;
 use crate::modules::translation::llm_client::LlmClient;
 use crate::modules::translation::premium::agents::{QaAgent, RepairAgent, TranslatorAgent};
 use crate::modules::translation::premium::context::ContextBuilder;
 use crate::modules::translation::premium::segment::split_into_segments;
+use crate::modules::translation::premium::types::TranslationOutput;
 use sea_orm::ActiveModelTrait;
+use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set};
 
 const MAX_REPAIR_ROUNDS: usize = 2;
+
+/// 把一段的译文逐 section 落库：translation_text + status=translated
+///
+/// 抽成接 `db` 的自由函数，便于在 Orchestrator 之外独立测试
+/// （Orchestrator 字段私有，构造需 Arc<LlmClient>/Arc<Config>，测试不友好）。
+pub async fn persist_segment(db: &DatabaseConnection, out: &TranslationOutput) -> AppResult<()> {
+    use crate::entities::chapter_sections;
+    for s in &out.sections {
+        chapter_sections::Entity::update_many()
+            .col_expr(
+                chapter_sections::Column::TranslationText,
+                Expr::value(s.translation.clone()),
+            )
+            .col_expr(
+                chapter_sections::Column::TranslationStatus,
+                Expr::value(chapter_section_status::TRANSLATED),
+            )
+            .filter(chapter_sections::Column::Id.eq(&s.id))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 段失败：标该段 sections=failed（不阻塞后续段）
+pub async fn mark_segment_failed(db: &DatabaseConnection, section_ids: &[String]) -> AppResult<()> {
+    use crate::entities::chapter_sections;
+    chapter_sections::Entity::update_many()
+        .col_expr(
+            chapter_sections::Column::TranslationStatus,
+            Expr::value(chapter_section_status::FAILED),
+        )
+        .filter(chapter_sections::Column::Id.is_in(section_ids.to_vec()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// 加载章内待翻译 sections（status IN no_translate/translating），按 section_idx 序。
+/// translating 视为待翻译（段内未完成，重翻）。
+/// 抽成接 `db` 的自由函数便于独立测试。
+pub async fn load_pending_sections(
+    db: &DatabaseConnection,
+    chapter_id: &str,
+) -> AppResult<Vec<crate::entities::chapter_sections::Model>> {
+    use crate::entities::chapter_sections;
+    let pending = chapter_sections::Entity::find()
+        .filter(chapter_sections::Column::ChapterId.eq(chapter_id))
+        .filter(
+            chapter_sections::Column::TranslationStatus
+                .eq(chapter_section_status::NO_TRANSLATE)
+                .or(chapter_sections::Column::TranslationStatus.eq(chapter_section_status::TRANSLATING)),
+        )
+        .order_by_asc(chapter_sections::Column::SectionIdx)
+        .all(db)
+        .await?;
+    Ok(pending)
+}
+
+/// 章末汇总：全 translated→translated；含 failed→qa_failed；否则 translating。
+/// 并从 sections 拼接 chapters.translation_text（按 section_idx 序，跳过空译文）。
+pub async fn finalize_chapter_status(db: &DatabaseConnection, chapter_id: &str) -> AppResult<()> {
+    use crate::entities::{chapter_sections, chapters};
+    let sections = chapter_sections::Entity::find()
+        .filter(chapter_sections::Column::ChapterId.eq(chapter_id))
+        .order_by_asc(chapter_sections::Column::SectionIdx)
+        .all(db)
+        .await?;
+
+    let all_translated = sections
+        .iter()
+        .all(|s| s.translation_status == chapter_section_status::TRANSLATED);
+    let has_failed = sections
+        .iter()
+        .any(|s| s.translation_status == chapter_section_status::FAILED);
+    let status = if all_translated {
+        chapter_status::TRANSLATED
+    } else if has_failed {
+        chapter_status::QA_FAILED
+    } else {
+        chapter_status::TRANSLATING
+    };
+
+    // 按 idx 序拼接非空译文
+    let text = sections
+        .iter()
+        .map(|s| s.translation_text.as_str())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let model = chapters::Entity::find_by_id(chapter_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| crate::error::AppError::NotFound("chapter".into()))?;
+    let mut am: chapters::ActiveModel = model.into();
+    am.translation_text = Set(text);
+    am.translation_status = Set(status.to_string());
+    am.update(db).await?;
+    Ok(())
+}
 
 /// 逐章编排器
 pub struct Orchestrator {
@@ -38,9 +142,14 @@ impl Orchestrator {
         }
     }
 
-    pub async fn run_chapter_loop(&self, novel_id: &str) -> AppResult<()> {
+    /// 逐章翻译循环（断点续跑）：跳过已 translated 的章。
+    pub async fn resume_chapter_loop(&self, novel_id: &str) -> AppResult<()> {
         let chapters = self.load_chapters_in_order(novel_id).await?;
         for chapter in chapters {
+            // 跳过已完成章（断点续跑关键）
+            if chapter.translation_status == chapter_status::TRANSLATED {
+                continue;
+            }
             if let Err(e) = self.translate_chapter(&chapter.id).await {
                 tracing::warn!(chapter_id = %chapter.id, error = %e, "translate_chapter failed, skipping");
             }
@@ -48,7 +157,8 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// 翻译一章：segment 循环 → translator/qa/repair → 拼接存 chapters.translation_text
+    /// 翻译一章（断点续跑）：只翻 pending sections；left_context 从 DB 已落库译文取；
+    /// 章末由 finalize_chapter_status 从 sections 汇总状态 + 拼接译文。
     async fn translate_chapter(&self, chapter_id: &str) -> AppResult<()> {
         use crate::entities::chapter_sections;
 
@@ -60,31 +170,39 @@ impl Orchestrator {
         let novel_id = chapter.novel_id.clone();
 
         // 标记 translating
-        self.set_chapter_status(chapter_id, "translating").await?;
+        self.set_chapter_status(chapter_id, chapter_status::TRANSLATING).await?;
 
         let book_prefix = self.context.build_book_prefix(&novel_id).await?;
         let chapter_prefix = self.context.build_chapter_prefix(chapter_id).await?;
 
-        // 加载章节 sections（按 idx 序）
-        let sections: Vec<chapter_sections::Model> = chapter_sections::Entity::find()
+        // 加载全部 sections（按 idx 序）—— 用于 left_context 衔接 + finalize 汇总
+        let all: Vec<chapter_sections::Model> = chapter_sections::Entity::find()
             .filter(chapter_sections::Column::ChapterId.eq(chapter_id))
             .order_by_asc(chapter_sections::Column::SectionIdx)
             .all(&self.db)
             .await?;
-        let seg_input: Vec<(usize, String, String)> = sections
+
+        // 只翻 pending（status IN no_translate/translating）
+        let pending = load_pending_sections(&self.db, chapter_id).await?;
+
+        // 章已无待翻译：直接 finalize（仍需汇总状态/拼接译文）
+        if pending.is_empty() {
+            finalize_chapter_status(&self.db, chapter_id).await?;
+            return Ok(());
+        }
+
+        // left_context 初始值：取 all 里最后一个 translated section 的译文（段间衔接）
+        let mut left_context: Option<String> = all
+            .iter()
+            .rev()
+            .find(|s| s.translation_status == chapter_section_status::TRANSLATED)
+            .map(|s| s.translation_text.clone());
+
+        let seg_input: Vec<(usize, String, String)> = pending
             .iter()
             .map(|s| (s.section_idx as usize, s.id.clone(), s.source_text.clone()))
             .collect();
-
         let segments = split_into_segments(&seg_input, self.translation_segment_size);
-
-        // 收集所有 section 译文（idx, 译文），按 idx 排序拼接
-        let mut collected: Vec<(usize, String)> = Vec::new();
-        let mut left_context: Option<String> = None;
-        // chapter_failed 仅在 translator/repair 返回 Err 时置位（翻译/修复彻底失败）。
-        // 注意：QA 持续不通过但 repair 返回 Ok（带未修复译文）时，章仍标记 translated
-        // （译文可用优先于严格 qa_failed，MVP 取舍；详见 spec §6 张力）。
-        let mut chapter_failed = false;
 
         for segment in &segments {
             let mut out = match self
@@ -94,9 +212,17 @@ impl Orchestrator {
             {
                 Ok(o) => o,
                 Err(e) => {
+                    // 段翻译失败：标该段 sections=failed，**不 break**，继续下一段
                     tracing::warn!(error = %e, "translate segment failed");
-                    chapter_failed = true;
-                    break;
+                    let failed_ids = segment
+                        .sections
+                        .iter()
+                        .map(|(_, id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    if let Err(pe) = mark_segment_failed(&self.db, &failed_ids).await {
+                        tracing::warn!(error = %pe, "mark_segment_failed failed");
+                    }
+                    continue;
                 }
             };
 
@@ -120,26 +246,17 @@ impl Orchestrator {
                 };
             }
 
-            // 收集（最后一个 out 的 per-section）
-            for (i, id) in segment.sections.iter().enumerate() {
-                if let Some(ts) = out.sections.iter().find(|s| s.id == id.1) {
-                    collected.push((id.0, ts.translation.clone()));
-                }
+            // 段级落库：每段翻译完成后立即把译文写入 chapter_sections（断点重启安全）
+            if let Err(pe) = persist_segment(&self.db, &out).await {
+                tracing::warn!(error = %pe, "persist_segment failed");
             }
+
             // 更新左邻（最后一个 section 译文）
             left_context = out.sections.last().map(|s| s.translation.clone());
         }
 
-        // 拼接成整章（按 idx 排序）
-        collected.sort_by_key(|(idx, _)| *idx);
-        let chapter_text = collected
-            .iter()
-            .map(|(_, t)| t.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-
-        let status = if chapter_failed { "qa_failed" } else { "translated" };
-        self.commit_chapter(chapter_id, &chapter_text, status).await?;
+        // 章末：从 sections 汇总状态 + 拼接译文（不再用 in-memory collected）
+        finalize_chapter_status(&self.db, chapter_id).await?;
         Ok(())
     }
 
@@ -154,18 +271,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    async fn commit_chapter(&self, chapter_id: &str, text: &str, status: &str) -> AppResult<()> {
-        let model = OrmChapter::Entity::find_by_id(chapter_id)
-            .one(&self.db)
-            .await?
-            .ok_or_else(|| crate::error::AppError::NotFound("chapter".into()))?;
-        let mut am: OrmChapter::ActiveModel = model.into();
-        am.translation_text = Set(text.to_string());
-        am.translation_status = Set(status.to_string());
-        am.update(&self.db).await?;
-        Ok(())
-    }
-
     async fn load_chapters_in_order(&self, novel_id: &str) -> AppResult<Vec<OrmChapter::Model>> {
         let chapters = OrmChapter::Entity::find()
             .filter(OrmChapter::Column::NovelId.eq(novel_id))
@@ -173,5 +278,226 @@ impl Orchestrator {
             .all(&self.db)
             .await?;
         Ok(chapters)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{finalize_chapter_status, load_pending_sections, mark_segment_failed, persist_segment};
+    use crate::contants::{chapter_section_status, chapter_status};
+    use crate::entities::{chapter_sections, chapters, novels};
+    use crate::modules::translation::premium::test_support::setup_test_db;
+    use crate::modules::translation::premium::types::{TranslationOutput, TranslatedSection};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, ActiveValue::Set};
+
+    /// 构造测试用 chapter + N 个 section（translation_status=no_translate）
+    async fn seed_chapter_with_sections(
+        db: &sea_orm::DatabaseConnection,
+        chapter_id: &str,
+        section_ids: &[&str],
+    ) {
+        let now = chrono::Utc::now().timestamp();
+        // novel 外键（FK 启用）
+        novels::ActiveModel {
+            id: Set("n_test".into()),
+            user_id: Set("u".into()),
+            folder_id: Set(None),
+            title: Set("t".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("t.epub".into()),
+            storage_path: Set("t".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            all_prefetched: Set(false),
+            series_id: Set(None),
+        }
+        .insert(db)
+        .await
+        .expect("insert novel");
+
+        chapters::ActiveModel {
+            id: Set(chapter_id.to_string()),
+            novel_id: Set("n_test".into()),
+            chapter_idx: Set(0),
+            title: Set(None),
+            source_text: Set("".into()),
+            source_text_hash: Set("".into()),
+            normalized_text: Set("".into()),
+            source_text_scalar_count: Set(0),
+            is_prefetch: Set(false),
+            translated_title: Set(None),
+            summary: Set(None),
+            translation_text: Set("".into()),
+            translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),
+        }
+        .insert(db)
+        .await
+        .expect("insert chapter");
+
+        for (i, sid) in section_ids.iter().enumerate() {
+            chapter_sections::ActiveModel {
+                id: Set((*sid).to_string()),
+                chapter_id: Set(chapter_id.to_string()),
+                novel_id: Set("n_test".into()),
+                section_idx: Set(i as i64),
+                source_text_scalar_start: Set(0),
+                source_text_scalar_end: Set(0),
+                source_text: Set(format!("原文{i}")),
+                source_text_scalar_count: Set(0),
+                status: Set(chapter_section_status::NO_TRANSLATE.into()),
+                translation_text: Set("".into()),
+                translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),
+                created_at: Set(now),
+            }
+            .insert(db)
+            .await
+            .expect("insert section");
+        }
+    }
+
+    async fn load_section_status_text(
+        db: &sea_orm::DatabaseConnection,
+        sid: &str,
+    ) -> (String, String) {
+        let m = chapter_sections::Entity::find_by_id(sid)
+            .one(db)
+            .await
+            .expect("query section")
+            .expect("section missing");
+        (m.translation_status, m.translation_text)
+    }
+
+    /// 设置某 section 的 translation_status + translation_text（用 update_many）
+    async fn set_section_state(
+        db: &sea_orm::DatabaseConnection,
+        sid: &str,
+        status: &str,
+        text: &str,
+    ) {
+        use sea_orm::sea_query::Expr;
+        chapter_sections::Entity::update_many()
+            .col_expr(
+                chapter_sections::Column::TranslationStatus,
+                Expr::value(status),
+            )
+            .col_expr(
+                chapter_sections::Column::TranslationText,
+                Expr::value(text),
+            )
+            .filter(chapter_sections::Column::Id.eq(sid))
+            .exec(db)
+            .await
+            .expect("set_section_state");
+    }
+
+    async fn load_chapter_status_text(
+        db: &sea_orm::DatabaseConnection,
+        chapter_id: &str,
+    ) -> (String, String) {
+        let m = chapters::Entity::find_by_id(chapter_id)
+            .one(db)
+            .await
+            .expect("query chapter")
+            .expect("chapter missing");
+        (m.translation_status, m.translation_text)
+    }
+
+    #[tokio::test]
+    async fn persist_segment_writes_translated() {
+        let db = setup_test_db().await;
+        seed_chapter_with_sections(&db, "c1", &["s1", "s2"]).await;
+
+        let out = TranslationOutput {
+            sections: vec![
+                TranslatedSection { id: "s1".into(), translation: "译1".into() },
+                TranslatedSection { id: "s2".into(), translation: "译2".into() },
+            ],
+        };
+        persist_segment(&db, &out).await.expect("persist_segment");
+
+        let (st1, tx1) = load_section_status_text(&db, "s1").await;
+        let (st2, tx2) = load_section_status_text(&db, "s2").await;
+        assert_eq!(st1, chapter_section_status::TRANSLATED);
+        assert_eq!(tx1, "译1");
+        assert_eq!(st2, chapter_section_status::TRANSLATED);
+        assert_eq!(tx2, "译2");
+    }
+
+    #[tokio::test]
+    async fn mark_segment_failed_sets_failed() {
+        let db = setup_test_db().await;
+        seed_chapter_with_sections(&db, "c1", &["s1", "s2"]).await;
+
+        // 仅标 s1=failed，s2 应保持不变
+        mark_segment_failed(&db, &["s1".to_string()])
+            .await
+            .expect("mark_segment_failed");
+
+        let (st1, _) = load_section_status_text(&db, "s1").await;
+        let (st2, _) = load_section_status_text(&db, "s2").await;
+        assert_eq!(st1, chapter_section_status::FAILED);
+        assert_eq!(
+            st2, chapter_section_status::NO_TRANSLATE,
+            "未传入的 section 状态不应被改动"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_pending_sections_filters_translated() {
+        let db = setup_test_db().await;
+        // 1 章 4 section：s0/s1=translated，s2=no_translate，s3=translating
+        seed_chapter_with_sections(&db, "c1", &["s0", "s1", "s2", "s3"]).await;
+        set_section_state(&db, "s0", chapter_section_status::TRANSLATED, "译0").await;
+        set_section_state(&db, "s1", chapter_section_status::TRANSLATED, "译1").await;
+        // s2 默认 no_translate；s3 设为 translating
+        set_section_state(&db, "s3", chapter_section_status::TRANSLATING, "").await;
+
+        let pending = load_pending_sections(&db, "c1").await.expect("load_pending_sections");
+        let ids: Vec<&str> = pending.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["s2", "s3"], "translating 应被纳入待翻译，translated 应过滤");
+    }
+
+    #[tokio::test]
+    async fn finalize_all_translated() {
+        let db = setup_test_db().await;
+        seed_chapter_with_sections(&db, "c1", &["s0", "s1"]).await;
+        set_section_state(&db, "s0", chapter_section_status::TRANSLATED, "译0").await;
+        set_section_state(&db, "s1", chapter_section_status::TRANSLATED, "译1").await;
+
+        finalize_chapter_status(&db, "c1").await.expect("finalize");
+
+        let (st, text) = load_chapter_status_text(&db, "c1").await;
+        assert_eq!(st, chapter_status::TRANSLATED);
+        assert_eq!(text, "译0\n\n译1", "translation_text 应按 idx 拼接全部译文");
+    }
+
+    #[tokio::test]
+    async fn finalize_with_failed() {
+        let db = setup_test_db().await;
+        seed_chapter_with_sections(&db, "c1", &["s0", "s1", "s2"]).await;
+        set_section_state(&db, "s0", chapter_section_status::TRANSLATED, "译0").await;
+        set_section_state(&db, "s1", chapter_section_status::FAILED, "").await;
+        set_section_state(&db, "s2", chapter_section_status::TRANSLATED, "译2").await;
+
+        finalize_chapter_status(&db, "c1").await.expect("finalize");
+
+        let (st, _) = load_chapter_status_text(&db, "c1").await;
+        assert_eq!(st, chapter_status::QA_FAILED, "含 failed → qa_failed");
+    }
+
+    #[tokio::test]
+    async fn finalize_with_pending() {
+        let db = setup_test_db().await;
+        seed_chapter_with_sections(&db, "c1", &["s0", "s1"]).await;
+        set_section_state(&db, "s0", chapter_section_status::TRANSLATED, "译0").await;
+        // s1 保持 no_translate
+        finalize_chapter_status(&db, "c1").await.expect("finalize");
+
+        let (st, _) = load_chapter_status_text(&db, "c1").await;
+        assert_eq!(st, chapter_status::TRANSLATING, "含 no_translate → translating");
     }
 }
