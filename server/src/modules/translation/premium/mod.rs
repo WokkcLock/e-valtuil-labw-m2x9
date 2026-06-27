@@ -211,7 +211,6 @@ mod test_support_tests {
             source_language: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
-            all_prefetched: Set(false),
             series_id: Set(None),
         };
         am.insert(&db).await.expect("insert novel");
@@ -252,7 +251,6 @@ mod resume_helpers_tests {
             source_language: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
-            all_prefetched: Set(false),
             series_id: Set(None),
         }
         .insert(db)
@@ -273,11 +271,8 @@ mod resume_helpers_tests {
             chapter_idx: Set(idx),
             title: Set(Some("t".into())),
             source_text: Set("".into()),
-            source_text_hash: Set("".into()),
             normalized_text: Set("".into()),
             source_text_scalar_count: Set(0),
-            is_prefetch: Set(false),
-            translated_title: Set(None),
             summary: Set(None),
             translation_text: Set("".into()),
             translation_status: Set(status.into()),
@@ -390,16 +385,10 @@ mod resume_helpers_tests {
             user_id: Set("u".into()),
             novel_id: Set(novel_id.clone()),
             status: Set(premium_job_status::TRANSLATING.into()),
-            retry_count: Set(0),
-            max_retries: Set(3),
-            last_error_message: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
             job_kind: Set("premium".into()),
             checkpoint_json: Set("[]".into()),
-            attempt_total: Set(0),
-            attempt_done: Set(0),
-            last_error_code: Set(None),
         }
         .insert(&db)
         .await

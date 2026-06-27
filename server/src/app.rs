@@ -1,7 +1,6 @@
 use crate::modules::auth::routes::auth_routes;
 use crate::modules::novel::routes::novel_routes;
 use crate::modules::reader::routes::reader_routes;
-use crate::modules::translation::routes::translation_routes;
 use crate::state::AppState;
 use axum::Router;
 use axum::body::Body;
@@ -49,7 +48,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth_routes())
         .merge(novel_routes())
         .merge(reader_routes())
-        .merge(translation_routes())
         .with_state(state.clone());
 
     let cors = if state.config.app_cors_allow_any {

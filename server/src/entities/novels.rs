@@ -17,7 +17,6 @@ pub struct Model {
     pub source_language: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
-    pub all_prefetched: bool,
     /// 所属系列，NULL 表示独立小说
     pub series_id: Option<String>,
 }

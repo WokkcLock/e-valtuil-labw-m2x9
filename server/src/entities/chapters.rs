@@ -10,11 +10,8 @@ pub struct Model {
     pub chapter_idx: i64,
     pub title: Option<String>,
     pub source_text: String,
-    pub source_text_hash: String,
     pub normalized_text: String,
     pub source_text_scalar_count: i64,
-    pub is_prefetch: bool,
-    pub translated_title: Option<String>,
     /// 章节摘要，由 BootstrapAgent 一次性产出
     pub summary: Option<String>,
     /// 整章译文（章节级持久化）

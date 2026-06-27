@@ -263,16 +263,10 @@ impl BootStrapNode {
             user_id: Set(String::new()),
             novel_id: Set(novel_id.to_string()),
             status: Set(premium_job_status::BOOTSRAP.to_string()),
-            retry_count: Set(0),
-            max_retries: Set(0),
-            last_error_message: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
             job_kind: Set("premium".to_string()),
             checkpoint_json: Set(String::new()),
-            attempt_total: Set(0),
-            attempt_done: Set(0),
-            last_error_code: Set(None),
         };
         let inserted = new_job.insert(&self.db).await?;
         tracing::info!(novel_id, job_id, "bootstrap: created new job for fresh run");
@@ -458,7 +452,6 @@ mod tests {
             source_language: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
-            all_prefetched: Set(false),
             series_id: Set(None),
         };
         am.insert(db).await.expect("insert novel");
@@ -472,16 +465,10 @@ mod tests {
             user_id: Set(String::new()),
             novel_id: Set(novel_id.into()),
             status: Set(premium_job_status::BOOTSRAP.into()),
-            retry_count: Set(0),
-            max_retries: Set(0),
-            last_error_message: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
             job_kind: Set("premium".into()),
             checkpoint_json: Set(String::new()),
-            attempt_total: Set(0),
-            attempt_done: Set(0),
-            last_error_code: Set(None),
         };
         am.insert(db).await.expect("insert job");
     }

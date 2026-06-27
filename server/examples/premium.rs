@@ -153,7 +153,6 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
         source_language: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
-        all_prefetched: Set(false),
         series_id: Set(None),
     }
     .insert(db)
@@ -172,11 +171,8 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
             chapter_idx: Set(i as i64),
             title: Set(ch.title.clone()),
             source_text: Set(ch.source_text.clone()),
-            source_text_hash: Set(String::new()),
             normalized_text: Set(ch.normalized_text.clone()),
             source_text_scalar_count: Set(char_count as i64),
-            is_prefetch: Set(false),
-            translated_title: Set(None),
             summary: Set(None),
             translation_text: Set(String::new()),
             translation_status: Set(chapter_status::NO_TRANSLATE.into()),
@@ -220,7 +216,6 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
 /// 清空所有业务数据，保留表结构。
 async fn clear_all_data(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
     let tables = [
-        "glossary_proposals",
         "glossary_entries",
         "translation_jobs",
         "chapter_sections",

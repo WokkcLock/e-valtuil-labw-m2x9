@@ -31,7 +31,6 @@ pub struct Config {
     pub cache_l1_ttl_seconds: u64,
     pub cache_l1_enabled: bool,
     pub section_split_target_scalar_count: i32,
-    pub prefetch_window_size: i32,
     pub upload_max_mb: u64,
     pub rate_limit_login_per_min: u32,
     pub rate_limit_upload_per_min: u32,
@@ -222,7 +221,6 @@ impl Config {
             cache_l1_ttl_seconds: raw.cache_l1_ttl_seconds,
             cache_l1_enabled: raw.cache_l1_enabled,
             section_split_target_scalar_count: raw.section_split_target_scalar_count,
-            prefetch_window_size: raw.prefetch_window_size,
             upload_max_mb: raw.upload_max_mb,
             rate_limit_login_per_min: raw.rate_limit_login_per_min,
             rate_limit_upload_per_min: raw.rate_limit_upload_per_min,
@@ -320,8 +318,6 @@ struct RawConfig {
     cache_l1_enabled: bool,
     #[serde(default = "default_section_split_target_scalar_count")]
     section_split_target_scalar_count: i32,
-    #[serde(default = "default_prefetch_window_size")]
-    prefetch_window_size: i32,
     #[serde(default = "default_upload_max_mb")]
     upload_max_mb: u64,
     #[serde(default = "default_rate_limit_login_per_min")]
@@ -444,9 +440,6 @@ fn default_bootstrap_segment_size() -> usize {
 }
 fn default_translation_segment_size() -> usize {
     10000
-}
-fn default_prefetch_window_size() -> i32 {
-    3
 }
 fn default_upload_max_mb() -> u64 {
     50

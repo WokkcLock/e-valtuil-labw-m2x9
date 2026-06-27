@@ -116,22 +116,15 @@ pub async fn upload_novel(
         source_language: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
-        all_prefetched: Set(false),
         series_id: Set(None),
     };
     novel_model.insert(&state.db).await?;
 
-    // 逐章写入 chapters 表，同时计算原文哈希用于变更检测
+    // 逐章写入 chapters 表
     let mut chapter_ids: Vec<String> = Vec::new();
     for (i, chapter) in parse_result.chapters.iter().enumerate() {
         let chapter_id = crate::utils::uuid::new_chapter_id();
         chapter_ids.push(chapter_id.clone());
-        let source_text_hash = {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(chapter.source_text.as_bytes());
-            hex::encode(hasher.finalize())
-        };
 
         let normalized_scalar_count = chapter.normalized_text.chars().count() as i64;
 
@@ -141,11 +134,8 @@ pub async fn upload_novel(
             chapter_idx: Set(i as i64),
             title: Set(chapter.title.clone()),
             source_text: Set(chapter.source_text.clone()),
-            source_text_hash: Set(source_text_hash),
             normalized_text: Set(chapter.normalized_text.clone()),
             source_text_scalar_count: Set(normalized_scalar_count),
-            is_prefetch: Set(false),
-            translated_title: Set(None),
             summary: Set(None),
             translation_text: Set(String::new()),
             translation_status: Set(chapter_status::NO_TRANSLATE.into()),
@@ -177,63 +167,6 @@ pub async fn upload_novel(
             };
             section.insert(&state.db).await?;
         }
-    }
-
-    // Auto-queue translation for chapter 1
-    if !chapter_ids.is_empty() {
-        let first_chapter_id = chapter_ids[0].clone();
-        let target_ids = vec![first_chapter_id.clone()];
-        let job_id = crate::utils::uuid::new_translation_job_id();
-        let job = entities::translation_jobs::ActiveModel {
-            id: Set(job_id),
-            user_id: Set(auth_user.user.id.clone()),
-            novel_id: Set(novel_id.clone()),
-            status: Set("queued".to_string()),
-            retry_count: Set(0),
-            max_retries: Set(3),
-            last_error_message: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-            job_kind: Set("prefetch_chapters".to_string()),
-            checkpoint_json: Set(serde_json::to_string(&target_ids).unwrap()),
-            attempt_total: Set(1),
-            attempt_done: Set(0),
-            last_error_code: Set(None),
-            };
-        job.insert(&state.db).await?;
-
-        // Mark chapter 1 as prefetched
-        entities::chapters::Entity::update_many()
-            .col_expr(
-                entities::chapters::Column::IsPrefetch,
-                sea_orm::sea_query::Expr::value(true),
-            )
-            .filter(entities::chapters::Column::Id.eq(&first_chapter_id))
-            .exec(&state.db)
-            .await?;
-    }
-
-    // Async: detect source language
-    {
-        let db = state.db.clone();
-        let novel_id = novel_id.clone();
-        let llm = state.llm.clone();
-        tokio::spawn(async move {
-            match crate::modules::translation::service::detect_novel_language(
-                &db,
-                &novel_id,
-                &llm,
-            )
-            .await
-            {
-                Ok(lang) => {
-                    tracing::info!(novel = %novel_id, source_language = %lang, "language detection completed")
-                }
-                Err(e) => {
-                    tracing::warn!(novel = %novel_id, error = ?e, "language detection failed")
-                }
-            }
-        });
     }
 
     // 审计日志（失败不影响主流程）
@@ -332,12 +265,6 @@ pub async fn delete_novel(
     entities::glossary_entries::Entity::delete_many()
         .filter(entities::glossary_entries::Column::ScopeType.eq("novel"))
         .filter(entities::glossary_entries::Column::ScopeId.eq(&novel_id))
-        .exec(&state.db)
-        .await?;
-
-    // Delete glossary_proposals for this novel
-    entities::glossary_proposals::Entity::delete_many()
-        .filter(entities::glossary_proposals::Column::NovelId.eq(&novel_id))
         .exec(&state.db)
         .await?;
 

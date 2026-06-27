@@ -61,7 +61,6 @@ pub struct Chapter {
     pub chapter_idx: i64,
     pub title: Option<String>,
     pub source_text: String,
-    pub source_text_hash: String,
     pub source_text_scalar_count: i64,
 }
 
@@ -73,7 +72,6 @@ impl From<crate::entities::chapters::Model> for Chapter {
             chapter_idx: m.chapter_idx,
             title: m.title,
             source_text: m.source_text,
-            source_text_hash: m.source_text_hash,
             source_text_scalar_count: m.source_text_scalar_count,
         }
     }

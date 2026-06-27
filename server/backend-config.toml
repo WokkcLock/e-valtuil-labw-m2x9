@@ -33,7 +33,6 @@ cache_l1_capacity = 2000
 cache_l1_ttl_seconds = 86400
 
 section_split_target_scalar_count = 1000
-prefetch_window_size = 3
 
 upload_max_mb = 50
 rate_limit_login_per_min = 10

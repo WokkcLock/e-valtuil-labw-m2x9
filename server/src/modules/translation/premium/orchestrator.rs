@@ -312,7 +312,6 @@ mod tests {
             source_language: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
-            all_prefetched: Set(false),
             series_id: Set(None),
         }
         .insert(db)
@@ -325,11 +324,8 @@ mod tests {
             chapter_idx: Set(0),
             title: Set(None),
             source_text: Set("".into()),
-            source_text_hash: Set("".into()),
             normalized_text: Set("".into()),
             source_text_scalar_count: Set(0),
-            is_prefetch: Set(false),
-            translated_title: Set(None),
             summary: Set(None),
             translation_text: Set("".into()),
             translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),

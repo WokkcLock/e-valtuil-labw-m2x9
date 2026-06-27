@@ -1,5 +1,4 @@
 use crate::config::Config;
-use crate::modules::translation::events::EventBus;
 use crate::modules::translation::llm_client::LlmClient;
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
@@ -10,7 +9,6 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub llm: Arc<LlmClient>,
     pub cancel_token: tokio_util::sync::CancellationToken,
-    pub event_bus: EventBus,
 }
 
 impl AppState {
@@ -26,7 +24,6 @@ impl AppState {
             config: arc_config_clone,
             llm,
             cancel_token: tokio_util::sync::CancellationToken::new(),
-            event_bus: EventBus::new(256),
         }
     }
 }

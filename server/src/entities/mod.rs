@@ -4,7 +4,6 @@ pub mod chapters;
 pub mod email_verification_codes;
 pub mod folders;
 pub mod glossary_entries;
-pub mod glossary_proposals;
 pub mod novels;
 pub mod prelude;
 pub mod reading_progress;

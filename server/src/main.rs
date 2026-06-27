@@ -60,10 +60,9 @@ fn main() {
         cfg.active_provider().default_model
     );
     tracing::info!(
-        "  cache_l1_enabled={}, section_split_target_scalar_count={}, prefetch_window={}",
+        "  cache_l1_enabled={}, section_split_target_scalar_count={}",
         cfg.cache_l1_enabled,
         cfg.section_split_target_scalar_count,
-        cfg.prefetch_window_size
     );
 
     tracing::debug!("debug log");

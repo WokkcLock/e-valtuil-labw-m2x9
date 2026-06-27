@@ -3,8 +3,7 @@ use sea_orm::entity::prelude::*;
 /// 翻译术语表条目（替代原 translation_glossary 表）。
 ///
 /// 统一存储用户术语、bootstrap 分析产出的术语、以及精翻流程中 agent 提议并经裁决的术语。
-/// 两种翻译模式（fast/premium）共享此表，通过 origin 和 status 字段区分可见范围：
-/// - fast mode（边看边翻）：仅读取 origin='user' 且 status IN ('approved','frozen') 的条目
+/// 通过 origin 和 status 字段区分可见范围：
 /// - premium mode（精翻）：读取所有 status IN ('approved','frozen') 的条目
 ///
 /// 关联关系（逻辑外键，未在 DB 层声明）：
@@ -13,10 +12,9 @@ use sea_orm::entity::prelude::*;
 /// - scope_type='novel' 时 scope_id → novels.id
 /// - scope_type='chapter' 时 scope_id → chapters.id
 ///
-/// 与 glossary_proposals 的关系：
-/// - agent 在翻译过程中提议新术语 → 先写入 glossary_proposals（status='pending'）
-/// - 章末 GlossaryCurator 裁决通过后 → 复制到本表（origin 保留 agent 标识）
-/// - 用户直接创建的词条 → 直接写入本表（origin='user', status='approved'）
+/// 条目来源（origin）：
+/// - 用户直接创建 → origin='user', status='approved'
+/// - agent 流程产出 → origin='bootstrap_agent'/'review_agent' 等
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "glossary_entries")]
 pub struct Model {
