@@ -111,7 +111,7 @@ impl TranslatorAgent {
                 })
                 .await?;
 
-            match serde_json::from_str::<TranslationOutput>(&raw) {
+            match parse_translation_output(&raw) {
                 Ok(out) => return Ok(out),
                 Err(e) => {
                     parse_fails += 1;
@@ -126,6 +126,39 @@ impl TranslatorAgent {
                     last_err = Some(e.to_string());
                     last_bad = Some(raw);
                 }
+            }
+        }
+    }
+}
+
+/// 解析翻译输出，带尾部 trailing 容错。
+///
+/// 流式 + 第三方代理下 `response_format: json_schema(strict=true)` 不 100% 保证合法 JSON，
+/// LLM 偶尔在合法对象后多吐尾部字符（如多余的 `]}`）。直接 `from_str` 会因 trailing 报错；
+/// 此处先直接解析，失败则用 streaming deserializer 只取首个完整 JSON 值，忽略其后 trailing。
+/// strict 漏掉的 trailing 打 warn 便于观测失效率（不阻塞）。
+fn parse_translation_output(raw: &str) -> Result<TranslationOutput, serde_json::Error> {
+    // 1. 直接解析（strict 正常 / 无 trailing 时走这）
+    match serde_json::from_str::<TranslationOutput>(raw) {
+        Ok(o) => Ok(o),
+        Err(first_err) => {
+            // 2. 容错：取首个完整 JSON 值，忽略其后的 trailing
+            let mut iter = serde_json::Deserializer::from_str(raw)
+                .into_iter::<serde_json::Value>();
+            let nxt = iter.next();
+            match nxt {
+                Some(Ok(val)) => {
+                    let consumed = iter.byte_offset();
+                    if consumed < raw.len() {
+                        tracing::warn!(
+                            consumed_bytes = consumed,
+                            raw_bytes = raw.len(),
+                            "translator: strict leaked trailing, fallback parser ate it"
+                        );
+                    }
+                    serde_json::from_value::<TranslationOutput>(val)
+                }
+                _ => Err(first_err), // 容错也失败（中间损坏/截断）：返回原始错误，进 parse retry
             }
         }
     }
