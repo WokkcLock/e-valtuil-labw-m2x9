@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-在线小说阅读网站。后端 Rust (Axum 0.8 + Sea-ORM + SQLite) + 前端 Vue 3 (TypeScript + Vite 8 + Tailwind CSS 4)。支持 EPUB/PDF 上传解析、AI 翻译（多 LLM provider）、跨设备阅读进度同步。单进程同时 serve API 和前端 SPA。
+在线小说阅读网站。后端 Rust (Axum 0.8 + Sea-ORM + SQLite) + 前端 Vue 3 (TypeScript + Vite 8 + Tailwind CSS 4)。支持 EPUB 上传解析、AI 精翻（多 LLM provider）、跨设备阅读进度同步。单进程同时 serve API 和前端 SPA。
 
 ## Commands
 
@@ -12,7 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # Backend
 cd server && cargo build                    # 构建
 cd server && cargo run                      # 启动服务 (需要 backend-config.toml)
-cd server && cargo test                     # 运行所有测试
+cd server && cargo test                     # 运行所有测试（59 个单元测试，集中在 splitter/worker/premium 等纯逻辑模块，handler 层无测试）
 cd server && cargo test <test_name>         # 运行单个测试函数
 BACKEND_CONFIG_PATH=/path/to/config.toml cargo run  # 指定配置文件
 
@@ -37,87 +37,88 @@ docker compose logs -f app                  # 查看日志
 
 ### Logging: 本地时区
 
-`main()` 是同步函数，tracing 在 tokio runtime 创建前初始化（`OffsetTime::local_rfc_3339()` 需要单线程环境获取本地 UTC 偏移量）。日志时间戳显示为本地时间。
+`main()` 是同步函数，tracing 在 tokio runtime 创建前初始化（`ChronoLocal` 时间格式化需要单线程环境获取本地 UTC 偏移量）。日志时间戳显示为本地时间。
 
 ### Backend (`server/src/`)
 
 ```
-main.rs          → 同步入口：tracing 初始化 → tokio runtime → web server / admin CLI 分支；启动时 spawn 翻译 worker
-app.rs           → build_router(): /api/v1 路由 + SPA fallback + CORS + rate limit middleware
-config.rs        → Config struct (从 TOML 反序列化)，含多 LLM provider 配置
-state.rs         → AppState: Db + Arc<Config> + TranslationCache + RateLimiter + CancellationToken + EventBus
+main.rs          → 同步入口：tracing 初始化(ChronoLocal) → tokio runtime → admin CLI / web server 分支；
+                   启动时 recover_incomplete_jobs（把滞留 running 的 job 重置 queued）+ spawn premium worker 池
+app.rs           → build_router(): /api/v1 路由 + /api-docs(Scalar OpenAPI UI) + SPA fallback + CORS + trace/rate_limit middleware
+config.rs        → Config struct (从 TOML 反序列化)，含多 LLM provider + premium_worker_count 等配置
+state.rs         → AppState: db + Arc<Config> + Arc<LlmClient> + CancellationToken + Arc<JobQueue> + CancelRegistry
 error.rs         → AppError enum → ApiResponse<T> 统一 JSON 响应 { code, message, data }
 db/mod.rs        → SQLite (WAL, FK enabled) + sqlx::migrate! 自动迁移
-entities/        → Sea-ORM 生成的实体（对应数据库表）
-middleware/       → rate_limit.rs: 按端点分级的令牌桶限流
+entities/        → Sea-ORM 实体：users, novels, chapters, chapter_sections, translation_jobs, glossary_entries,
+                   reading_progress, sessions, audit_logs, folders, series, email_verification_codes
+contants/        → 状态常量：chapter_status / chapter_section_status / premium_job_status / glossary_scope_type / glossary_term_type
+middleware/       → trace.rs(trace_id) + rate_limit.rs(classify_path 已实现；中间件当前 MVP 透传，未实际限流)
 storage.rs       → 文件存储辅助（上传目录、封面目录）
 audit.rs         → 审计日志记录
+openapi.rs       → ApiDoc：utoipa 聚合所有 handler 的 #[utoipa::path] 注解 + ToSchema；挂载 Scalar UI；
+                   tag 全部中文化（认证 / 小说管理 / 阅读 / 任务管理）
 modules/
-  auth/          → 注册/登录/session cookie/邮箱验证码 (Argon2 哈希)
-  novel/         → 文件上传、解析、封面提取
-    parser/      → epub_parser (epub crate) + pdf_parser (pdf-extract crate)
-  reader/        → 阅读进度 CRUD、章节内容获取
-  translation/   → AI 翻译核心（最复杂模块）
-    providers/   → TranslateProvider trait + openai_chat/openai_responses 实现
-    service.rs   → 翻译编排、重试、glossary 上下文注入、标题翻译
-    cache.rs     → L1 moka 内存缓存 + 数据库持久化
-    events.rs    → EventBus (broadcast channel) + SSE 实时推送
-    jobs.rs      → 后台翻译 worker (tokio::spawn)，含 retry 逻辑，publish 事件到 EventBus
+  auth/          → 注册/登录/session cookie/邮箱验证码 (Argon2 哈希)；handlers/routes/models/middleware(AuthUser)/session
+  novel/         → 文件上传(仅 EPUB)、解析、封面、文件夹；handlers/routes/models/parser/(epub+pdf)
+  reader/        → 章节目录(toc，含 translation_status + chapter id)、章节译文、阅读进度；handlers/routes/models
+  task_man/      → 精翻任务管理 CRUD (start/detail/list/cancel/delete)；handlers/routes/models；/api/v1/tasks/*
+  translation/   → 纯翻译业务库（无 handler）：worker + premium + providers + splitter + llm_client + rate_limiter
+    worker.rs    → JobQueue (tokio::mpsc 多消费者) + CancelRegistry (per-job CancellationToken) +
+                   run_job (atomic claim → premium resume → DONE/FAILED) + recover_incomplete_jobs
+    premium/     → 精翻流水线 PremiumPipeline：orchestrator(章节编排 + finalize_chapter_status 拼接整章译文/汇总状态) +
+                   bootstrap(预分析) + agents + segment(分段) + context + types
+    providers/   → LLM provider 实现 (openai_chat / openai_responses)
     splitter.rs  → 文本分段逻辑
+    llm_client.rs→ LLM 客户端封装
     rate_limiter.rs → LLM 调用专用限流 (信号量 + 令牌桶)
 ```
 
 ### API Convention
 
 - 所有 API 在 `/api/v1/` 下，`/api/v1/health` 为健康检查
+- 接口文档：`/api-docs`（Scalar UI）+ `/api-docs/openapi.json`（原始 spec）
+- 主要路由分组：
+  - `/api/v1/auth/*` — 认证（注册/登录/登出/session/公开配置）
+  - `/api/v1/novels/*` — 小说管理（上传/列表/详情/删除/下载/封面/文件夹）+ `/novels/{id}/toc` + `/novels/{id}/progress`
+  - `/api/v1/translation/chapter/{chapter_id}` — 章节译文（reader 模块，按 chapter_id 取整章拼接译文）
+  - `/api/v1/tasks/*` — 任务管理（task_man：建/详情/列表/取消/删除精翻任务）
+  - `/api/v1/folders/*` — 文件夹
 - 响应格式：`{ "code": 0, "message": "ok", "data": T }`（成功）或 `{ "code": 40000, "message": "...", "data": null }`（失败）
-- 错误码：40000=BadRequest, 40100=Unauthorized, 40300=Forbidden, 40400=NotFound, 40900=Conflict, 50000=Internal, 50001=Database, 50002=IO
+- 错误码：40000=BadRequest, 40100=Unauthorized, 40300=Forbidden, 40400=NotFound, 40900=Conflict, 50000=Internal(anyhow), 50001=Database(DbErr)
 - Handler 返回 `AppResult<T>`，由 `IntoResponse` 自动转换
+- 鉴权：cookie session（`AuthUser` extractor），所有非公开接口按 `user_id` 过滤数据
 
 ### Database
 
-SQLite (WAL mode)。30 个 migration 文件在 `server/migrations/`（启动自动运行）。核心表：users, novels, chapters（含 translated_title）, chapter_sections, reading_progress, translation_results, translation_jobs, translation_glossary, sessions, audit_logs, folders。ORM 层使用 Sea-ORM，迁移层使用 sqlx。
+SQLite (WAL mode)。**9 个 migration 文件**在 `server/migrations/`（启动自动运行），最新为 `20260627000001_cleanup_legacy_translation.sql`（清理 fast 翻译遗留：DROP `translated_title` 等）。核心表：`users, novels, chapters`(无 translated_title，premium 不翻标题), `chapter_sections, translation_jobs, glossary_entries, reading_progress, sessions, audit_logs, folders, series, email_verification_codes`。ORM 层使用 Sea-ORM，迁移层使用 sqlx。外键已全部移除（业务层手动级联）。
 
-### Translation Job 状态机
+### 任务管理与翻译执行解耦
+
+`task_man` 模块只管 **job 记录的 CRUD + 入队**，`translation/worker` 负责 **执行**，两者通过 `AppState` 共享的 `JobQueue`（tokio::mpsc）解耦：
+
+- `POST /api/v1/tasks`（task_man::start）：建 job 记录(queued) → `state.job_queue.enqueue(job_id)` → 立即返回。handler **完全不知道 worker 如何执行**。
+- `POST /api/v1/tasks/{id}/cancel`（task_man::cancel）：从 `state.cancel_registry` 取出该 job 的 CancellationToken 并 `cancel()`；worker 在 checkpoint 处感知退出。
+- 上传小说（`novel::upload_novel`）**只解析入库，不自动入队翻译**——翻译必须由用户手动 `POST /tasks` 触发。
+
+### Premium Job 状态机
 
 ```
 queued → running → done
-                 → retrying → (Worker 重新 claim，回到 running)
-                 → failed (retry_count >= max_retries)
+                 → failed   (panic 或翻译错误；catch_unwind 兜底)
+                 → cancelled (用户取消；已 cancelled 的不会被覆盖成 FAILED/DONE)
 ```
 
-- `retrying` 状态的 job 会被 Worker 的 `claim_next()` 重新拾取
-- 重试判定基于 `failed_ids` 集合：attempt 结束后收集失败目标 ID，非空且 `retry_count < max_retries` 则原地替换 `workset_json` 为失败子集并标记 `retrying`
+- **atomic claim**：worker `UPDATE translation_jobs SET status='running' WHERE id=? AND status='queued'`，`rows_affected==0` 表示已被其他 worker 抢占或状态已变，直接退出。**无 retrying 状态、无 retry 收敛逻辑**（不同于已移除的 fast 翻译）。
+- **recover_incomplete_jobs**：服务重启时把滞留的 `running` job 重置为 `queued` 再入队，由新 worker 池消费（避免崩溃后 job 永远卡 running）。
+- **PremiumPipeline::resume**：worker 拿到 job 后调用，按当前进度决定走 `bootstrap`（首次预分析）还是直接续跑翻译；每章末 `finalize_chapter_status` 把 sections 译文拼接写入 `chapters.translation_text` + 汇总 `translation_status`。
 
-**任务类型（job_kind）：**
-- `prefetch_chapters`：`workset_json` 存储 chapter_id 列表，Worker 按章节展开翻译
-- `retranslate_sections`：`workset_json` 存储 section_id 列表，Worker 直接翻译指定 section
+### LLM Translation
 
-**进度追踪：** `attempt_done`/`attempt_total`（整型，每轮 attempt 从 0 开始），对外进度比例由 API 层计算。
+配置在 TOML 的 `[llm]` 和 `[providers.*]` 段。支持多个 provider，通过 `llm.active_provider` 切换。每个 provider 可配置多个 model 及其覆盖参数。
 
-**Retry 收敛：** attempt 结束后 `workset_json` 原地替换为失败子集，`attempt_total` 收缩，避免重试时重跑已成功目标。
+精翻流程（`translation/premium/`）：`PremiumPipeline::resume` →（首次）`bootstrap` 预分析 → `segment` 分段 → `orchestrator` 章节编排并发翻译各 section → `finalize_chapter_status` 拼接整章译文 + 汇总状态。section 粒度译文写 `chapter_sections.translation_text` + `translation_status`；章级拼接译文写 `chapters.translation_text`。前端通过 `GET /translation/chapter/{chapter_id}` 读整章译文、`GET /novels/{id}/toc` 的 `translation_status` 判断章节可点性。
 
-### Translation Dispatch（翻译调度触发点）
-
-翻译不直接调用 LLM，而是写入 `translation_jobs` 表后由后台 Worker 消费。触发入队的场景：
-
-| 用户操作 | 接口 | 触发方式 |
-|---------|------|---------|
-| 上传小说 | `POST /novels/upload` | 自动入队第一章 + 异步语言检测 |
-| 手动预取 | `POST /translation/prefetch` | 入队指定范围 |
-| 阅读进度上报 | `PUT /novels/{id}/progress` | 自动入队后续 `prefetch_window_size` 章 |
-| 手动重译 | `POST /translation/retranslate` | 失效缓存后入队 |
-| 语言检测 | `POST /novels/{id}/detect-language` | **唯一直接同步调 LLM**（不经 Worker） |
-
-Worker 每 2s 轮询 `queued/retrying` 状态的 job，解析 `workset_json`，按 `job_kind` 分支执行：`prefetch_chapters` 按章节展开 section 粒度并发翻译，`retranslate_sections` 直接翻译目标 section。attempt 结束后收集失败 ID，`workset_json` 原地替换为失败子集实现 retry 收敛。翻译结果写入双层缓存（L1 moka + L2 SQLite）。
-
-### SSE 实时推送
-
-后端 `EventBus`（`tokio::sync::broadcast`, capacity=256）在 Worker 翻译完成 section/title、job 结束时发布事件。SSE 端点 `GET /api/v1/translation/events?novel_id=X` 按 novel_id 过滤推送给前端，需 cookie session 鉴权 + 归属校验。前端 `translation.ts` store 用 `EventSource` 监听，section_completed 刷新单个 section 状态，title_completed 刷新 TOC，job_completed/stream_reset 触发全量刷新。`refreshStatus` 保留 `translating` 状态不被覆盖（API 只返回 ready/none）。
-
-### 章节标题翻译
-
-`chapters.translated_title` 字段由 Worker 在 sections 翻译完成后调用 `TranslationService::translate_title()` 填充。API（get_toc、get_chapter、get_chapter_translation）返回此字段。前端翻译模式开启时，TOC 和章节标题优先显示翻译标题。
+> **注**：fast（边看边翻）模式、SSE 实时推送（EventBus + `/translation/events`）、章节标题翻译（`translated_title`）均在 `feat/premium-only` 分支移除。当前只有 premium 精翻，进度通过 `GET /api/v1/tasks/{id}`（task_man::detail）轮询。
 
 ### Frontend (`web/src/`)
 
@@ -126,16 +127,14 @@ api/             → axios HTTP 客户端分模块 (auth, novels, reader, transl
 pages/           → LibraryPage, ReaderPage, LoginPage, RegisterPage, SettingsPage
 components/      → BookCard, FileUploader, NavBar, ProgressBar, SectionRenderer,
                    SelectionTooltip, StaleBanner, TocSidebar
-stores/          → Pinia stores: auth, library, reader, settings, translation (SSE EventSource)
+stores/          → Pinia stores: auth, library, reader, settings, translation
 router/          → Vue Router (history mode)
 styles/          → Tailwind CSS + CSS variables
 ```
 
 构建产物输出到 `web/dist/`，后端直接 serve 并做 SPA fallback（Vue Router history mode）。
 
-### LLM Translation
-
-配置在 TOML 的 `[llm]` 和 `[providers.*]` 段。支持多个 provider，通过 `llm.active_provider` 切换。每个 provider 可配置多个 model 及其覆盖参数。翻译流程：splitter 分段 → service 编排 → provider 调用 → cache 缓存 → worker 后台预取。
+> ⚠️ 前端 `web/src/api/translation.ts` 当前与后端不同步（残留已删除的旧接口如 `/translation/retranslate`、`/translation/sections/status`，且未接入新的 `/api/v1/tasks` 与 `/translation/chapter/{id}`），需另行同步。
 
 ### Deploy
 

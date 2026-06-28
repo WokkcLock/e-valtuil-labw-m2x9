@@ -32,7 +32,7 @@ use utoipa::OpenApi;
         crate::modules::novel::handlers::delete_folder,
         // reader
         crate::modules::reader::handlers::get_toc,
-        crate::modules::reader::handlers::get_chapter,
+        crate::modules::reader::handlers::get_chapter_translation,
         crate::modules::reader::handlers::get_progress,
         crate::modules::reader::handlers::update_progress,
         // task_man

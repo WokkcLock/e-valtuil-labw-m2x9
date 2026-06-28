@@ -1,63 +1,31 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { authApi, type UserInfo } from '../api/auth'
+import { authApi } from '../api/auth'
+import type { UserInfo } from '../types'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<UserInfo | null>(null)
-  const loading = ref(false)
   const initialized = ref(false)
-  const registrationEnabled = ref(true)
-  let initPromise: Promise<void> | null = null
+  const registrationEnabled = ref(false)
 
   async function init() {
-    if (initialized.value) {
-      return
-    }
-    if (initPromise) {
-      return initPromise
-    }
-
-    initPromise = (async () => {
-      try {
-        const [sessionRes, configRes] = await Promise.all([
-          authApi.getSession().catch(() => null),
-          authApi.getPublicConfig().catch(() => null),
-        ])
-        if (sessionRes) {
-          user.value = sessionRes.data.user
-        }
-        if (configRes) {
-          registrationEnabled.value = configRes.data.registration_enabled
-        }
-      } catch {
-        user.value = null
-      } finally {
-        initialized.value = true
-        initPromise = null
-      }
-    })()
-
-    return initPromise
-  }
-
-  async function login(email: string, password: string) {
-    loading.value = true
     try {
-      const res = await authApi.login(email, password)
-      user.value = res.data.user
-      initialized.value = true
+      const [sess, cfg] = await Promise.all([authApi.session(), authApi.publicConfig()])
+      user.value = sess.data.user
+      registrationEnabled.value = cfg.data.registration_enabled
+    } catch {
+      user.value = null
     } finally {
-      loading.value = false
+      initialized.value = true
     }
   }
+
+  function setUser(u: UserInfo) { user.value = u }
 
   async function logout() {
-    await authApi.logout()
+    try { await authApi.logout() } catch {}
     user.value = null
-    initialized.value = true
   }
 
-  const isLoggedIn = () => !!user.value
-
-  return { user, loading, initialized, registrationEnabled, init, login, logout, isLoggedIn }
+  return { user, initialized, registrationEnabled, init, setUser, logout }
 })

@@ -1,0 +1,19 @@
+/* 宣纸书卷主题 */
+:root {
+  --paper:        #f4ecd8;
+  --paper-deep:   #ebe0c4;
+  --paper-card:   #faf3e0;
+  --ink:          #3a2e1f;
+  --ink-soft:     #6b5436;
+  --accent:       #8b6f47;
+  --accent-hover: #6f5733;
+  --border:       #d9c9a3;
+  --ok:           #4a6b3a;
+  --warn:         #8a6d3b;
+  --muted:        #9a8560;
+  --danger:       #a04545;
+
+  --reader-max-width: 720px;
+  --reader-font-size: 17px;
+  --reader-line-height: 2.0;
+}

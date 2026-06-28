@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, ToSchema};
+use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TocItem {
+    pub id: String,
     pub chapter_idx: i64,
     pub title: Option<String>,
     pub source_text_scalar_count: i64,
+    pub translation_status: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -19,8 +21,7 @@ pub struct ChapterResponse {
     pub id: String,
     pub chapter_idx: i64,
     pub title: Option<String>,
-    pub source_text: String,
-    pub source_text_scalar_count: i64,
+    pub translation_text: String,
     pub total_chapters: i64,
 }
 
@@ -36,9 +37,4 @@ pub struct ProgressResponse {
 pub struct UpdateProgressRequest {
     pub section_idx: i64,
     pub scroll_y: i64,
-}
-
-#[derive(Debug, Deserialize, IntoParams)]
-pub struct ChapterQuery {
-    pub chapter_idx: Option<i64>,
 }

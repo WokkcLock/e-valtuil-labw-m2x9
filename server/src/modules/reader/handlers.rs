@@ -1,4 +1,4 @@
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, State};
 use axum::response::Response;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
@@ -38,9 +38,11 @@ pub async fn get_toc(
     let items: Vec<TocItem> = chapters
         .into_iter()
         .map(|c| TocItem {
+            id: c.id,
             chapter_idx: c.chapter_idx,
             title: c.title,
             source_text_scalar_count: c.source_text_scalar_count,
+            translation_status: c.translation_status,
         })
         .collect();
 
@@ -51,45 +53,35 @@ pub async fn get_toc(
 
 #[utoipa::path(
     get,
-    summary = "获取章节内容",
-    path = "/api/v1/novels/{novel_id}/chapters",
-    params(
-        ("novel_id" = String, Path, description = "小说 ID"),
-        ChapterQuery,
-    ),
-    responses((status = 200, description = "章节正文（含总章节数）", body = ChapterResponse)),
+    summary = "获取章节译文",
+    path = "/api/v1/translation/chapter/{chapter_id}",
+    params(("chapter_id" = String, Path, description = "章节 ID")),
+    responses((status = 200, description = "章节译文（含总章节数）", body = ChapterResponse)),
     tag = "阅读",
     security(("session" = [])),
 )]
-pub async fn get_chapter(
+pub async fn get_chapter_translation(
     State(state): State<AppState>,
     auth_user: AuthUser,
-    AxumPath(novel_id): AxumPath<String>,
-    Query(query): Query<ChapterQuery>,
+    AxumPath(chapter_id): AxumPath<String>,
 ) -> AppResult<Response> {
-    let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
-
-    let chapter_idx = query.chapter_idx.unwrap_or(0);
-
-    let chapter = entities::chapters::Entity::find()
-        .filter(entities::chapters::Column::NovelId.eq(&novel_id))
-        .filter(entities::chapters::Column::ChapterIdx.eq(chapter_idx))
+    let chapter = entities::chapters::Entity::find_by_id(&chapter_id)
         .one(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("chapter_not_found".into()))?;
 
+    // 归属校验：通过 chapter.novel_id 反查 novel，确认属于当前用户
+    let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &chapter.novel_id).await?;
+
     let total = entities::chapters::Entity::find()
-        .filter(entities::chapters::Column::NovelId.eq(&novel_id))
+        .filter(entities::chapters::Column::NovelId.eq(&chapter.novel_id))
         .count(&state.db)
         .await? as i64;
-    let chapter_scalar_count = chapter.source_text_scalar_count;
-
     Ok(ApiResponse::success_with(ChapterResponse {
         id: chapter.id,
         chapter_idx: chapter.chapter_idx,
         title: chapter.title,
-        source_text: chapter.source_text,
-        source_text_scalar_count: chapter_scalar_count,
+        translation_text: chapter.translation_text,
         total_chapters: total,
     }))
 }

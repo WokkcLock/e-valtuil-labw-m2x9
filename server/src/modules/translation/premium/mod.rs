@@ -61,10 +61,10 @@ impl PremiumPipeline {
 
         // 1. failed 策略
         if options.retry_failed {
-            self.reset_failed_sections(novel_id).await?;
+            reset_failed_sections(&self.db, novel_id).await?;
         }
         // 2. 决定是否需要 bootstrap（job 不存在 或 还在 bootstrap 阶段）
-        let job_status = self.find_premium_job_status(novel_id).await?;
+        let job_status = find_premium_job_status(&self.db, novel_id).await?;
         if matches!(job_status.as_deref(), None | Some(premium_job_status::BOOTSRAP)) {
             let node = BootStrapNode::new(
                 self.db.clone(),
@@ -90,30 +90,10 @@ impl PremiumPipeline {
         );
         orch.resume_chapter_loop(novel_id, cancel.clone()).await?;
         // 4. 全部章节 settled（无 no_translate/translating）时标 done
-        if self.all_chapters_settled(novel_id).await? {
-            self.mark_job_done(novel_id).await?;
+        if all_chapters_settled(&self.db, novel_id).await? {
+            mark_job_done(&self.db, novel_id).await?;
         }
         Ok(())
-    }
-
-    /// 查询当前 novel 的 premium job 状态；无 job 返回 None
-    async fn find_premium_job_status(&self, novel_id: &str) -> AppResult<Option<String>> {
-        find_premium_job_status(&self.db, novel_id).await
-    }
-
-    /// 把指定 novel 下所有 failed section 重置为 no_translate，便于续跑时重试
-    async fn reset_failed_sections(&self, novel_id: &str) -> AppResult<()> {
-        reset_failed_sections(&self.db, novel_id).await
-    }
-
-    /// 全部章节是否都已 settled（既非 no_translate 也非 translating）
-    async fn all_chapters_settled(&self, novel_id: &str) -> AppResult<bool> {
-        all_chapters_settled(&self.db, novel_id).await
-    }
-
-    /// 把 novel 下的 premium job 标记为 done
-    async fn mark_job_done(&self, novel_id: &str) -> AppResult<()> {
-        mark_job_done(&self.db, novel_id).await
     }
 }
 

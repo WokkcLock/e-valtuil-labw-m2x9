@@ -1,47 +1,51 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { novelsApi, type NovelItem, type FolderItem } from '../api/novels'
+import { novelsApi } from '../api/novels'
+import type { NovelItem, FolderItem } from '../types'
 
 export const useLibraryStore = defineStore('library', () => {
   const novels = ref<NovelItem[]>([])
-  const folders = ref<FolderItem[]>([])
-  const currentFolderId = ref<string | null>(null)
   const total = ref(0)
+  const folders = ref<FolderItem[]>([])
+  const currentFolder = ref<string | null>(null) // null = 全部
   const loading = ref(false)
 
-  async function fetchNovels(page = 1) {
+  async function loadFolders() { folders.value = (await novelsApi.listFolders()).data }
+
+  async function loadNovels() {
     loading.value = true
     try {
-      const res = await novelsApi.list(currentFolderId.value ?? undefined, page)
+      const res = await novelsApi.list(currentFolder.value)
       novels.value = res.data.novels
       total.value = res.data.total
-    } finally {
-      loading.value = false
-    }
+    } finally { loading.value = false }
   }
 
-  async function fetchFolders() {
-    const res = await novelsApi.listFolders()
-    folders.value = res.data
+  function selectFolder(id: string | null) { currentFolder.value = id }
+
+  async function createFolder(name: string) {
+    await novelsApi.createFolder(name)
+    await loadFolders()
   }
 
-  async function uploadFile(file: File) {
+  async function deleteFolder(id: string) {
+    await novelsApi.deleteFolder(id)
+    if (currentFolder.value === id) currentFolder.value = null
+    await loadFolders()
+  }
+
+  async function upload(file: File) {
     await novelsApi.upload(file)
-    await fetchNovels()
+    await loadNovels()
   }
 
-  async function deleteNovel(novelId: string) {
-    await novelsApi.delete(novelId)
-    await fetchNovels()
+  async function removeNovel(id: string) {
+    await novelsApi.remove(id)
+    await loadNovels()
   }
 
-  function setFolder(folderId: string | null) {
-    currentFolderId.value = folderId
-    fetchNovels()
-  }
+  async function init() { await Promise.all([loadFolders(), loadNovels()]) }
 
-  return {
-    novels, folders, currentFolderId, total, loading,
-    fetchNovels, fetchFolders, uploadFile, deleteNovel, setFolder,
-  }
+  return { novels, total, folders, currentFolder, loading,
+    init, loadNovels, loadFolders, selectFolder, createFolder, deleteFolder, upload, removeNovel }
 })

@@ -1,108 +1,38 @@
 <template>
-  <div class="auth-page">
-    <div class="auth-card">
-      <h1>Login</h1>
-      <form @submit.prevent="handleLogin">
-        <div class="form-group">
-          <label>Email</label>
-          <input v-model="email" type="email" required placeholder="your@email.com" />
-        </div>
-        <div class="form-group">
-          <label>Password</label>
-          <input v-model="password" type="password" required placeholder="Password" />
-        </div>
-        <p v-if="error" class="error">{{ error }}</p>
-        <button type="submit" class="btn-primary" :disabled="loading">
-          {{ loading ? 'Logging in...' : 'Login' }}
-        </button>
-      </form>
-      <p v-if="auth.registrationEnabled" class="hint">
-        Don't have an account? <router-link to="/register">Register</router-link>
-      </p>
-    </div>
+  <div class="auth-wrap">
+    <form class="auth-card" @submit.prevent="onSubmit">
+      <h1>登录</h1>
+      <input v-model="email" type="email" placeholder="邮箱" required />
+      <input v-model="password" type="password" placeholder="密码" required />
+      <button class="btn-primary" type="submit" :disabled="loading">{{ loading ? '登录中…' : '登录' }}</button>
+      <p class="hint">没有账号？<router-link to="/register">注册</router-link></p>
+    </form>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { authApi } from '../api/auth'
 import { useAuthStore } from '../stores/auth'
 
-const auth = useAuthStore()
-const router = useRouter()
-const route = useRoute()
+const email = ref(''), password = ref(''), loading = ref(false)
+const router = useRouter(), route = useRoute(), auth = useAuthStore()
 
-const email = ref('')
-const password = ref('')
-const error = ref('')
-const loading = ref(false)
-
-async function handleLogin() {
-  error.value = ''
+async function onSubmit() {
   loading.value = true
   try {
-    await auth.login(email.value, password.value)
-    const redirect = (route.query.redirect as string) || '/'
-    router.push(redirect)
-  } catch (e: any) {
-    error.value = e.message || 'Login failed'
-  } finally {
-    loading.value = false
-  }
+    const res = await authApi.login({ email: email.value, password: password.value })
+    auth.setUser(res.data.user)
+    router.push((route.query.redirect as string) || '/')
+  } finally { loading.value = false }
 }
 </script>
 
 <style scoped>
-.auth-page {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-}
-
-.auth-card {
-  width: 100%;
-  max-width: 400px;
-  padding: 32px;
-  background-color: var(--color-bg-secondary);
-  border-radius: 12px;
-  border: 1px solid var(--color-border);
-}
-
-h1 { margin-bottom: 24px; font-size: 24px; }
-
-.form-group {
-  margin-bottom: 16px;
-}
-
-label {
-  display: block;
-  margin-bottom: 4px;
-  font-size: 14px;
-  color: var(--color-text-secondary);
-}
-
-input {
-  width: 100%;
-}
-
-button {
-  width: 100%;
-  margin-top: 8px;
-  padding: 10px;
-}
-
-.error {
-  color: var(--color-danger);
-  font-size: 13px;
-  margin-top: 8px;
-}
-
-.hint {
-  margin-top: 16px;
-  font-size: 13px;
-  color: var(--color-text-secondary);
-  text-align: center;
-}
+.auth-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.auth-card { width: 320px; background: var(--paper-card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 32px; display: flex; flex-direction: column; gap: 14px; }
+.auth-card h1 { font-size: 22px; color: var(--ink); text-align: center; }
+.hint { font-size: 13px; color: var(--ink-soft); text-align: center; }
 </style>

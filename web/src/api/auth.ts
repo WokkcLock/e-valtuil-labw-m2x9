@@ -1,36 +1,23 @@
 import apiClient from './client'
-
-export interface UserInfo {
-  id: string
-  email: string
-}
+import type { UserInfo } from '../types'
 
 export const authApi = {
-  login(email: string, password: string) {
-    return apiClient.post<{ user: UserInfo }>('/auth/login', { email, password })
-  },
-
-  register(email: string, password: string, verificationCode: string) {
-    return apiClient.post('/auth/register', {
-      email,
-      password,
-      verification_code: verificationCode,
-    })
-  },
-
   sendCode(email: string) {
     return apiClient.post('/auth/register/send-code', { email })
   },
-
+  register(body: { email: string; password: string; verification_code: string }) {
+    return apiClient.post('/auth/register', body)
+  },
+  login(body: { email: string; password: string }) {
+    return apiClient.post<{ user: UserInfo }>('/auth/login', body)
+  },
   logout() {
     return apiClient.post('/auth/logout')
   },
-
-  getSession() {
-    return apiClient.get<{ user: UserInfo }>('/auth/session')
+  session() {
+    return apiClient.get<{ user: UserInfo | null }>('/auth/session')
   },
-
-  getPublicConfig() {
+  publicConfig() {
     return apiClient.get<{ registration_enabled: boolean }>('/auth/public-config')
   },
 }

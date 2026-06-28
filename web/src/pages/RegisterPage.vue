@@ -1,39 +1,18 @@
 <template>
-  <div class="auth-page">
-    <div class="auth-card">
-      <h1>Register</h1>
-      <div v-if="step === 1">
-        <div class="form-group">
-          <label>Email</label>
-          <input v-model="email" type="email" required placeholder="your@email.com" />
-        </div>
-        <p v-if="error" class="error">{{ error }}</p>
-        <button class="btn-primary" @click="handleSendCode" :disabled="sending">
-          {{ sending ? 'Sending...' : 'Send Verification Code' }}
+  <div class="auth-wrap">
+    <form class="auth-card" @submit.prevent="onRegister">
+      <h1>注册</h1>
+      <input v-model="email" type="email" placeholder="邮箱" required />
+      <div class="code-row">
+        <input v-model="code" placeholder="验证码" required />
+        <button type="button" class="btn-ghost" :disabled="cooldown > 0" @click="onSendCode">
+          {{ cooldown > 0 ? `${cooldown}s` : '获取' }}
         </button>
       </div>
-      <div v-else>
-        <div class="form-group">
-          <label>Email</label>
-          <input :value="email" disabled />
-        </div>
-        <div class="form-group">
-          <label>Verification Code</label>
-          <input v-model="code" type="text" required placeholder="123456" maxlength="6" />
-        </div>
-        <div class="form-group">
-          <label>Password (min 8 chars)</label>
-          <input v-model="password" type="password" required placeholder="Password" />
-        </div>
-        <p v-if="error" class="error">{{ error }}</p>
-        <button class="btn-primary" @click="handleRegister" :disabled="loading">
-          {{ loading ? 'Registering...' : 'Register' }}
-        </button>
-      </div>
-      <p class="hint">
-        Already have an account? <router-link to="/login">Login</router-link>
-      </p>
-    </div>
+      <input v-model="password" type="password" placeholder="密码" required />
+      <button class="btn-primary" type="submit" :disabled="loading">注册</button>
+      <p class="hint">已有账号？<router-link to="/login">登录</router-link></p>
+    </form>
   </div>
 </template>
 
@@ -42,65 +21,32 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { authApi } from '../api/auth'
 
+const email = ref(''), code = ref(''), password = ref(''), loading = ref(false)
+const cooldown = ref(0)
 const router = useRouter()
-const step = ref(1)
-const email = ref('')
-const code = ref('')
-const password = ref('')
-const error = ref('')
-const sending = ref(false)
-const loading = ref(false)
 
-async function handleSendCode() {
-  error.value = ''
-  sending.value = true
-  try {
-    await authApi.sendCode(email.value)
-    step.value = 2
-  } catch (e: any) {
-    error.value = e.message || 'Failed to send code'
-  } finally {
-    sending.value = false
-  }
+async function onSendCode() {
+  if (!email.value) return
+  await authApi.sendCode(email.value)
+  cooldown.value = 60
+  const t = setInterval(() => { cooldown.value--; if (cooldown.value <= 0) clearInterval(t) }, 1000)
 }
 
-async function handleRegister() {
-  error.value = ''
+async function onRegister() {
   loading.value = true
   try {
-    await authApi.register(email.value, password.value, code.value)
+    await authApi.register({ email: email.value, password: password.value, verification_code: code.value })
     router.push('/login')
-  } catch (e: any) {
-    error.value = e.message || 'Registration failed'
-  } finally {
-    loading.value = false
-  }
+  } finally { loading.value = false }
 }
 </script>
 
 <style scoped>
-.auth-page {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-}
-
-.auth-card {
-  width: 100%;
-  max-width: 400px;
-  padding: 32px;
-  background-color: var(--color-bg-secondary);
-  border-radius: 12px;
-  border: 1px solid var(--color-border);
-}
-
-h1 { margin-bottom: 24px; font-size: 24px; }
-.form-group { margin-bottom: 16px; }
-label { display: block; margin-bottom: 4px; font-size: 14px; color: var(--color-text-secondary); }
-input { width: 100%; }
-button { width: 100%; margin-top: 8px; padding: 10px; }
-.error { color: var(--color-danger); font-size: 13px; margin-top: 8px; }
-.hint { margin-top: 16px; font-size: 13px; color: var(--color-text-secondary); text-align: center; }
+.auth-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.auth-card { width: 320px; background: var(--paper-card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 32px; display: flex; flex-direction: column; gap: 14px; }
+.auth-card h1 { font-size: 22px; color: var(--ink); text-align: center; }
+.code-row { display: flex; gap: 8px; }
+.code-row input { flex: 1; }
+.hint { font-size: 13px; color: var(--ink-soft); text-align: center; }
 </style>

@@ -1,83 +1,34 @@
 <template>
-  <aside class="toc-sidebar" :class="{ open: isOpen }">
-    <div class="toc-header">
-      <h3>Chapters</h3>
-      <button class="btn-icon" @click="$emit('close')">✕</button>
+  <aside class="toc-side">
+    <div class="toc-title">{{ reader.title }}</div>
+    <div
+      v-for="item in reader.toc" :key="item.id"
+      class="ch" :class="{ act: item.chapter_idx === reader.currentIdx }"
+      @click="emit('select', item.chapter_idx)"
+    >
+      <span class="ch-name">{{ item.title || `第 ${item.chapter_idx + 1} 章` }}</span>
+      <span class="dot" :class="{ on: isTranslated(item.translation_status) }"></span>
     </div>
-    <ul class="toc-list">
-      <li
-        v-for="item in toc"
-        :key="item.chapter_idx"
-        class="toc-item"
-        :class="{ active: item.chapter_idx === currentIdx }"
-        @click="$emit('select', item.chapter_idx)"
-      >
-        <span class="toc-idx">{{ item.chapter_idx + 1 }}</span>
-        <span class="toc-title">{{ (showTranslation && item.translated_title) || item.title || `Chapter ${item.chapter_idx + 1}` }}</span>
-      </li>
-    </ul>
   </aside>
 </template>
 
 <script setup lang="ts">
-import type { TocItem } from '../api/reader'
-
-defineProps<{
-  toc: TocItem[]
-  currentIdx: number
-  isOpen: boolean
-  showTranslation: boolean
-}>()
-
-defineEmits<{ select: [idx: number]; close: [] }>()
+import { useReaderStore } from '../stores/reader'
+const reader = useReaderStore()
+const emit = defineEmits<{ select: [idx: number] }>()
+function isTranslated(status: string) {
+  // 后端常量：translated/译完；保守判断非空且非 pending
+  return status && !['pending', 'none', ''].includes(status)
+}
 </script>
 
 <style scoped>
-.toc-sidebar {
-  position: fixed;
-  top: var(--header-height);
-  left: 0;
-  bottom: 0;
-  width: var(--sidebar-width);
-  background-color: var(--color-bg-secondary);
-  border-right: 1px solid var(--color-border);
-  transform: translateX(-100%);
-  transition: transform 0.3s;
-  z-index: 50;
-  overflow-y: auto;
-}
-
-.toc-sidebar.open { transform: translateX(0); }
-
-.toc-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 16px;
-  border-bottom: 1px solid var(--color-border);
-}
-
-.toc-header h3 { font-size: 16px; }
-.btn-icon { background: none; font-size: 18px; color: var(--color-text); }
-
-.toc-list { list-style: none; padding: 8px 0; }
-.toc-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  cursor: pointer;
-  font-size: 14px;
-  transition: background-color 0.2s;
-}
-
-.toc-item:hover { background-color: var(--color-border); }
-.toc-item.active { background-color: var(--color-primary); color: white; }
-.toc-idx { width: 28px; text-align: right; color: var(--color-text-secondary); font-size: 12px; }
-.toc-item.active .toc-idx { color: rgba(255,255,255,0.7); }
-.toc-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-@media (min-width: 1024px) {
-  .toc-sidebar { transform: translateX(0); position: sticky; top: var(--header-height); height: calc(100vh - var(--header-height)); }
-}
+.toc-side { width: 240px; background: var(--paper-deep); padding: 16px 12px; border-right: 1px solid var(--border); overflow-y: auto; }
+.toc-title { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 12px; }
+.ch { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--ink-soft); margin-bottom: 2px; }
+.ch:hover { background: var(--paper-card); }
+.ch.act { background: var(--accent); color: var(--paper); }
+.ch-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; margin-left: 8px; }
+.dot.on { background: var(--ok); }
 </style>
