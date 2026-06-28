@@ -8,6 +8,7 @@ pub mod types;
 use std::sync::Arc;
 
 use sea_orm::DatabaseConnection;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::contants::{chapter_section_status, chapter_status, premium_job_status};
@@ -44,7 +45,20 @@ impl PremiumPipeline {
     /// - job 不存在或仍在 bootstrap 阶段时补做 bootstrap
     /// - 调用 Orchestrator::resume_chapter_loop 续跑（幂等：跳过已 translated）
     /// - 全部章节 settled 时标 job 为 done
-    pub async fn resume(&self, novel_id: &str, options: &ResumeOptions) -> AppResult<()> {
+    ///
+    /// `cancel`：外部传入的取消令牌；用户 cancel 时本方法与下游循环会在检查点提前退出。
+    /// `job_id`：用作 tracing span 的 task_id，便于日志按任务维度过滤。
+    pub async fn resume(
+        &self,
+        novel_id: &str,
+        options: &ResumeOptions,
+        cancel: CancellationToken,
+        job_id: &str,
+    ) -> AppResult<()> {
+        // 建立 task_id span，下游所有日志自动带上 task_id 字段
+        let span = tracing::info_span!("task", task_id = %job_id);
+        let _enter = span.enter();
+
         // 1. failed 策略
         if options.retry_failed {
             self.reset_failed_sections(novel_id).await?;
@@ -59,15 +73,22 @@ impl PremiumPipeline {
             );
             let job = node.get_or_create_job(novel_id).await?;
             // do_bootstrap 完成时会把 status 推进到 translating
-            node.do_bootstrap(&job, novel_id).await?;
+            node.do_bootstrap(&job, novel_id, cancel.clone()).await?;
         }
+
+        // 检查点：bootstrap 后若已取消，直接返回（不进入翻译循环）
+        if cancel.is_cancelled() {
+            tracing::info!("resume cancelled after bootstrap, exit");
+            return Ok(());
+        }
+
         // 3. 翻译续跑（幂等：跳过已 translated，处理未完成 / failed-reset）
         let orch = Orchestrator::new(
             self.db.clone(),
             Arc::clone(&self.llm_client),
             Arc::clone(&self.config),
         );
-        orch.resume_chapter_loop(novel_id).await?;
+        orch.resume_chapter_loop(novel_id, cancel.clone()).await?;
         // 4. 全部章节 settled（无 no_translate/translating）时标 done
         if self.all_chapters_settled(novel_id).await? {
             self.mark_job_done(novel_id).await?;
@@ -162,7 +183,7 @@ async fn mark_job_done(db: &DatabaseConnection, novel_id: &str) -> AppResult<()>
 }
 
 #[cfg(test)]
-mod test_support {
+pub mod test_support {
     use sea_orm::DatabaseConnection;
     use crate::db;
 

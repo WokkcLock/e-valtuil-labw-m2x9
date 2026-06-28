@@ -37,6 +37,10 @@ pub struct Config {
     pub rate_limit_translate_per_min: u32,
     pub translation_target_language: String,
     pub app_cors_allow_any: bool,
+    /// premium 翻译 worker 数量
+    pub premium_worker_count: usize,
+    /// 日志文件输出路径
+    pub log_file: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +231,8 @@ impl Config {
             rate_limit_translate_per_min: raw.rate_limit_translate_per_min,
             translation_target_language: raw.translation_target_language,
             app_cors_allow_any: raw.app_cors_allow_any,
+            premium_worker_count: raw.premium_worker_count,
+            log_file: raw.log_file,
         })
     }
 
@@ -330,6 +336,12 @@ struct RawConfig {
     translation_target_language: String,
     #[serde(default = "default_false")]
     app_cors_allow_any: bool,
+    /// premium 翻译 worker 数量，默认 2
+    #[serde(default = "default_premium_worker_count")]
+    premium_worker_count: usize,
+    /// 日志文件输出路径，默认 ./logs/app.log
+    #[serde(default = "default_log_file")]
+    log_file: String,
     #[serde(default)]
     llm: RawLlmConfig,
     #[serde(default)]
@@ -470,6 +482,12 @@ fn default_true() -> bool {
 }
 fn default_false() -> bool {
     false
+}
+fn default_premium_worker_count() -> usize {
+    2
+}
+fn default_log_file() -> String {
+    "./logs/app.log".into()
 }
 
 #[cfg(test)]

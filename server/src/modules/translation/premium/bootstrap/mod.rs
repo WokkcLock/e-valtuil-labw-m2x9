@@ -1,6 +1,8 @@
 mod bootstrap_agent;
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::modules::translation::premium::segment::group_by_scalar;
 use crate::config::Config;
 use crate::contants::chapter_status;
@@ -140,10 +142,12 @@ impl BootStrapNode {
     /// 执行 bootstrap 主循环。
     /// `job` 为已确定（查到或新建）的 premium job，本方法不再负责查/建 job。
     /// 从 `job.checkpoint_json` 反序列化 CheckpointState（空串得默认空 checkpoint）后开始续跑。
+    /// `cancel`：章间 / section 间检查点；用户 cancel 时提前退出（已保存的 checkpoint 下次续跑）。
     pub async fn do_bootstrap(
         &self,
         job: &OrmTranslationJob::Model,
         novel_id: &str,
+        cancel: CancellationToken,
     ) -> Result<()> {
         let bootstrap_segment_size = self.llm_client.bootstrap_segment_size;
         tracing::debug!(novel_id, bootstrap_segment_size, "bootstrap: start");
@@ -174,6 +178,11 @@ impl BootStrapNode {
         let mut skip_to = checkpoint.current_chapter_id.clone();
 
         for (chapter_idx, chapter_id) in chapter_ids.into_iter().enumerate() {
+            // 章间检查点：已取消则提前退出
+            if cancel.is_cancelled() {
+                tracing::info!(novel_id, "bootstrap cancelled between chapters, exit");
+                return Ok(());
+            }
             if let Some(ref skip_id) = skip_to {
                 if skip_id != &chapter_id {
                     continue;
@@ -200,6 +209,11 @@ impl BootStrapNode {
                 .unwrap_or(0);
 
             for (sec_idx, seg) in segments[start_idx..].iter().enumerate() {
+                // section 间检查点：已取消则提前退出
+                if cancel.is_cancelled() {
+                    tracing::info!(novel_id, chapter_id, "bootstrap cancelled mid-chapter, exit");
+                    return Ok(());
+                }
                 tracing::debug!(
                     chapter_id,
                     seg_index = sec_idx + start_idx,

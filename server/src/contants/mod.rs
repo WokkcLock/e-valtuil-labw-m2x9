@@ -27,6 +27,9 @@ pub mod premium_job_status {
     pub const DONE: &str = "done";
     // —— 新增 ——
     pub const TRANSLATING: &str = "translating";
+    pub const QUEUED: &str = "queued";
+    pub const CANCELLED: &str = "cancelled";
+    pub const FAILED: &str = "failed";
 }
 
 pub mod glossary_scope_type {

@@ -1,6 +1,8 @@
+use crate::middleware::trace::trace_id_middleware;
 use crate::modules::auth::routes::auth_routes;
 use crate::modules::novel::routes::novel_routes;
 use crate::modules::reader::routes::reader_routes;
+use crate::modules::translation::routes::translation_routes;
 use crate::state::AppState;
 use axum::Router;
 use axum::body::Body;
@@ -48,6 +50,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth_routes())
         .merge(novel_routes())
         .merge(reader_routes())
+        .merge(translation_routes())
         .with_state(state.clone());
 
     let cors = if state.config.app_cors_allow_any {
@@ -108,6 +111,9 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             crate::middleware::rate_limit::rate_limit_middleware,
         ))
+        // trace_id middleware 放在 rate_limit 之外（更外层），
+        // 后 .layer() 的先执行：让限流日志也带 trace_id（Task 3 顾虑）。
+        .layer(axum::middleware::from_fn(trace_id_middleware))
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_http())

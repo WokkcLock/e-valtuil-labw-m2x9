@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use elab_server::modules::translation::llm_client::LlmClient;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, Statement};
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::time::ChronoLocal;
 use uuid::Uuid;
 
@@ -77,8 +78,15 @@ async fn int_run(novel_id: &str) -> Result<()> {
     let (config, llm_client) = init_dep_mid()?;
 
     let pipeline = PremiumPipeline::new(db, Arc::new(config), Arc::new(llm_client));
+    // example 场景无外部 cancel：构造一个未触发的 token；
+    // job_id 用 novel_id 占位（tracing task_id 仅做日志维度过滤）。
     pipeline
-        .resume(novel_id, &ResumeOptions { retry_failed: true })
+        .resume(
+            novel_id,
+            &ResumeOptions { retry_failed: true },
+            CancellationToken::new(),
+            novel_id,
+        )
         .await?;
 
     println!("\n=== Done ===");
@@ -94,7 +102,14 @@ async fn clear_run() -> Result<()> {
     let (config, llm_client) = init_dep_mid()?;
 
     let pipeline = PremiumPipeline::new(db, Arc::new(config), Arc::new(llm_client));
-    pipeline.resume(&novel_id, &ResumeOptions::default()).await?;
+    pipeline
+        .resume(
+            &novel_id,
+            &ResumeOptions::default(),
+            CancellationToken::new(),
+            &novel_id,
+        )
+        .await?;
 
     println!("\n=== Done ===");
     println!("db: {}", DB_PATH);

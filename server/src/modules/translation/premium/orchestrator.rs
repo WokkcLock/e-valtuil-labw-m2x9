@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::config::Config;
 use crate::contants::{chapter_section_status, chapter_status};
 use crate::entities::chapters as OrmChapter;
@@ -143,14 +145,24 @@ impl Orchestrator {
     }
 
     /// 逐章翻译循环（断点续跑）：跳过已 translated 的章。
-    pub async fn resume_chapter_loop(&self, novel_id: &str) -> AppResult<()> {
+    /// `cancel`：每章开始前检查，已取消则提前退出。
+    pub async fn resume_chapter_loop(
+        &self,
+        novel_id: &str,
+        cancel: CancellationToken,
+    ) -> AppResult<()> {
         let chapters = self.load_chapters_in_order(novel_id).await?;
         for chapter in chapters {
+            // 章间检查点：已取消则提前退出
+            if cancel.is_cancelled() {
+                tracing::info!("resume_chapter_loop cancelled, exit");
+                return Ok(());
+            }
             // 跳过已完成章（断点续跑关键）
             if chapter.translation_status == chapter_status::TRANSLATED {
                 continue;
             }
-            if let Err(e) = self.translate_chapter(&chapter.id).await {
+            if let Err(e) = self.translate_chapter(&chapter.id, cancel.clone()).await {
                 tracing::warn!(chapter_id = %chapter.id, error = %e, "translate_chapter failed, skipping");
             }
         }
@@ -159,7 +171,12 @@ impl Orchestrator {
 
     /// 翻译一章（断点续跑）：只翻 pending sections；left_context 从 DB 已落库译文取；
     /// 章末由 finalize_chapter_status 从 sections 汇总状态 + 拼接译文。
-    async fn translate_chapter(&self, chapter_id: &str) -> AppResult<()> {
+    /// `cancel`：每段开始前检查，已取消则提前退出（已落库的段保留，下次 resume 续跑）。
+    async fn translate_chapter(
+        &self,
+        chapter_id: &str,
+        cancel: CancellationToken,
+    ) -> AppResult<()> {
         use crate::entities::chapter_sections;
 
         // 查 chapter 拿 novel_id（build_book_prefix 需要 novel_id）
@@ -205,6 +222,11 @@ impl Orchestrator {
         let segments = split_into_segments(&seg_input, self.translation_segment_size);
 
         for segment in &segments {
+            // 段间检查点：已取消则提前退出（已落库的段保留，下次 resume 续跑）
+            if cancel.is_cancelled() {
+                tracing::info!(chapter_id, "translate_chapter cancelled mid-chapter, exit");
+                return Ok(());
+            }
             let mut out = match self
                 .translator
                 .translate(segment, &book_prefix, &chapter_prefix, left_context.as_deref(), None)
