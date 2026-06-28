@@ -41,7 +41,7 @@ pub struct ListNovelsQuery {
     path = "/api/v1/novels/upload",
     request_body(content_type = "multipart/form-data", content = serde_json::Value, description = "multipart 表单，字段名 `file`，仅允许 EPUB，大小上限由服务端配置（默认 100MB）"),
     responses((status = 200, description = "上传并解析成功，返回 novel_id / title / chapters_count", body = serde_json::Value)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn upload_novel(
@@ -207,7 +207,7 @@ pub async fn upload_novel(
     path = "/api/v1/novels",
     params(ListNovelsQuery),
     responses((status = 200, description = "当前用户小说分页列表", body = NovelListResponse)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn list_novels(
@@ -250,7 +250,7 @@ pub async fn list_novels(
     path = "/api/v1/novels/{novel_id}",
     params(("novel_id" = String, Path, description = "小说 ID")),
     responses((status = 200, description = "小说详情", body = NovelDetail)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn get_novel(
@@ -268,7 +268,7 @@ pub async fn get_novel(
     path = "/api/v1/novels/{novel_id}",
     params(("novel_id" = String, Path, description = "小说 ID")),
     responses((status = 200, description = "小说已删除（含级联章节/section/进度）", body = serde_json::Value)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn delete_novel(
@@ -360,7 +360,7 @@ pub async fn delete_novel(
     path = "/api/v1/novels/{novel_id}/download",
     params(("novel_id" = String, Path, description = "小说 ID")),
     responses((status = 200, description = "原始文件流（epub=application/epub+zip），Content-Disposition: attachment", content_type = "application/octet-stream")),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn download_novel(
@@ -398,7 +398,7 @@ pub async fn download_novel(
     path = "/api/v1/novels/{novel_id}/cover",
     params(("novel_id" = String, Path, description = "小说 ID")),
     responses((status = 200, description = "封面图片（image/jpeg）", content_type = "image/jpeg")),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn get_cover(
@@ -432,7 +432,7 @@ pub async fn get_cover(
     params(("novel_id" = String, Path, description = "小说 ID")),
     request_body = MoveToFolderRequest,
     responses((status = 200, description = "小说已移动到指定文件夹（folder_id 为 null 表示移出文件夹）", body = serde_json::Value)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn move_to_folder(
@@ -480,7 +480,7 @@ pub struct CreateFolderRequest {
     path = "/api/v1/folders",
     request_body = CreateFolderRequest,
     responses((status = 200, description = "文件夹已创建，返回 folder_id / name", body = serde_json::Value)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn create_folder(
@@ -515,7 +515,7 @@ pub async fn create_folder(
     summary = "文件夹列表",
     path = "/api/v1/folders",
     responses((status = 200, description = "当前用户所有文件夹", body = serde_json::Value)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn list_folders(
@@ -540,7 +540,7 @@ pub async fn list_folders(
     path = "/api/v1/folders/{folder_id}",
     params(("folder_id" = String, Path, description = "文件夹 ID")),
     responses((status = 200, description = "文件夹已删除，其下小说 folder_id 置空", body = serde_json::Value)),
-    tag = "小说",
+    tag = "小说管理",
     security(("session" = [])),
 )]
 pub async fn delete_folder(

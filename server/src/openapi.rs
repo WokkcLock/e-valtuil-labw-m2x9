@@ -67,7 +67,7 @@ use utoipa::OpenApi;
     )),
     tags(
         (name = "认证", description = "注册/登录/登出/session/公开配置"),
-        (name = "小说", description = "上传/列表/详情/删除/下载/封面/文件夹"),
+        (name = "小说管理", description = "上传/列表/详情/删除/下载/封面/文件夹"),
         (name = "阅读", description = "目录/章节正文/阅读进度"),
         (name = "任务管理", description = "精翻任务的创建/详情/列表/取消/删除"),
     ),

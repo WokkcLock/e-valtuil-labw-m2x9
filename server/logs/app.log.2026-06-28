@@ -201,3 +201,17 @@
 {"timestamp":"2026-06-28 23:32:35.656","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
 {"timestamp":"2026-06-28 23:32:35.656","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
 {"timestamp":"2026-06-28 23:35:14.752","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.684","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.685","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.690","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 23:39:25.691","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.696","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:39:25.700","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 23:39:25.700","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
