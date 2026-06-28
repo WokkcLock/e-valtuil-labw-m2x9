@@ -13,3 +13,4 @@ runtime-data/*
 server/dev.sh
 tmp-dir/
 .superpowers/
+server/logs/
