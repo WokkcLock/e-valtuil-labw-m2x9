@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { tasksApi } from '../api/tasks'
-import type { TaskStatus } from '../types'
+import type { TaskStatus, TaskListItem } from '../types'
 
 interface JobState {
   job_id: string
@@ -64,15 +64,22 @@ export const useTasksStore = defineStore('tasks', () => {
     timers.value.clear()
   }
 
-  // 书架页 mount 时：拉取已有任务列表，对活跃任务恢复轮询
+  // 书架页 mount 时：拉取已有任务列表。
+  // 同一 novel_id 可能有多条历史 job，取 created_at 最新的为权威状态：
+  //   - 活跃态(queued/running/...)：填状态 + 启动轮询
+  //   - 终态(done/failed/cancelled)：只填状态，不轮询（done→「已译完」可进阅读器，failed→「翻译失败」可重试）
+  //   - 无 job 记录的 novel：statusOf 返回 undefined → BookCard 显示「未翻译」
   async function bootstrap() {
     try {
       const res = await tasksApi.list(1, 100)
+      const latest = new Map<string, TaskListItem>()
       for (const item of res.data.items) {
-        if (ACTIVE.includes(item.status)) {
-          byNovel.value.set(item.novel_id, { job_id: item.job_id, novel_id: item.novel_id, status: item.status, progress: { translated: 0, total: 0 } })
-          schedulePoll(item.novel_id, item.job_id)
-        }
+        const cur = latest.get(item.novel_id)
+        if (!cur || item.created_at >= cur.created_at) latest.set(item.novel_id, item)
+      }
+      for (const [nid, item] of latest) {
+        byNovel.value.set(nid, { job_id: item.job_id, novel_id: nid, status: item.status, progress: { translated: 0, total: 0 } })
+        if (ACTIVE.includes(item.status)) schedulePoll(nid, item.job_id)
       }
     } catch {}
   }

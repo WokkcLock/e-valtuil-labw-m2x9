@@ -75,25 +75,33 @@ impl From<crate::entities::email_verification_codes::Model> for EmailVerificatio
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RegisterSendCodeRequest {
+    /// 邮箱地址
     pub email: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RegisterRequest {
+    /// 邮箱地址
     pub email: String,
+    /// 密码（至少 8 位）
     pub password: String,
+    /// 邮箱验证码
     pub verification_code: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct LoginRequest {
+    /// 邮箱地址
     pub email: String,
+    /// 密码
     pub password: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct UserInfo {
+    /// 用户 ID
     pub id: String,
+    /// 邮箱地址
     pub email: String,
 }
 
@@ -108,11 +116,13 @@ impl From<&User> for UserInfo {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LoginResponse {
+    /// 登录成功的用户信息
     pub user: UserInfo,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SessionResponse {
+    /// 当前会话的用户信息
     pub user: UserInfo,
 }
 

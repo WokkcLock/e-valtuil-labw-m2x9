@@ -22,8 +22,11 @@ use super::parser;
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListNovelsQuery {
+    /// 按文件夹 ID 过滤（可选，不传则返回所有）
     pub folder_id: Option<String>,
+    /// 页码（从 1 开始，默认 1）
     pub page: Option<i64>,
+    /// 每页条数（默认 20，上限 100）
     pub per_page: Option<i64>,
 }
 
@@ -471,6 +474,7 @@ pub async fn move_to_folder(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateFolderRequest {
+    /// 文件夹名称（1-100 字符）
     pub name: String,
 }
 

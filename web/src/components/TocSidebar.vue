@@ -23,7 +23,9 @@ function isTranslated(status: string) {
 </script>
 
 <style scoped>
-.toc-side { width: 240px; background: var(--paper-deep); padding: 16px 12px; border-right: 1px solid var(--border); overflow-y: auto; }
+.toc-side { width: 240px; background: var(--paper-deep); padding: 16px 12px; border-right: 1px solid var(--border);
+  /* 钉在视口左侧：滚动正文时目录不动；目录过长时内部独立滚动 */
+  position: sticky; top: 0; align-self: flex-start; height: 100vh; overflow-y: auto; }
 .toc-title { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 12px; }
 .ch { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--ink-soft); margin-bottom: 2px; }
 .ch:hover { background: var(--paper-card); }

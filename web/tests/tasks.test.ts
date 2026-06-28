@@ -54,4 +54,32 @@ describe('tasks store 轮询状态机', () => {
     await vi.advanceTimersByTimeAsync(10000)
     expect(mock.history.get.length).toBe(before)
   })
+
+  it('bootstrap: 相同 novel_id 取最新 created_at 为权威，done/failed 收录但不轮询', async () => {
+    const { useTasksStore } = await import('../src/stores/tasks')
+    const tasks = useTasksStore()
+    // n1 有两条历史 job（旧 failed、新 done），n2 一条 running
+    mock.onGet('/tasks/page').reply(200, { code: 0, message: 'ok', data: {
+      page: 1, per_page: 100, total: 3,
+      items: [
+        { job_id: 'j1old', novel_id: 'n1', status: 'failed', created_at: 100 },
+        { job_id: 'j1new', novel_id: 'n1', status: 'done', created_at: 300 },
+        { job_id: 'j2', novel_id: 'n2', status: 'running', created_at: 200 },
+      ],
+    }})
+    // done 的 j1new 不应被轮询；running 的 j2 会被轮询
+    mock.onGet('/tasks/j1new').reply(200, { code: 0, message: 'ok', data: done('j1new', 'n1', 10) })
+    mock.onGet('/tasks/j2').reply(200, { code: 0, message: 'ok', data: { job_id: 'j2', status: 'running', novel_id: 'n2', progress: { sections: { total: 5, translated: 1 } } } })
+
+    await tasks.bootstrap()
+    // n1 权威是 created_at=300 的 j1new（done），覆盖了 100 的 failed
+    expect(tasks.statusOf('n1')).toBe('done')
+    // n2 running
+    expect(tasks.statusOf('n2')).toBe('running')
+
+    await vi.advanceTimersByTimeAsync(3001)
+    const urls = mock.history.get.map(h => h.url)
+    expect(urls).toContain('/tasks/j2')        // active → 启动轮询
+    expect(urls).not.toContain('/tasks/j1new') // done → 不轮询
+  })
 })

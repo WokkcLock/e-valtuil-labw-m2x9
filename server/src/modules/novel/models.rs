@@ -80,13 +80,21 @@ impl From<crate::entities::chapters::Model> for Chapter {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct NovelListItem {
+    /// 小说 ID
     pub id: String,
+    /// 标题
     pub title: String,
+    /// 作者
     pub author: Option<String>,
+    /// 文件格式（epub）
     pub format: String,
+    /// 封面图片路径
     pub cover_path: Option<String>,
+    /// 文件大小（字节）
     pub filesize_bytes: i64,
+    /// 所属文件夹 ID（null 表示未分类）
     pub folder_id: Option<String>,
+    /// 创建时间（Unix 秒）
     pub created_at: i64,
 }
 
@@ -107,21 +115,33 @@ impl From<Novel> for NovelListItem {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct NovelListResponse {
+    /// 小说列表
     pub novels: Vec<NovelListItem>,
+    /// 总数
     pub total: i64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct NovelDetail {
+    /// 小说 ID
     pub id: String,
+    /// 标题
     pub title: String,
+    /// 作者
     pub author: Option<String>,
+    /// 文件格式（epub）
     pub format: String,
+    /// 原始文件名
     pub source_filename: String,
+    /// 封面图片路径
     pub cover_path: Option<String>,
+    /// 文件大小（字节）
     pub filesize_bytes: i64,
+    /// 所属文件夹 ID（null 表示未分类）
     pub folder_id: Option<String>,
+    /// 创建时间（Unix 秒）
     pub created_at: i64,
+    /// 更新时间（Unix 秒）
     pub updated_at: i64,
 }
 
@@ -144,6 +164,7 @@ impl From<Novel> for NovelDetail {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct MoveToFolderRequest {
+    /// 目标文件夹 ID（null 表示移出文件夹）
     pub folder_id: Option<String>,
 }
 

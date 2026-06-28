@@ -38,7 +38,7 @@ use utoipa::OpenApi;
         // task_man
         crate::modules::task_man::handlers::start,
         crate::modules::task_man::handlers::detail,
-        crate::modules::task_man::handlers::list,
+        crate::modules::task_man::handlers::task_page_list,
         crate::modules::task_man::handlers::cancel,
         crate::modules::task_man::handlers::delete,
     ),

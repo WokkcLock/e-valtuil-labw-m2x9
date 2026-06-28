@@ -17,7 +17,7 @@ use crate::state::AppState;
 pub fn task_man_routes() -> Router<AppState> {
     Router::new()
         .route("/tasks", post(handlers::start))
-        .route("/tasks", get(handlers::list))
+        .route("/tasks/page", get(handlers::task_page_list))
         .route("/tasks/{id}", get(handlers::detail))
         .route("/tasks/{id}/cancel", post(handlers::cancel))
         .route("/tasks/{id}", delete(handlers::delete))

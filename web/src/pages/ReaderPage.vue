@@ -1,7 +1,7 @@
 <template>
   <div class="reader-layout">
     <TocSidebar @select="onSelectChapter" />
-    <main class="reader-main" @scroll.passive="onScroll">
+    <main class="reader-main">
       <div v-if="reader.loading" class="loading">加载中…</div>
       <template v-else-if="reader.currentChapter">
         <ReaderContent :chapter="reader.currentChapter" />
@@ -38,14 +38,20 @@ function onScroll() {
 }
 
 onMounted(async () => {
+  // 滚动发生在 window（正文撑开整页），监听 window scroll 触发 debounce 上报进度
+  window.addEventListener('scroll', onScroll, { passive: true })
   const detail = await novelsApi.get(novelId)
   await reader.resume(novelId, detail.data.title)
 })
-onUnmounted(() => { if (scrollTimer) clearTimeout(scrollTimer); reader.saveProgress({ force: true }) })
+onUnmounted(() => {
+  window.removeEventListener('scroll', onScroll)
+  if (scrollTimer) clearTimeout(scrollTimer)
+  reader.saveProgress({ force: true })
+})
 </script>
 
 <style scoped>
 .reader-layout { display: flex; min-height: 100vh; }
-.reader-main { flex: 1; padding: 40px 32px 80px; overflow-y: auto; }
+.reader-main { flex: 1; padding: 40px 32px 80px; }
 .loading { text-align: center; color: var(--ink-soft); padding: 80px 0; }
 </style>

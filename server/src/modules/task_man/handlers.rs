@@ -1,4 +1,4 @@
-//! 任务管理：premium 精翻任务生命周期的 HTTP handlers。
+//! 任务管理：premium 任务生命周期的 HTTP handlers。
 //!
 //! 5 个 handler 对应 premium job 的生命周期：
 //! - `start`：建 job(queued) + enqueue + 去重（同 novel 已有活跃 job 则返回已有）
@@ -30,7 +30,7 @@ use crate::state::AppState;
 /// 直接返回该 job_id，避免重复入队。
 #[utoipa::path(
     post,
-    summary = "触发精翻任务",
+    summary = "触发任务",
     path = "/api/v1/tasks",
     request_body = StartBody,
     responses((status = 200, description = "job 已创建/复用并 enqueue，返回 job_id / status", body = serde_json::Value)),
@@ -101,7 +101,7 @@ pub async fn start(
 /// 进度统计：novel 下全部 section 数 vs 已 translated 数。
 #[utoipa::path(
     get,
-    summary = "精翻任务详情 + 进度",
+    summary = "任务详情 + 进度",
     path = "/api/v1/tasks/{id}",
     params(("id" = String, Path, description = "job ID")),
     responses((status = 200, description = "job 详情 + 章节 section 粒度翻译进度", body = serde_json::Value)),
@@ -148,17 +148,17 @@ pub async fn detail(
     })))
 }
 
-/// GET /tasks：分页列表（仅当前用户的 premium job）。
+/// GET /tasks/page：分页列表（仅当前用户的 premium job，可按 novel_id 过滤）。
 #[utoipa::path(
     get,
-    summary = "精翻任务列表（分页）",
-    path = "/api/v1/tasks",
+    summary = "任务分页查询",
+    path = "/api/v1/tasks/page",
     params(ListQuery),
     responses((status = 200, description = "当前用户的 premium job 分页列表", body = serde_json::Value)),
     tag = "任务管理",
     security(("session" = [])),
 )]
-pub async fn list(
+pub async fn task_page_list(
     State(state): State<AppState>,
     auth_user: AuthUser,
     Query(q): Query<ListQuery>,
@@ -166,9 +166,13 @@ pub async fn list(
     let page = q.page.unwrap_or(1).max(1);
     let per_page = q.per_page.unwrap_or(20).clamp(1, 100);
 
-    let pager = J::Entity::find()
+    let mut query = J::Entity::find()
         .filter(J::Column::UserId.eq(&auth_user.user.id))
-        .filter(J::Column::JobKind.eq("premium"))
+        .filter(J::Column::JobKind.eq("premium"));
+    if let Some(novel_id) = &q.novel_id {
+        query = query.filter(J::Column::NovelId.eq(novel_id));
+    }
+    let pager = query
         .order_by_desc(J::Column::CreatedAt)
         .paginate(&state.db, per_page as u64);
 
@@ -196,7 +200,7 @@ pub async fn list(
 /// 3. 落库 status=cancelled（即使 worker 未注册 token，也强行标记）
 #[utoipa::path(
     post,
-    summary = "取消精翻任务",
+    summary = "取消任务",
     path = "/api/v1/tasks/{id}/cancel",
     params(("id" = String, Path, description = "job ID")),
     responses((status = 200, description = "已触发取消并落库 cancelled", body = serde_json::Value)),
@@ -238,7 +242,7 @@ pub async fn cancel(
 /// 仅允许终态（done/failed/cancelled）的 job 被删除。
 #[utoipa::path(
     delete,
-    summary = "删除精翻任务记录",
+    summary = "删除任务记录",
     path = "/api/v1/tasks/{id}",
     params(("id" = String, Path, description = "job ID")),
     responses((status = 200, description = "job 记录已删除（译文保留；仅终态 job 可删）", body = serde_json::Value)),
