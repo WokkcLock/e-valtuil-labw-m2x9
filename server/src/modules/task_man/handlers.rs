@@ -1,13 +1,13 @@
-//! premium 精翻服务化：HTTP handlers。
+//! 任务管理：premium 精翻任务生命周期的 HTTP handlers。
 //!
 //! 5 个 handler 对应 premium job 的生命周期：
 //! - `start`：建 job(queued) + enqueue + 去重（同 novel 已有活跃 job 则返回已有）
 //! - `detail`：查询单个 job 详情 + 章节 section 粒度翻译进度
 //! - `list`：当前用户的 premium job 分页列表
 //! - `cancel`：触发 CancellationToken + 落库 cancelled
-//! - `delete`：仅删 job 记录（译文保留，语义 A）
+//! - `delete`：仅删 job 记录（译文保留）
 //!
-//! 注：路由注册在 Task 7 接入。
+//! 路由 RESTful 化为 /api/v1/tasks/*，注册见 `routes::task_man_routes`。
 
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
@@ -16,29 +16,27 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder,
 };
-use serde::Deserialize;
 
+use super::models::{ListQuery, StartBody};
 use crate::contants::{chapter_section_status, premium_job_status};
 use crate::entities::{chapter_sections as S, novels, translation_jobs as J};
 use crate::error::{ApiResponse, AppError, AppResult};
 use crate::modules::auth::middleware::AuthUser;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
-pub struct StartBody {
-    pub novel_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ListQuery {
-    pub page: Option<i64>,
-    pub per_page: Option<i64>,
-}
-
-/// POST /translation/start：建 job(queued) + enqueue + 去重。
+/// POST /tasks：建 job(queued) + enqueue + 去重。
 ///
 /// 去重规则：同 novel 已有 status 处于 queued/running/bootstrap/translating 的 premium job，
 /// 直接返回该 job_id，避免重复入队。
+#[utoipa::path(
+    post,
+    summary = "触发精翻任务",
+    path = "/api/v1/tasks",
+    request_body = StartBody,
+    responses((status = 200, description = "job 已创建/复用并 enqueue，返回 job_id / status", body = serde_json::Value)),
+    tag = "任务管理",
+    security(("session" = [])),
+)]
 pub async fn start(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -98,9 +96,18 @@ pub async fn start(
     })))
 }
 
-/// GET /translation/jobs/{id}：job 详情 + 章节 section 粒度翻译进度。
+/// GET /tasks/{id}：job 详情 + 章节 section 粒度翻译进度。
 ///
 /// 进度统计：novel 下全部 section 数 vs 已 translated 数。
+#[utoipa::path(
+    get,
+    summary = "精翻任务详情 + 进度",
+    path = "/api/v1/tasks/{id}",
+    params(("id" = String, Path, description = "job ID")),
+    responses((status = 200, description = "job 详情 + 章节 section 粒度翻译进度", body = serde_json::Value)),
+    tag = "任务管理",
+    security(("session" = [])),
+)]
 pub async fn detail(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -141,7 +148,16 @@ pub async fn detail(
     })))
 }
 
-/// GET /translation/jobs：分页列表（仅当前用户的 premium job）。
+/// GET /tasks：分页列表（仅当前用户的 premium job）。
+#[utoipa::path(
+    get,
+    summary = "精翻任务列表（分页）",
+    path = "/api/v1/tasks",
+    params(ListQuery),
+    responses((status = 200, description = "当前用户的 premium job 分页列表", body = serde_json::Value)),
+    tag = "任务管理",
+    security(("session" = [])),
+)]
 pub async fn list(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -172,12 +188,21 @@ pub async fn list(
     })))
 }
 
-/// POST /translation/jobs/{id}/cancel：触发 cancel + 落库 cancelled。
+/// POST /tasks/{id}/cancel：触发 cancel + 落库 cancelled。
 ///
 /// 流程：
 /// 1. 取 job + 归属校验
 /// 2. 从 cancel_registry 取出该 job 的 CancellationToken 并 cancel()
 /// 3. 落库 status=cancelled（即使 worker 未注册 token，也强行标记）
+#[utoipa::path(
+    post,
+    summary = "取消精翻任务",
+    path = "/api/v1/tasks/{id}/cancel",
+    params(("id" = String, Path, description = "job ID")),
+    responses((status = 200, description = "已触发取消并落库 cancelled", body = serde_json::Value)),
+    tag = "任务管理",
+    security(("session" = [])),
+)]
 pub async fn cancel(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -208,9 +233,18 @@ pub async fn cancel(
     Ok(ApiResponse::success())
 }
 
-/// DELETE /translation/jobs/{id}（语义 A：只删 job 记录，译文保留）。
+/// DELETE /tasks/{id}（语义 A：只删 job 记录，译文保留）。
 ///
 /// 仅允许终态（done/failed/cancelled）的 job 被删除。
+#[utoipa::path(
+    delete,
+    summary = "删除精翻任务记录",
+    path = "/api/v1/tasks/{id}",
+    params(("id" = String, Path, description = "job ID")),
+    responses((status = 200, description = "job 记录已删除（译文保留；仅终态 job 可删）", body = serde_json::Value)),
+    tag = "任务管理",
+    security(("session" = [])),
+)]
 pub async fn delete(
     State(state): State<AppState>,
     auth_user: AuthUser,

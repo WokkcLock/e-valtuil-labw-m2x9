@@ -14,6 +14,14 @@ use crate::state::AppState;
 use super::models::*;
 use super::session;
 
+#[utoipa::path(
+    post,
+    summary = "发送注册验证码",
+    path = "/api/v1/auth/register/send-code",
+    request_body = RegisterSendCodeRequest,
+    responses((status = 200, description = "验证码已发送", body = serde_json::Value)),
+    tag = "认证",
+)]
 pub async fn register_send_code(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -90,6 +98,14 @@ pub async fn register_send_code(
     Ok(ApiResponse::success())
 }
 
+#[utoipa::path(
+    post,
+    summary = "注册账号",
+    path = "/api/v1/auth/register",
+    request_body = RegisterRequest,
+    responses((status = 200, description = "注册成功", body = serde_json::Value)),
+    tag = "认证",
+)]
 pub async fn register(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -178,6 +194,14 @@ pub async fn register(
     Ok(ApiResponse::success())
 }
 
+#[utoipa::path(
+    post,
+    summary = "登录",
+    path = "/api/v1/auth/login",
+    request_body = LoginRequest,
+    responses((status = 200, description = "登录成功，返回用户信息并设置 session cookie", body = LoginResponse)),
+    tag = "认证",
+)]
 pub async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -239,6 +263,14 @@ pub async fn login(
     Ok(response)
 }
 
+#[utoipa::path(
+    post,
+    summary = "登出",
+    path = "/api/v1/auth/logout",
+    responses((status = 200, description = "已登出并清除 session cookie", body = serde_json::Value)),
+    tag = "认证",
+    security(("session" = [])),
+)]
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
     if let Some(session_id) = session::extract_session_id(&headers) {
         session::delete_session(&state.db, &session_id).await.ok();
@@ -250,6 +282,14 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> AppRes
     Ok(response)
 }
 
+#[utoipa::path(
+    get,
+    summary = "获取当前会话信息",
+    path = "/api/v1/auth/session",
+    responses((status = 200, description = "返回当前登录用户信息", body = SessionResponse)),
+    tag = "认证",
+    security(("session" = [])),
+)]
 pub async fn get_session_info(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -353,6 +393,13 @@ async fn send_verification_email(state: &AppState, email: &str, code: &str) -> A
     Ok(())
 }
 
+#[utoipa::path(
+    get,
+    summary = "获取公开配置",
+    path = "/api/v1/auth/public-config",
+    responses((status = 200, description = "返回公开配置（如是否开放注册）", body = serde_json::Value)),
+    tag = "认证",
+)]
 pub async fn get_public_config(State(state): State<AppState>) -> AppResult<Response> {
     Ok(ApiResponse::success_with(serde_json::json!({
         "registration_enabled": state.config.auth_registration_enabled,

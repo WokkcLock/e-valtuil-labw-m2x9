@@ -13,6 +13,15 @@ use crate::state::AppState;
 
 use super::models::*;
 
+#[utoipa::path(
+    get,
+    summary = "章节目录",
+    path = "/api/v1/novels/{novel_id}/toc",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    responses((status = 200, description = "章节目录（按 chapter_idx 升序）", body = TocResponse)),
+    tag = "阅读",
+    security(("session" = [])),
+)]
 pub async fn get_toc(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -40,6 +49,18 @@ pub async fn get_toc(
     Ok(ApiResponse::success_with(TocResponse { items, total }))
 }
 
+#[utoipa::path(
+    get,
+    summary = "获取章节内容",
+    path = "/api/v1/novels/{novel_id}/chapters",
+    params(
+        ("novel_id" = String, Path, description = "小说 ID"),
+        ChapterQuery,
+    ),
+    responses((status = 200, description = "章节正文（含总章节数）", body = ChapterResponse)),
+    tag = "阅读",
+    security(("session" = [])),
+)]
 pub async fn get_chapter(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -73,6 +94,15 @@ pub async fn get_chapter(
     }))
 }
 
+#[utoipa::path(
+    get,
+    summary = "获取阅读进度",
+    path = "/api/v1/novels/{novel_id}/progress",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    responses((status = 200, description = "当前用户在该小说的阅读进度（无记录返回默认值）", body = ProgressResponse)),
+    tag = "阅读",
+    security(("session" = [])),
+)]
 pub async fn get_progress(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -102,6 +132,16 @@ pub async fn get_progress(
     }
 }
 
+#[utoipa::path(
+    put,
+    summary = "上报阅读进度",
+    path = "/api/v1/novels/{novel_id}/progress",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    request_body = UpdateProgressRequest,
+    responses((status = 200, description = "进度已更新（upsert）", body = serde_json::Value)),
+    tag = "阅读",
+    security(("session" = [])),
+)]
 pub async fn update_progress(
     State(state): State<AppState>,
     auth_user: AuthUser,

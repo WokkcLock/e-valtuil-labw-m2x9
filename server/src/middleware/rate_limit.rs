@@ -143,13 +143,12 @@ pub fn extract_client_ip(headers: &HeaderMap) -> String {
 
 /// Axum middleware function for rate limiting.
 pub async fn rate_limit_middleware(
-    State(state): State<AppState>,
+    State(_): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
-
-    todo!()
+    // TODO: 按 classify_path(req.uri().path()) + 客户端 IP 的令牌桶限流（MVP 先透传，无限流）
+    next.run(req).await
 }
 
 #[cfg(test)]

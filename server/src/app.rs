@@ -2,7 +2,7 @@ use crate::middleware::trace::trace_id_middleware;
 use crate::modules::auth::routes::auth_routes;
 use crate::modules::novel::routes::novel_routes;
 use crate::modules::reader::routes::reader_routes;
-use crate::modules::translation::routes::translation_routes;
+use crate::modules::task_man::routes::task_man_routes;
 use crate::state::AppState;
 use axum::Router;
 use axum::body::Body;
@@ -14,6 +14,8 @@ use tower::ServiceBuilder;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
+use utoipa::OpenApi;
+use utoipa_scalar::{Scalar, Servable};
 
 mod health {
     use crate::error::ApiResponse;
@@ -50,7 +52,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth_routes())
         .merge(novel_routes())
         .merge(reader_routes())
-        .merge(translation_routes())
+        .merge(task_man_routes())
         .with_state(state.clone());
 
     let cors = if state.config.app_cors_allow_any {
@@ -89,6 +91,16 @@ pub fn build_router(state: AppState) -> Router {
     };
 
     let mut router = Router::new().nest("/api/v1", api_v1);
+
+    // OpenAPI 文档：
+    // - `/api-docs`：Scalar 在线浏览 UI（spec 内联在 HTML 中，单路由即可）
+    // - `/api-docs/openapi.json`：原始 OpenAPI 3.0 spec，便于程序化消费 / 导入其他工具
+    let scalar_router: Router<AppState> =
+        Router::new().merge(Scalar::with_url("/api-docs", crate::ApiDoc::openapi()));
+    router = router.merge(scalar_router).route(
+        "/api-docs/openapi.json",
+        get(|| async { axum::Json(crate::ApiDoc::openapi()) }),
+    );
 
     // Serve static files from web/dist/ if the directory exists
     if std::path::Path::new("web/dist").is_dir() {

@@ -64,6 +64,10 @@ async-stream = "0.3.6"
 # JSON Schema generation
 schemars = "1.2"
 
+# OpenAPI 文档生成 + Scalar UI（utoipa 5.x 兼容 axum 0.8）
+utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+utoipa-scalar = { version = "0.3", features = ["axum"] }
+
 
 [dev-dependencies]
 axum-test = "20"

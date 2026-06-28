@@ -1,0 +1,203 @@
+{"timestamp":"2026-06-28 18:49:44.583","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.584","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.612","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 18:49:44.613","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.618","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:49:44.622","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 18:49:44.622","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.868","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.868","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.868","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.869","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.869","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.869","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.869","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.869","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.869","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.877","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 18:50:15.878","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.884","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:50:15.888","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 18:50:15.889","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.480","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.481","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.487","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 18:51:36.489","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.495","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:51:36.500","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 18:51:36.501","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.627","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.629","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 18:52:15.629","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.631","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:52:15.633","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 18:52:15.634","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.748","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.749","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.753","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 18:53:02.754","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.757","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 18:53:02.760","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 18:53:02.761","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.251","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.252","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.259","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 19:08:30.260","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.264","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:08:30.269","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 19:08:30.269","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:09:07.293","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.352","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.352","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.353","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.353","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.353","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.353","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.353","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.353","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.353","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.360","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 19:11:28.361","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.365","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:11:28.370","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 19:11:28.370","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.414","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.415","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.422","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 19:14:39.423","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.428","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:14:39.432","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 19:14:39.432","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:20:32.494","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.529","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.537","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 19:21:39.538","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.542","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:21:39.547","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 19:21:39.547","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.459","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.459","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.459","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.460","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.460","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.460","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.460","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.460","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.460","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.467","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 19:23:41.468","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.473","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 19:23:41.477","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 19:23:41.478","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 20:20:37.148","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.137","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.138","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.144","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 21:07:05.146","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.150","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 21:07:05.154","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 21:07:05.155","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:36:50.431","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.621","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.628","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 22:52:28.629","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.633","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:52:28.637","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 22:52:28.637","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:13.832","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.626","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.626","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.626","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.627","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.627","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.627","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.627","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.627","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.627","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.631","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 22:54:19.632","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.636","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 22:54:19.640","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 22:54:19.641","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:32.666","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.639","level":"INFO","fields":{"message":"logging initialized","log_level":"debug","log_file":"./logs/app.log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"INFO","fields":{"message":"config loaded"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"INFO","fields":{"message":"  host=0.0.0.0, port=8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"INFO","fields":{"message":"  base_url=http://localhost:5173, cors_any=true"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"INFO","fields":{"message":"  db=sqlite:../runtime-data/app.db?mode=rwc"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"INFO","fields":{"message":"  upload_dir=../runtime-data/uploads, cover_dir=../runtime-data/covers"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"INFO","fields":{"message":"  llm_provider=ark, model=doubao-seed-2-0-lite-260428"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"INFO","fields":{"message":"  cache_l1_enabled=true, section_split_target_scalar_count=1000"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.640","level":"DEBUG","fields":{"message":"debug log"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.645","level":"INFO","fields":{"message":"database initialized and migrations applied"},"target":"elab_server::db"}
+{"timestamp":"2026-06-28 23:32:35.646","level":"INFO","fields":{"message":"recovered incomplete premium jobs","recovered_count":0},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.652","level":"INFO","fields":{"message":"premium worker pool spawned","worker_count":2},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:32:35.656","level":"WARN","fields":{"message":"No static files found at web/dist/ — running in API-only mode"},"target":"elab_server::app"}
+{"timestamp":"2026-06-28 23:32:35.656","level":"INFO","fields":{"message":"server listening on 0.0.0.0:8080"},"target":"elab_server"}
+{"timestamp":"2026-06-28 23:35:14.752","level":"INFO","fields":{"message":"received shutdown signal"},"target":"elab_server"}

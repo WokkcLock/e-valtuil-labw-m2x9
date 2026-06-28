@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Novel {
@@ -77,7 +78,7 @@ impl From<crate::entities::chapters::Model> for Chapter {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct NovelListItem {
     pub id: String,
     pub title: String,
@@ -104,13 +105,13 @@ impl From<Novel> for NovelListItem {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct NovelListResponse {
     pub novels: Vec<NovelListItem>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct NovelDetail {
     pub id: String,
     pub title: String,
@@ -141,7 +142,7 @@ impl From<Novel> for NovelDetail {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct MoveToFolderRequest {
     pub folder_id: Option<String>,
 }

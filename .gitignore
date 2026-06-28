@@ -12,3 +12,4 @@ runtime-data/*
 .DS_Store
 server/dev.sh
 tmp-dir/
+.superpowers/

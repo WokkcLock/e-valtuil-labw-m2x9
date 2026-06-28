@@ -6,6 +6,7 @@ use sea_orm::{
     QueryOrder, QuerySelect,
 };
 use serde::Deserialize;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::audit::{AuditEntry, log_audit};
 use crate::contants::{chapter_section_status, chapter_status};
@@ -19,7 +20,7 @@ use crate::storage;
 use super::models::*;
 use super::parser;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 pub struct ListNovelsQuery {
     pub folder_id: Option<String>,
     pub page: Option<i64>,
@@ -34,6 +35,15 @@ pub struct ListNovelsQuery {
 /// 3. 调用解析器提取标题、作者、封面和章节内容
 /// 4. 写入 `novels` 表及对应的 `chapters` 记录
 /// 5. 记录审计日志
+#[utoipa::path(
+    post,
+    summary = "上传小说（EPUB）并解析入库",
+    path = "/api/v1/novels/upload",
+    request_body(content_type = "multipart/form-data", content = serde_json::Value, description = "multipart 表单，字段名 `file`，仅允许 EPUB，大小上限由服务端配置（默认 100MB）"),
+    responses((status = 200, description = "上传并解析成功，返回 novel_id / title / chapters_count", body = serde_json::Value)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn upload_novel(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -191,6 +201,15 @@ pub async fn upload_novel(
     })))
 }
 
+#[utoipa::path(
+    get,
+    summary = "小说列表（分页）",
+    path = "/api/v1/novels",
+    params(ListNovelsQuery),
+    responses((status = 200, description = "当前用户小说分页列表", body = NovelListResponse)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn list_novels(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -225,6 +244,15 @@ pub async fn list_novels(
     }))
 }
 
+#[utoipa::path(
+    get,
+    summary = "小说详情",
+    path = "/api/v1/novels/{novel_id}",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    responses((status = 200, description = "小说详情", body = NovelDetail)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn get_novel(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -234,6 +262,15 @@ pub async fn get_novel(
     Ok(ApiResponse::success_with(NovelDetail::from(novel)))
 }
 
+#[utoipa::path(
+    delete,
+    summary = "删除小说",
+    path = "/api/v1/novels/{novel_id}",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    responses((status = 200, description = "小说已删除（含级联章节/section/进度）", body = serde_json::Value)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn delete_novel(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -317,6 +354,15 @@ pub async fn delete_novel(
     Ok(ApiResponse::success())
 }
 
+#[utoipa::path(
+    get,
+    summary = "下载小说原文件",
+    path = "/api/v1/novels/{novel_id}/download",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    responses((status = 200, description = "原始文件流（epub=application/epub+zip），Content-Disposition: attachment", content_type = "application/octet-stream")),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn download_novel(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -346,6 +392,15 @@ pub async fn download_novel(
     Ok(response)
 }
 
+#[utoipa::path(
+    get,
+    summary = "获取小说封面",
+    path = "/api/v1/novels/{novel_id}/cover",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    responses((status = 200, description = "封面图片（image/jpeg）", content_type = "image/jpeg")),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn get_cover(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -370,6 +425,16 @@ pub async fn get_cover(
     Ok(response)
 }
 
+#[utoipa::path(
+    patch,
+    summary = "移动小说到文件夹",
+    path = "/api/v1/novels/{novel_id}/folder",
+    params(("novel_id" = String, Path, description = "小说 ID")),
+    request_body = MoveToFolderRequest,
+    responses((status = 200, description = "小说已移动到指定文件夹（folder_id 为 null 表示移出文件夹）", body = serde_json::Value)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn move_to_folder(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -404,11 +469,20 @@ pub async fn move_to_folder(
     Ok(ApiResponse::success())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateFolderRequest {
     pub name: String,
 }
 
+#[utoipa::path(
+    post,
+    summary = "创建文件夹",
+    path = "/api/v1/folders",
+    request_body = CreateFolderRequest,
+    responses((status = 200, description = "文件夹已创建，返回 folder_id / name", body = serde_json::Value)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn create_folder(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -436,6 +510,14 @@ pub async fn create_folder(
     })))
 }
 
+#[utoipa::path(
+    get,
+    summary = "文件夹列表",
+    path = "/api/v1/folders",
+    responses((status = 200, description = "当前用户所有文件夹", body = serde_json::Value)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn list_folders(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -452,6 +534,15 @@ pub async fn list_folders(
     Ok(ApiResponse::success_with(&folders))
 }
 
+#[utoipa::path(
+    delete,
+    summary = "删除文件夹",
+    path = "/api/v1/folders/{folder_id}",
+    params(("folder_id" = String, Path, description = "文件夹 ID")),
+    responses((status = 200, description = "文件夹已删除，其下小说 folder_id 置空", body = serde_json::Value)),
+    tag = "小说",
+    security(("session" = [])),
+)]
 pub async fn delete_folder(
     State(state): State<AppState>,
     auth_user: AuthUser,
