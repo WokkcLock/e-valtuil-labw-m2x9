@@ -287,7 +287,7 @@ impl OpenAIChatProvider {
         let mut text = String::new();
         let mut finish: Option<String> = None;
         let mut usage = Usage::default();
-        let mut line_buf = String::new();
+        let mut line_buf: Vec<u8> = Vec::new();
 
         // 流式可观测性：用首 token 延迟 / chunk 计数 / 总耗时体现"首字节早到、持续流回"的特征，
         // 这是流式规避中转代理 524 超时的核心证据。
@@ -305,13 +305,9 @@ impl OpenAIChatProvider {
                 LlmProviderError::Network(e)
             })?;
             raw_chunk_count += 1;
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            // SSE 按行解析；跨 chunk 的不完整行留在 line_buf 等下一轮
-            while let Some(nl) = line_buf.find('\n') {
-                let line: String = line_buf[..nl].trim_end_matches('\r').to_string();
-                line_buf = line_buf[nl + 1..].to_string();
-
+            // SSE 按行解析：用字节缓冲按完整行解码（extract_sse_lines），
+            // 避免 TCP 分包切在多字节 UTF-8 字符中间时残缺字节被丢成 U+FFFD。
+            for line in extract_sse_lines(&mut line_buf, &chunk) {
                 // 仅认 `data: ` 前缀的事件行，其余（注释/空行/event: 等）忽略
                 let payload = match line.strip_prefix("data:").map(str::trim) {
                     Some(p) => p,
@@ -378,5 +374,119 @@ impl OpenAIChatProvider {
             );
         }
         Ok((text, finish, usage))
+    }
+}
+
+/// 从 SSE 原始字节流中按行提取完整行。
+///
+/// `buf` 是跨 chunk 的字节缓冲：本 chunk 追加后，按 `b'\n'` 切出所有完整行，
+/// 剩余不完整行（含跨 chunk 被切断的多字节 UTF-8 字符）整体留在 `buf` 等下一个 chunk。
+/// 返回每行已去除尾部 `\r`，并完成 UTF-8 解码。
+///
+/// 关键：UTF-8 解码只发生在「完整行」上，而非逐 chunk —— 否则 TCP 分包切在
+/// 多字节字符（中文/日文 3 字节）中间时，残缺字节会被 `from_utf8_lossy` 丢成 `U+FFFD`。
+fn extract_sse_lines(buf: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
+    buf.extend_from_slice(chunk);
+    let mut lines = Vec::new();
+    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+        // 取出含换行符的整行字节，从 buf 移除（剩余不完整尾部留在 buf 等下一 chunk）
+        let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+        // 剥离行尾：必有的 `\n`，以及 CRLF 的 `\r`
+        let mut end = line_bytes.len();
+        if end > 0 && line_bytes[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if end > 0 && line_bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        // 关键：对完整行做 UTF-8 解码 —— 跨 chunk 被切断的多字节字符此时已完整，
+        // 不会丢成 U+FFFD。即便遇到真正非法字节也只在该行内兜底，不污染其他行。
+        lines.push(String::from_utf8_lossy(&line_bytes[..end]).into_owned());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 复现真实 bug：多字节 CJK 字符被 TCP 分包切断时，逐 chunk 解码会丢失字符。
+    /// 「馬」= 0xE9 0xA6 0xAC（3 字节）。把含「馬」的 SSE 行在字节中间切成两个 chunk，
+    /// 断言补全后能正确还原「馬」，且绝不出现 U+FFFD 替换符。
+    #[test]
+    fn extract_sse_lines_survives_multibyte_char_split_across_chunks() {
+        let full: Vec<u8> = "data: {\"delta\":\"馬\"}\n".bytes().collect();
+        let horse_pos = full
+            .windows(3)
+            .position(|w| w == [0xE9, 0xA6, 0xAC])
+            .expect("测试数据应含「馬」");
+        // 切在第 1 字节之后：……E9 | A6 AC……（字符被腰斩）
+        let cut = horse_pos + 1;
+        let chunk1 = &full[..cut];
+        let chunk2 = &full[cut..];
+
+        let mut buf = Vec::new();
+        let lines1 = extract_sse_lines(&mut buf, chunk1);
+        assert!(
+            lines1.is_empty(),
+            "未遇换行的尾部不完整行不应在本 chunk 产出（应留在 buf）"
+        );
+
+        let lines2 = extract_sse_lines(&mut buf, chunk2);
+        assert_eq!(lines2.len(), 1, "第二个 chunk 补全后应产出一行");
+        let line = &lines2[0];
+        assert!(line.contains('馬'), "应正确还原「馬」，实际：{line:?}");
+        assert!(
+            !line.contains('\u{FFFD}'),
+            "不得出现 U+FFFD 替换符，实际：{line:?}"
+        );
+    }
+
+    /// 多行 + 跨 chunk 边界，且最后一行不完整需留 buf。
+    #[test]
+    fn extract_sse_lines_yields_complete_lines_and_keeps_tail() {
+        let mut buf = Vec::new();
+        // 一次喂入两行完整 + 一行半截
+        let chunk1: Vec<u8> = "data: aaaa\ndata: bbbb\ndata: cccc".bytes().collect();
+        let lines1 = extract_sse_lines(&mut buf, &chunk1);
+        assert_eq!(lines1, vec!["data: aaaa", "data: bbbb"]);
+
+        // 补全最后一行
+        let chunk2: Vec<u8> = "\ndata: dddd\n".bytes().collect();
+        let lines2 = extract_sse_lines(&mut buf, &chunk2);
+        assert_eq!(lines2, vec!["data: cccc", "data: dddd"]);
+        assert!(buf.is_empty(), "全部行完成后 buf 应清空");
+    }
+
+    /// CRLF 行尾应正确剥离 `\r`。
+    #[test]
+    fn extract_sse_lines_strips_cr() {
+        let mut buf = Vec::new();
+        let chunk: Vec<u8> = "data: hello\r\n".bytes().collect();
+        let lines = extract_sse_lines(&mut buf, &chunk);
+        assert_eq!(lines, vec!["data: hello"]);
+    }
+
+    /// SSE 事件分隔符统一处理：`\n\n`（Unix/LF）与 `\r\n\r\n`（CRLF）都应被切成
+    /// 「内容行 + 空行」，且 `\r` 被剥净。空行在 consume_stream 中被跳过（事件边界）。
+    /// 不区分平台，靠「按 `\n` 切行 + 剥 `\r`」一招通吃。
+    #[test]
+    fn extract_sse_lines_handles_both_lf_and_crlf_event_separators() {
+        let mut buf = Vec::new();
+        // 故意把 CRLF 切在两个 chunk 中间：chunk1 末尾留半个 `\r`（无 `\n`）
+        let chunk1: Vec<u8> = "data: a\r".bytes().collect();
+        let chunk2: Vec<u8> = "\ndata: b\r\n\r\ndata: c\n\n".bytes().collect();
+
+        let l1 = extract_sse_lines(&mut buf, &chunk1);
+        assert!(l1.is_empty(), "尾部 `\\r` 未遇 `\\n` 不应产出（留 buf）");
+
+        let l2 = extract_sse_lines(&mut buf, &chunk2);
+        // CRLF(\r\n\r\n) 与 LF(\n\n) 的空行都被切成空字符串事件分隔；所有 `\r` 已剥净
+        assert_eq!(
+            l2,
+            vec!["data: a", "data: b", "", "data: c", ""],
+            "LF 与 CRLF 应被统一切分，无残留 `\\r`"
+        );
+        assert!(buf.is_empty());
     }
 }
