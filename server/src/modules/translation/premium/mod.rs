@@ -63,18 +63,16 @@ impl PremiumPipeline {
         if options.retry_failed {
             reset_failed_sections(&self.db, novel_id).await?;
         }
-        // 2. 决定是否需要 bootstrap（job 不存在 或 还在 bootstrap 阶段）
-        let job_status = find_premium_job_status(&self.db, novel_id).await?;
-        if matches!(job_status.as_deref(), None | Some(premium_job_status::BOOTSRAP)) {
-            let node = BootStrapNode::new(
-                self.db.clone(),
-                Arc::clone(&self.llm_client),
-                Arc::clone(&self.config),
-            );
-            let job = node.get_or_create_job(novel_id).await?;
-            // do_bootstrap 完成时会把 status 推进到 translating
-            node.do_bootstrap(&job, novel_id, cancel.clone()).await?;
-        }
+        // 2. bootstrap：总调 do_bootstrap，它按 checkpoint 决定从头 / 续跑 / 跳过已完成。
+        //    不再用 job_status 判——worker claim 后 status=running 不经过 BOOTSRAP，旧逻辑会
+        //    跳过 bootstrap（bug）；改由 checkpoint.bootstrap_completed 判，recover 不重置 checkpoint。
+        let node = BootStrapNode::new(
+            self.db.clone(),
+            Arc::clone(&self.llm_client),
+            Arc::clone(&self.config),
+        );
+        let job = node.get_or_create_job(novel_id).await?;
+        node.do_bootstrap(&job, novel_id, cancel.clone()).await?;
 
         // 检查点：bootstrap 后若已取消，直接返回（不进入翻译循环）
         if cancel.is_cancelled() {
@@ -98,21 +96,6 @@ impl PremiumPipeline {
 }
 
 // ── helpers（free function 形式，便于单测直接构造 db 即可验证）──
-
-/// 查询当前 novel 的 premium job 状态；无 job 返回 None
-async fn find_premium_job_status(
-    db: &DatabaseConnection,
-    novel_id: &str,
-) -> AppResult<Option<String>> {
-    use crate::entities::translation_jobs as J;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-    let job = J::Entity::find()
-        .filter(J::Column::NovelId.eq(novel_id))
-        .filter(J::Column::JobKind.eq("premium"))
-        .one(db)
-        .await?;
-    Ok(job.map(|j| j.status))
-}
 
 /// 把指定 novel 下所有 failed section 重置为 no_translate，便于续跑时重试
 async fn reset_failed_sections(db: &DatabaseConnection, novel_id: &str) -> AppResult<()> {

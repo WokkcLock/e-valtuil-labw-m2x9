@@ -17,6 +17,15 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOr
 
 const MAX_REPAIR_ROUNDS: usize = 2;
 
+/// 判断 glossary 条目是否适合 QA 的 `contains(source)` 检查。
+///
+/// 当 target 含 source 子串（含 source==target 的情况）时返回 false：
+/// 此时译文正确使用 target 也会命中 source 子串，QA 无法区分"用了译名"和"残留原文"，
+/// 会误报 TermMissing。这类条目（典型如中文专名 source==target 不译）必须跳过。
+pub fn is_qa_checkable_term(source: &str, target: &str) -> bool {
+    !target.contains(source)
+}
+
 /// 把一段的译文逐 section 落库：translation_text + status=translated
 ///
 /// 抽成接 `db` 的自由函数，便于在 Orchestrator 之外独立测试
@@ -203,7 +212,17 @@ impl Orchestrator {
                 .all(&self.db)
                 .await?
                 .into_iter()
-                .filter_map(|e| e.source_term)
+                .filter_map(|e| {
+                    let src = e.source_term.as_deref()?;
+                    let tgt = e.target_term.as_deref().unwrap_or("");
+                    // 跳过 target 含 source 的条目（含 source==target 的不译专名，如「木良市」）：
+                    // 否则译文正确用 target 也会命中 source → TermMissing 误报
+                    if is_qa_checkable_term(src, tgt) {
+                        Some(src.to_string())
+                    } else {
+                        None
+                    }
+                })
                 .collect()
         };
 
@@ -538,5 +557,22 @@ mod tests {
 
         let (st, _) = load_chapter_status_text(&db, "c1").await;
         assert_eq!(st, chapter_status::TRANSLATING, "含 no_translate → translating");
+    }
+
+    #[test]
+    fn is_qa_checkable_term_skips_when_target_contains_source() {
+        use super::is_qa_checkable_term;
+        // source==target（中文专名不译）：译文正确用 target 也会命中 source → 不可检查
+        assert!(!is_qa_checkable_term("木良市", "木良市"));
+        // target 含 source 子串：同样无法区分"用译名"与"残留原文"
+        assert!(!is_qa_checkable_term("コギ", "店舗コギ"));
+    }
+
+    #[test]
+    fn is_qa_checkable_term_keeps_translated_pairs() {
+        use super::is_qa_checkable_term;
+        // 正常译名（target 不含 source）：可检查
+        assert!(is_qa_checkable_term("タバスコ", "塔巴斯科"));
+        assert!(is_qa_checkable_term("パティスリー・コギ", "科吉甜点店"));
     }
 }

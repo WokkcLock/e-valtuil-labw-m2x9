@@ -167,6 +167,13 @@ impl BootStrapNode {
         let job_id = job.id.clone();
         let mut checkpoint = parse_checkpoint_json_str(&job.checkpoint_json)?;
 
+        // 幂等：bootstrap 已完成则直接跳过（避免重跑 LLM 分析）。
+        // bootstrap_completed 由本函数末尾在 finish 前置 true 并 save；recover 不重置 checkpoint。
+        if checkpoint.bootstrap_completed {
+            tracing::debug!(novel_id, "bootstrap already completed, skip");
+            return Ok(());
+        }
+
         let mut agent = BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
@@ -238,8 +245,9 @@ impl BootStrapNode {
             );
         }
 
-        // 全部完成：清空进度锚点，标记 job 为 done
+        // 全部完成：清空进度锚点 + 标记 bootstrap 完成（持久化，recover 不重置）
         checkpoint.current_chapter_id = None;
+        checkpoint.bootstrap_completed = true;
         self.save_checkpoint(&job_id, &checkpoint).await?;
         self.finish_bootstrap(job_id, checkpoint, novel_id).await?;
         tracing::info!(novel_id, "bootstrap: complete");

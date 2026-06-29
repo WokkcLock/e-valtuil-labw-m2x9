@@ -121,6 +121,11 @@ pub struct CheckpointState {
     /// LLM 分析状态（传给 LLM 时只序列化此字段，控制信息不传入）
     #[serde(default)]
     pub analysis: BootstrapState,
+    /// bootstrap 是否已完成（do_bootstrap 跑完所有采样章节 + finish_bootstrap 后置 true）。
+    /// do_bootstrap 开头检查：true 则幂等跳过，避免重跑 LLM 分析。
+    /// recover_incomplete_jobs 只重置 status 不动 checkpoint，故崩溃重启后此标记保留。
+    #[serde(default)]
+    pub bootstrap_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -442,5 +447,25 @@ mod tests {
         let p = build_system_prompt_fallback("Chinese", &schema);
         assert!(p.contains("target_term"), "fallback prompt 也应指示产出 target_term: {p}");
         assert!(p.contains("MUST NOT"));
+    }
+
+    #[test]
+    fn checkpoint_bootstrap_completed_defaults_false_for_legacy() {
+        // 旧 checkpoint（无 bootstrap_completed 字段）应反序列化为 false，
+        // 否则会被误判"已完成"而跳过 bootstrap。
+        let json = r#"{"analysis":{"source_language":"Japanese","genre":"g","tone":"t","narration":"n","characters":[],"terminology":[],"worldbuilding":"","style_notes":"","chapter_summary":"","open_questions":[],"motifs":[]}}"#;
+        let ck: CheckpointState = serde_json::from_str(json).unwrap();
+        assert!(!ck.bootstrap_completed, "旧 checkpoint 应 default false");
+    }
+
+    #[test]
+    fn checkpoint_bootstrap_completed_roundtrip() {
+        let ck = CheckpointState {
+            bootstrap_completed: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&ck).unwrap();
+        let back: CheckpointState = serde_json::from_str(&json).unwrap();
+        assert!(back.bootstrap_completed);
     }
 }

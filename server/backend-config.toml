@@ -57,7 +57,7 @@ max_concurrency = 2
 
 [providers.ark.models."doubao-seed-2-0-lite-260428" ]
 bootstrap_segment_size = 20000
-translation_segment_size = 5000
+translation_segment_size = 10000
 extra_params = { temperature = 1.0, max_tokens = 30000, stream = true }
 response_format = "json_schema"
 
