@@ -186,6 +186,27 @@ impl Orchestrator {
             .ok_or_else(|| crate::error::AppError::NotFound("chapter".into()))?;
         let novel_id = chapter.novel_id.clone();
 
+        // 加载本 novel 的 glossary 原文 term 列表（QA 用：拦截译文残留原文术语）
+        // 仅 NOVEL scope，与 ContextBuilder::build_book_prefix 的查询范围对齐；
+        // 未来若引入 global/series/user scope 术语，两处需同步。
+        let glossary_terms: Vec<String> = {
+            use crate::contants::{glossary_scope_type, glossary_status};
+            use crate::entities::glossary_entries;
+            glossary_entries::Entity::find()
+                .filter(glossary_entries::Column::ScopeType.eq(glossary_scope_type::NOVEL))
+                .filter(glossary_entries::Column::ScopeId.eq(&novel_id))
+                .filter(
+                    glossary_entries::Column::Status
+                        .eq(glossary_status::APPROVED)
+                        .or(glossary_entries::Column::Status.eq(glossary_status::FROZEN)),
+                )
+                .all(&self.db)
+                .await?
+                .into_iter()
+                .filter_map(|e| e.source_term)
+                .collect()
+        };
+
         // 标记 translating
         self.set_chapter_status(chapter_id, chapter_status::TRANSLATING).await?;
 
@@ -250,7 +271,7 @@ impl Orchestrator {
 
             // QA + Repair 循环
             for _round in 0..MAX_REPAIR_ROUNDS {
-                let report = self.qa.check(segment, &out);
+                let report = self.qa.check(segment, &out, &glossary_terms);
                 if report.passed {
                     break;
                 }

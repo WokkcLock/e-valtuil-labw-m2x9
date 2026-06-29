@@ -87,3 +87,58 @@ impl ContextBuilder {
         format!("Previous translation failed QA:\n{}", qa_failure)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contants::{
+        glossary_default_priority, glossary_origin, glossary_scope_type, glossary_status,
+        glossary_term_type,
+    };
+    use crate::entities::glossary_entries as OrmGlossaryEntry;
+    use crate::modules::translation::premium::test_support::setup_test_db;
+    use crate::utils::uuid::new_glossary_entry_id;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+    async fn seed_term(
+        db: &sea_orm::DatabaseConnection,
+        novel_id: &str,
+        source: &str,
+        target: &str,
+    ) {
+        let now = chrono::Utc::now().timestamp();
+        OrmGlossaryEntry::ActiveModel {
+            id: Set(new_glossary_entry_id()),
+            scope_type: Set(glossary_scope_type::NOVEL.into()),
+            scope_id: Set(Some(novel_id.into())),
+            source_term: Set(Some(source.into())),
+            target_term: Set(Some(target.into())),
+            term_type: Set(glossary_term_type::TERM.into()),
+            prompt_hint: sea_orm::ActiveValue::NotSet,
+            description: sea_orm::ActiveValue::NotSet,
+            status: Set(glossary_status::FROZEN.into()),
+            origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
+            priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
+            note: sea_orm::ActiveValue::NotSet,
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("seed term");
+    }
+
+    #[tokio::test]
+    async fn book_prefix_renders_term_kv_pair() {
+        let db = setup_test_db().await;
+        seed_term(&db, "n_ctx", "タバスコ", "塔巴斯科").await;
+
+        let ctx = ContextBuilder::new(db);
+        let prefix = ctx.build_book_prefix("n_ctx").await.expect("build prefix");
+
+        assert!(
+            prefix.contains("タバスコ → 塔巴斯科"),
+            "应渲染原文→译名 KV，实际: {prefix}"
+        );
+    }
+}

@@ -30,6 +30,20 @@ use crate::modules::translation::premium::types::{
     QaIssue, QaIssueKind, QaReport, Segment, TranslationOutput,
 };
 
+/// 构造 translator 的 system prompt。抽成自由函数便于对 prompt 文本做断言。
+fn translator_system_prompt(target_lang: &str, book_prefix: &str, chapter_prefix: &str) -> String {
+    format!(
+        "You are a literary translator. Target language: {target_lang}.\n\
+         Translate each section, keeping the section ids and order. Output per-section JSON.\n\n\
+         {book_prefix}\n\n\
+         The Glossary above maps source terms to their required translations. \
+         You MUST use the target_term for every glossary entry that appears in the source. \
+         Do NOT retain the original form (e.g. katakana) when a glossary translation exists.\n\n\
+         Chapter summary: {chapter_prefix}\n\n\
+         Output ONLY a JSON object: {{\"sections\":[{{\"id\":...,\"translation\":...}}]}} matching input section ids."
+    )
+}
+
 /// section 翻译 agent：调 LLM（response_format strict，per-section id 对齐）
 pub struct TranslatorAgent {
     llm_client: Arc<LlmClient>,
@@ -58,12 +72,7 @@ impl TranslatorAgent {
         qa_feedback: Option<&str>,
     ) -> anyhow::Result<TranslationOutput> {
         let target_lang = &self.config.translation_target_language;
-        let system = format!(
-            "You are a literary translator. Target language: {target_lang}.\n\
-             Translate each section, keeping the section ids and order. Output per-section JSON.\n\n\
-             {book_prefix}\n\nChapter summary: {chapter_prefix}\n\n\
-             Output ONLY a JSON object: {{\"sections\":[{{\"id\":...,\"translation\":...}}]}} matching input section ids."
-        );
+        let system = translator_system_prompt(target_lang, book_prefix, chapter_prefix);
         let mut user = format!("{}\n", segment.original_text_marked());
         if let Some(lc) = left_context {
             user.push_str(&format!("\nPrevious section's translation (for continuity):\n{}\n", lc));
@@ -172,7 +181,12 @@ impl QaAgent {
     const LENGTH_RATIO_MIN: f64 = 0.3;
     const LENGTH_RATIO_MAX: f64 = 3.0;
 
-    pub fn check(&self, segment: &Segment, output: &TranslationOutput) -> QaReport {
+    pub fn check(
+        &self,
+        segment: &Segment,
+        output: &TranslationOutput,
+        glossary_source_terms: &[String],
+    ) -> QaReport {
         let mut issues = Vec::new();
 
         // 1. id 集合匹配
@@ -197,6 +211,33 @@ impl QaAgent {
                 issues.push(QaIssue {
                     kind: QaIssueKind::LengthRatio,
                     detail: format!("译文/原文 = {:.2}（orig={}, trans={}）", ratio, orig_chars, trans_chars),
+                });
+            }
+        }
+
+        // 3. 术语命中：译文不得残留 glossary 原文 term（片假名/外文）
+        if !glossary_source_terms.is_empty() {
+            // (term, 命中的 section_ids)；附 section_id 便于 repair 定位
+            let mut retained: Vec<(String, Vec<String>)> = Vec::new();
+            for term in glossary_source_terms {
+                // 长度 < 2 跳过：避免单字符外文 term 误匹配正常译文（spec §7 风险兜底）
+                if term.chars().count() < 2 {
+                    continue;
+                }
+                let hits: Vec<String> = output
+                    .sections
+                    .iter()
+                    .filter(|s| s.translation.contains(term.as_str()))
+                    .map(|s| s.id.clone())
+                    .collect();
+                if !hits.is_empty() {
+                    retained.push((term.clone(), hits));
+                }
+            }
+            if !retained.is_empty() {
+                issues.push(QaIssue {
+                    kind: QaIssueKind::TermMissing,
+                    detail: format!("译文残留原文术语，未用译名（term, section_ids）：{:?}", retained),
                 });
             }
         }
@@ -292,7 +333,7 @@ mod tests {
                 TranslatedSection { id: "s1".into(), translation: "译文1".into() },
             ],
         };
-        let report = QaAgent.check(&seg, &out);
+        let report = QaAgent.check(&seg, &out, &[]);
         assert!(report.passed);
     }
 
@@ -304,7 +345,7 @@ mod tests {
                 TranslatedSection { id: "s0".into(), translation: "译文0".into() },
             ],
         };
-        let report = QaAgent.check(&seg, &out);
+        let report = QaAgent.check(&seg, &out, &[]);
         assert!(!report.passed);
         assert!(report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::IdMismatch)));
     }
@@ -318,7 +359,7 @@ mod tests {
                 TranslatedSection { id: "s9".into(), translation: "extra".into() },
             ],
         };
-        let report = QaAgent.check(&seg, &out);
+        let report = QaAgent.check(&seg, &out, &[]);
         assert!(!report.passed);
     }
 
@@ -328,7 +369,7 @@ mod tests {
         let out = TranslationOutput {
             sections: vec![TranslatedSection { id: "s0".into(), translation: "x".into() }], // 1 字符，比例 <0.3
         };
-        let report = QaAgent.check(&seg, &out);
+        let report = QaAgent.check(&seg, &out, &[]);
         assert!(!report.passed);
     }
 
@@ -342,7 +383,7 @@ mod tests {
                 TranslatedSection { id: "so".into(), translation: "译文错位".into() }, // so≠s1
             ],
         };
-        let report = QaAgent.check(&seg, &out);
+        let report = QaAgent.check(&seg, &out, &[]);
         assert!(!report.passed);
         let id_issue = report.issues.iter().find(|i| matches!(i.kind, QaIssueKind::IdMismatch));
         assert!(id_issue.is_some(), "应有 IdMismatch issue");
@@ -360,7 +401,7 @@ mod tests {
         let out = TranslationOutput {
             sections: vec![TranslatedSection { id: "s0".into(), translation: "很长很长的译文内容".into() }], // 9 字符，ratio=9.0
         };
-        let report = QaAgent.check(&seg, &out);
+        let report = QaAgent.check(&seg, &out, &[]);
         assert!(!report.passed);
         assert!(report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::LengthRatio)));
     }
@@ -374,7 +415,74 @@ mod tests {
         let out = TranslationOutput {
             sections: vec![TranslatedSection { id: "s0".into(), translation: "译文五个字哦".into() }], // 6 字符，ratio=1.2
         };
-        let report = QaAgent.check(&seg, &out);
+        let report = QaAgent.check(&seg, &out, &[]);
         assert!(report.passed, "ratio=1.2 应在正常区间，但 issues={:?}", report.issues);
+    }
+
+    #[test]
+    fn translator_system_prompt_requires_glossary_target_term() {
+        // 直接断言抽出的 translator_system_prompt 输出含强制译名指令
+        let s = translator_system_prompt("Chinese", "Glossary:\nタバスコ → 塔巴斯科", "summary");
+        assert!(
+            s.contains("MUST use the target_term for every glossary entry"),
+            "prompt 应强制使用 glossary target_term: {s}"
+        );
+    }
+
+    #[test]
+    fn qa_fails_when_translation_retains_source_term() {
+        let seg = seg_with(&["s0"]);
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection {
+                id: "s0".into(),
+                translation: "我用了タバスコ辣椒酱".into(), // 残留原文 term
+            }],
+        };
+        let report = QaAgent.check(&seg, &out, &["タバスコ".into()]);
+        assert!(!report.passed);
+        assert!(
+            report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::TermMissing)),
+            "残留原文 term 应触发 TermMissing: {:?}", report.issues
+        );
+    }
+
+    #[test]
+    fn qa_passes_when_translation_uses_target_term() {
+        let seg = seg_with(&["s0"]);
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection {
+                id: "s0".into(),
+                translation: "我用了塔巴斯科辣椒酱".into(), // 用译名，无残留
+            }],
+        };
+        let report = QaAgent.check(&seg, &out, &["タバスコ".into()]);
+        assert!(report.passed, "用译名不应触发 TermMissing: {:?}", report.issues);
+    }
+
+    #[test]
+    fn qa_term_missing_empty_glossary_is_no_op() {
+        let seg = seg_with(&["s0"]);
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection {
+                id: "s0".into(),
+                translation: "任意译文".into(),
+            }],
+        };
+        let report = QaAgent.check(&seg, &out, &[]); // 空 glossary
+        assert!(report.passed);
+    }
+
+    #[test]
+    fn qa_term_missing_skips_single_char_terms() {
+        // 单字符 term 跳过 contains 检查，避免误匹配正常译文（spec §7 风险兜底）
+        let seg = seg_with(&["s0"]);
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection {
+                id: "s0".into(),
+                translation: "正常译文".into(),
+            }],
+        };
+        let report = QaAgent.check(&seg, &out, &["ア".into()]);
+        assert!(report.passed, "单字符 term 应跳过不误报: {:?}", report.issues);
     }
 }

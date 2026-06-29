@@ -330,6 +330,18 @@ fn parse_checkpoint_json_str(json: &str) -> Result<CheckpointState> {
     Ok(serde_json::from_str(json)?)
 }
 
+/// bootstrap terminology 的 category（LLM 自由文本，schema 建议值见 bootstrap prompt）
+/// 映射到 glossary_entries.term_type。
+/// location → PLACE；其余（organization/concept/artifact/ability/title/other/未知）→ TERM。
+/// 注：person 不应出现（角色走 characters，单独落库为 PERSON）；若误入 terminology，按 TERM 兜底。
+fn category_to_term_type(category: &str) -> &'static str {
+    use crate::contants::glossary_term_type;
+    match category.trim().to_lowercase().as_str() {
+        "location" => glossary_term_type::PLACE,
+        _ => glossary_term_type::TERM,
+    }
+}
+
 /// 把 bootstrap 结果持久化：幂等地写 glossary + 置 job status=translating。
 ///
 /// 幂等保证：开头先删除该 novel 下所有 `origin='bootstrap_agent'` 的旧 glossary 条目，
@@ -380,7 +392,7 @@ pub(super) async fn persist_bootstrap_result(
         scope_id: Set(Some(novel_id.into())),
         source_term: NotSet,
         target_term: NotSet,
-        term_type: Set(glossary_term_type::PERSON.into()),
+        term_type: Set(glossary_term_type::STYLE.into()),
         prompt_hint: Set(Some(base_glossary)),
         description: NotSet,
         status: Set(glossary_status::FROZEN.into()),
@@ -430,6 +442,27 @@ pub(super) async fn persist_bootstrap_result(
         char_model.insert(db).await?;
     }
 
+    // 5. 插入术语 glossary：每条 terminology 一行（原文 source_term → 中文 target_term）
+    for entry in analysis.terminology.iter() {
+        let term_model = OrmGlossaryEntry::ActiveModel {
+            id: Set(new_glossary_entry_id()),
+            scope_type: Set(glossary_scope_type::NOVEL.into()),
+            scope_id: Set(Some(novel_id.into())),
+            source_term: Set(Some(entry.term.clone())),
+            target_term: Set(Some(entry.target_term.clone())),
+            term_type: Set(category_to_term_type(&entry.category).to_string()),
+            prompt_hint: NotSet,
+            description: Set(Some(entry.description.clone())),
+            status: Set(glossary_status::FROZEN.into()),
+            origin: Set(glossary_origin::BOOTSTRAP_AGENT.into()),
+            priority: Set(glossary_default_priority::BOOTSTRAP_AGENT),
+            note: NotSet,
+            created_at: Set(now_ts),
+            updated_at: Set(now_ts),
+        };
+        term_model.insert(db).await?;
+    }
+
     Ok(())
 }
 
@@ -446,6 +479,10 @@ mod tests {
     // bootstrap_agent 是 bootstrap mod 的私有子模块，tests 同属 bootstrap，
     // 可通过 super:: 相对路径访问其 pub 项。
     use super::bootstrap_agent::CharacterEntry;
+    use super::bootstrap_agent::TerminologyEntry;
+    use super::category_to_term_type;
+    use crate::contants::glossary_status;
+    use crate::contants::glossary_term_type;
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
     use sea_orm::ActiveValue::Set;
 
@@ -572,5 +609,104 @@ mod tests {
             job.status, premium_job_status::TRANSLATING,
             "job 状态应为 translating"
         );
+    }
+
+    #[test]
+    fn category_to_term_type_maps_location_to_place() {
+        assert_eq!(category_to_term_type("location"), glossary_term_type::PLACE);
+        assert_eq!(category_to_term_type("Location"), glossary_term_type::PLACE);
+        assert_eq!(category_to_term_type(" LOCATION "), glossary_term_type::PLACE);
+    }
+
+    #[test]
+    fn category_to_term_type_maps_others_to_term() {
+        assert_eq!(category_to_term_type("organization"), glossary_term_type::TERM);
+        assert_eq!(category_to_term_type("concept"), glossary_term_type::TERM);
+        assert_eq!(category_to_term_type("artifact"), glossary_term_type::TERM);
+        assert_eq!(category_to_term_type("ability"), glossary_term_type::TERM);
+        assert_eq!(category_to_term_type("title"), glossary_term_type::TERM);
+        assert_eq!(category_to_term_type("other"), glossary_term_type::TERM);
+        assert_eq!(category_to_term_type("something_unknown"), glossary_term_type::TERM);
+        assert_eq!(category_to_term_type(""), glossary_term_type::TERM);
+    }
+
+    /// 构造带 2 条 terminology 的 analysis（独立于 sample_analysis，后者不含 terminology）。
+    fn analysis_with_terminology() -> BootstrapState {
+        let mut state = BootstrapState::default();
+        state.source_language = "Japanese".into();
+        state.style_notes = "轻松明快".into();
+        state.terminology.push(TerminologyEntry {
+            term: "タバスコ".into(),
+            target_term: "塔巴斯科".into(),
+            category: "concept".into(),
+            description: "超辣辣椒酱".into(),
+        });
+        state.terminology.push(TerminologyEntry {
+            term: "パティスリー・コギ".into(),
+            target_term: "甜点店Kogi".into(),
+            category: "location".into(),
+            description: "甜点门店".into(),
+        });
+        state
+    }
+
+    #[tokio::test]
+    async fn persist_writes_terminology_glossary_with_source_target() {
+        let db = setup_test_db().await;
+        let novel_id = "n_term";
+        let job_id = "j_term";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+
+        persist_bootstrap_result(&db, job_id, &analysis_with_terminology(), novel_id)
+            .await
+            .expect("persist");
+
+        // 取该 novel 下所有 source_term 非空的 glossary（即术语条目，区别于文风/角色的 prompt_hint 条目）
+        let terms = OrmGlossaryEntry::Entity::find()
+            .filter(OrmGlossaryEntry::Column::ScopeId.eq(novel_id))
+            .filter(OrmGlossaryEntry::Column::SourceTerm.is_not_null())
+            .all(&db)
+            .await
+            .expect("query terms");
+        assert_eq!(terms.len(), 2, "应落库 2 条术语");
+
+        let by_source: std::collections::HashMap<String, OrmGlossaryEntry::Model> =
+            terms.into_iter().map(|m| (m.source_term.clone().unwrap_or_default(), m)).collect();
+
+        let tabasco = by_source.get("タバスコ").expect("含タバスコ");
+        assert_eq!(tabasco.target_term.as_deref(), Some("塔巴斯科"));
+        assert_eq!(tabasco.term_type, glossary_term_type::TERM); // concept → TERM
+        assert_eq!(tabasco.status, glossary_status::FROZEN);
+
+        let kogi = by_source.get("パティスリー・コギ").expect("含パティスリー・コギ");
+        assert_eq!(kogi.target_term.as_deref(), Some("甜点店Kogi"));
+        assert_eq!(kogi.term_type, glossary_term_type::PLACE); // location → PLACE
+    }
+
+    #[tokio::test]
+    async fn persist_style_glossary_uses_style_term_type() {
+        // 修正现有 bug：文风条目 term_type 应为 STYLE，不是 PERSON
+        let db = setup_test_db().await;
+        let novel_id = "n_style";
+        let job_id = "j_style";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+
+        persist_bootstrap_result(&db, job_id, &analysis_with_terminology(), novel_id)
+            .await
+            .expect("persist");
+
+        // 文风条目：无 source_term，prompt_hint 含「文风翻译提示」
+        let style_entry = OrmGlossaryEntry::Entity::find()
+            .filter(OrmGlossaryEntry::Column::ScopeId.eq(novel_id))
+            .filter(OrmGlossaryEntry::Column::SourceTerm.is_null())
+            .all(&db)
+            .await
+            .expect("query no-source entries")
+            .into_iter()
+            .find(|e| e.prompt_hint.as_deref().unwrap_or("").contains("文风翻译提示"))
+            .expect("文风条目应存在");
+        assert_eq!(style_entry.term_type, glossary_term_type::STYLE);
     }
 }

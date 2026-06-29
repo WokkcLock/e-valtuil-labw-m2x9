@@ -30,6 +30,8 @@ Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
 
 # Rules
 
+- For every terminology entry, provide target_term: a translation of the term into target_language. Prefer official/common Chinese translations; otherwise transliterate or translate by meaning. Never leave the original form (e.g. katakana) as the target_term.
+- style_notes describes tone/register/narrative voice ONLY. It MUST NOT contain translation directives such as "keep original" or "preserve katakana".
 - Output the FULL updated JSON every time. Merge, do not diff.
 - Refine earlier entries as you gain more evidence. Correct earlier mistakes.
 - Deduplicate characters and terms that refer to the same entity.
@@ -79,6 +81,8 @@ fields to the top level.
 
 # Rules
 
+- For every terminology entry, provide target_term: a translation of the term into target_language. Prefer official/common Chinese translations; otherwise transliterate or translate by meaning. Never leave the original form (e.g. katakana) as the target_term.
+- style_notes describes tone/register/narrative voice ONLY. It MUST NOT contain translation directives such as "keep original" or "preserve katakana".
 - Output the FULL updated JSON every time. Merge, do not diff.
 - Refine earlier entries as you gain more evidence. Correct earlier mistakes.
 - Deduplicate characters and terms that refer to the same entity.
@@ -137,6 +141,9 @@ pub struct CharacterEntry {
 pub struct TerminologyEntry {
     /// Proper noun or domain-specific term. Keep verbatim in the original language; do NOT translate.
     pub term: String,
+    /// 该术语在 target_lang 下的标准译名。优先官方/通用中文译名，否则音译或意译。
+    /// 不得保留原文形式（如片假名）。
+    pub target_term: String,
     /// Category. Use one of the English identifiers: location | artifact | ability | organization | concept | title | other.
     pub category: String,
     /// Brief explanation based on textual evidence. Write in target_lang.
@@ -395,4 +402,45 @@ fn parse_state(raw: &str) -> anyhow::Result<BootstrapState> {
     // 缺字段 / 类型不匹配 / 未知嵌套都会在此失败，触发 run_segment 的 retry 循环。
     serde_json::from_value::<BootstrapState>(v)
         .map_err(|e| anyhow::anyhow!("BootstrapState schema mismatch: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminology_entry_requires_target_term() {
+        // 缺 target_term 必须反序列化失败（严格模式：保证 LLM 必须产出译名）
+        let json = r#"{"term":"タバスコ","category":"concept","description":"辣椒酱"}"#;
+        let res: Result<TerminologyEntry, _> = serde_json::from_str(json);
+        assert!(res.is_err(), "缺 target_term 必须反序列化失败");
+    }
+
+    #[test]
+    fn terminology_entry_parses_with_target_term() {
+        let json = r#"{"term":"タバスコ","target_term":"塔巴斯科","category":"concept","description":"辣椒酱"}"#;
+        let e: TerminologyEntry = serde_json::from_str(json).unwrap();
+        assert_eq!(e.term, "タバスコ");
+        assert_eq!(e.target_term, "塔巴斯科");
+        assert_eq!(e.category, "concept");
+    }
+
+    #[test]
+    fn strict_prompt_instructs_target_term_and_forbids_retention_directive() {
+        let p = build_system_prompt_strict("Chinese");
+        assert!(p.contains("target_term"), "prompt 应指示产出 target_term: {p}");
+        assert!(
+            p.contains("style_notes") && p.contains("MUST NOT"),
+            "prompt 应约束 style_notes 不得含保留策略: {p}"
+        );
+    }
+
+    #[test]
+    fn fallback_prompt_instructs_target_term_and_forbids_retention_directive() {
+        // fallback prompt 需要传入 schema value；用最小合法 schema 即可（只测文本包含）
+        let schema = serde_json::json!({"type": "object"});
+        let p = build_system_prompt_fallback("Chinese", &schema);
+        assert!(p.contains("target_term"), "fallback prompt 也应指示产出 target_term: {p}");
+        assert!(p.contains("MUST NOT"));
+    }
 }

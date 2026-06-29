@@ -169,6 +169,10 @@ pub mod test_support {
 
     /// 建一个跑过 migration 的临时 DB（文件型，唯一路径避免测试间污染）。
     pub async fn setup_test_db() -> DatabaseConnection {
+        // 进程级一次性清理：测试库无自动删除，首次调用时清掉 >60s 的旧库
+        // （本次新建的 mtime 很新，不受影响），防止 tmp-dir 无限累积。
+        static CLEANED: std::sync::Once = std::sync::Once::new();
+        CLEANED.call_once(clean_stale_test_dbs);
         // init_db 的 mode=rwc 会创建 db 文件，但目录要先存在
         std::fs::create_dir_all("tmp-dir").ok();
         // 并发跑多个测试时纳秒精度可能碰撞 → 同一 DB 被并发 migrate 报
@@ -185,6 +189,38 @@ pub mod test_support {
         let path = format!("tmp-dir/test_{nanos}_{seq}_{thread_id}.db");
         let url = format!("sqlite:{path}?mode=rwc");
         db::init_db(&url).await.expect("init test db failed")
+    }
+
+    /// 清理 `dir` 下 mtime 早于 `cutoff` 的测试库（`test_*.db*` / `premium_test.db*`）。
+    /// 抽成接 `cutoff` 的自由函数便于独立测试（用独立子目录，不干扰并发测试的 tmp-dir）。
+    pub fn clean_stale_test_dbs_in(dir: &str, cutoff: std::time::SystemTime) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            let is_test_db = (name.starts_with("test_") || name.starts_with("premium_test"))
+                && (name.ends_with(".db")
+                    || name.ends_with(".db-shm")
+                    || name.ends_with(".db-wal"));
+            if !is_test_db {
+                continue;
+            }
+            // 只删早于 cutoff 的（本次 cargo test 新建的 mtime 很新，不会被误删）
+            if let Ok(meta) = e.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if modified <= cutoff {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 清理 tmp-dir 下 >60s 的旧测试库（setup_test_db 的 Once 入口）。
+    fn clean_stale_test_dbs() {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        clean_stale_test_dbs_in("tmp-dir", cutoff);
     }
 }
 
@@ -217,6 +253,41 @@ mod test_support_tests {
         am.insert(&db).await.expect("insert novel");
         let one = novels::Entity::find_by_id("n_test_smoke").one(&db).await.unwrap();
         assert!(one.is_some(), "novel 应能查回，说明 migration 已跑通");
+    }
+
+    #[test]
+    fn clean_stale_removes_old_test_dbs_keeps_others() {
+        use super::test_support::clean_stale_test_dbs_in;
+        use std::time::SystemTime;
+        // 独立子目录，避免干扰并发测试的 tmp-dir
+        let dir = format!(
+            "tmp-dir/clean_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/test_old.db"), b"").unwrap();
+        std::fs::write(format!("{dir}/test_old.db-wal"), b"").unwrap();
+        std::fs::write(format!("{dir}/premium_test.db"), b"").unwrap();
+        std::fs::write(format!("{dir}/keep.json"), b"").unwrap();
+        std::fs::write(format!("{dir}/other.txt"), b"").unwrap();
+
+        // cutoff = now → mtime ≤ now 的 test_*/premium_test 库被删；非 db 文件保留
+        clean_stale_test_dbs_in(&dir, SystemTime::now());
+
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(!remaining.iter().any(|s| s == "test_old.db"), "旧 test db 应删");
+        assert!(!remaining.iter().any(|s| s == "test_old.db-wal"), "旧 db-wal 应删");
+        assert!(!remaining.iter().any(|s| s == "premium_test.db"), "premium_test.db 应删");
+        assert!(remaining.iter().any(|s| s == "keep.json"), "非 db 文件应保留");
+        assert!(remaining.iter().any(|s| s == "other.txt"), "非 test_ 前缀文件应保留");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
