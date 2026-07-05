@@ -195,6 +195,18 @@ impl Orchestrator {
             .ok_or_else(|| crate::error::AppError::NotFound("chapter".into()))?;
         let novel_id = chapter.novel_id.clone();
 
+        // 读 novel.source_language（bootstrap 落库），供 translator 拼 source 特定规则段
+        let source_lang = {
+            use crate::modules::translation::premium::bootstrap::SourceLanguage;
+            use crate::entities::novels;
+            novels::Entity::find_by_id(&novel_id)
+                .one(&self.db)
+                .await?
+                .and_then(|n| n.source_language)
+                .and_then(|s| serde_json::from_str::<SourceLanguage>(&format!("\"{s}\"")).ok())
+                .unwrap_or(SourceLanguage::Other)
+        };
+
         // 加载本 novel 的 glossary 原文 term 列表（QA 用：拦截译文残留原文术语）
         // 仅 NOVEL scope，与 ContextBuilder::build_book_prefix 的查询范围对齐；
         // 未来若引入 global/series/user scope 术语，两处需同步。
@@ -224,6 +236,25 @@ impl Orchestrator {
                     }
                 })
                 .collect()
+        };
+
+        // 加载 character 原文 name 列表（QA 用：拦截人物未译）。
+        // 从该 novel 的 premium job.checkpoint_json 反序列化 CheckpointState，取 analysis.characters[].name。
+        // 取不到（无 job / checkpoint 损坏 / bootstrap 未产角色）→ 空列表，QA 人物检查为 no-op。
+        let character_names: Vec<String> = {
+            use crate::entities::translation_jobs as J;
+            use crate::modules::translation::premium::bootstrap::CheckpointState;
+            J::Entity::find()
+                .filter(J::Column::NovelId.eq(&novel_id))
+                .filter(J::Column::JobKind.eq("premium"))
+                // 同 novel 可能有多条 premium job（取消重发/recover 残留）：取最新一条，
+                // 避免取到旧的不完整 checkpoint 导致 character_names 静默为空
+                .order_by_desc(J::Column::CreatedAt)
+                .one(&self.db)
+                .await?
+                .and_then(|j| serde_json::from_str::<CheckpointState>(&j.checkpoint_json).ok())
+                .map(|ck| ck.analysis.characters.into_iter().map(|c| c.name).collect())
+                .unwrap_or_default()
         };
 
         // 标记 translating
@@ -269,7 +300,7 @@ impl Orchestrator {
             }
             let mut out = match self
                 .translator
-                .translate(segment, &book_prefix, &chapter_prefix, left_context.as_deref(), None)
+                .translate(segment, &book_prefix, &chapter_prefix, source_lang, left_context.as_deref(), None)
                 .await
             {
                 Ok(o) => o,
@@ -290,14 +321,14 @@ impl Orchestrator {
 
             // QA + Repair 循环
             for _round in 0..MAX_REPAIR_ROUNDS {
-                let report = self.qa.check(segment, &out, &glossary_terms);
+                let report = self.qa.check(segment, &out, &glossary_terms, &character_names);
                 if report.passed {
                     break;
                 }
                 tracing::warn!(issues = ?report.issues, "QA failed, repairing");
                 out = match self
                     .repair
-                    .repair(segment, &book_prefix, &chapter_prefix, left_context.as_deref(), &report)
+                    .repair(segment, &book_prefix, &chapter_prefix, source_lang, left_context.as_deref(), &report)
                     .await
                 {
                     Ok(o) => o,

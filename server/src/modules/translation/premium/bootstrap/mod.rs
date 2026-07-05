@@ -16,6 +16,7 @@ use crate::entities;
 use crate::entities::chapter_sections as OrmSection;
 use crate::entities::chapters as OrmChapter;
 use crate::entities::glossary_entries as OrmGlossaryEntry;
+use crate::entities::novels as OrmNovel;
 use crate::entities::translation_jobs as OrmTranslationJob;
 use crate::modules::translation::llm_client::LlmClient;
 use crate::utils::uuid::new_glossary_entry_id;
@@ -29,6 +30,7 @@ use sea_orm::{
 
 pub use bootstrap_agent::{
     BootStrapAgent, BootstrapAnalysis, BootstrapState, ChapterSegment, CheckpointState,
+    SourceLanguage,
 };
 use tracing::debug;
 
@@ -379,6 +381,16 @@ pub(super) async fn persist_bootstrap_result(
         .exec(db)
         .await?;
 
+    // 把 source_language 写入 novels 表（translator 据此拼 source 特定规则段）
+    OrmNovel::Entity::update_many()
+        .col_expr(
+            OrmNovel::Column::SourceLanguage,
+            Expr::value(analysis.source_language.as_db_str()),
+        )
+        .filter(OrmNovel::Column::Id.eq(novel_id))
+        .exec(db)
+        .await?;
+
     // 2. 幂等清理：删除该 novel 下所有 bootstrap_agent 产出的旧 glossary，避免重跑翻倍
     OrmGlossaryEntry::Entity::delete_many()
         .filter(OrmGlossaryEntry::Column::ScopeType.eq(glossary_scope_type::NOVEL))
@@ -417,11 +429,12 @@ pub(super) async fn persist_bootstrap_result(
         let mut character_glossary = String::from("[已知角色信息]\n");
         for (idx, entry) in analysis.characters.iter().enumerate() {
             let mut entry_glossary = format!(
-                "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}",
+                "角色{}\n名字: {}\n角色画像: {}\n角色特点: {}\n语气: {}",
                 idx + 1,
                 entry.name,
                 entry.role,
-                entry.traits
+                entry.traits,
+                entry.voice
             );
             if !entry.aliases.is_empty() {
                 let aliases_str = entry.aliases.join(", ");
@@ -535,13 +548,14 @@ mod tests {
     /// 构造一份带 1 个角色的 BootstrapState。
     fn sample_analysis() -> BootstrapState {
         let mut state = BootstrapState::default();
-        state.source_language = "English".into();
+        state.source_language = crate::modules::translation::premium::bootstrap::bootstrap_agent::SourceLanguage::English;
         state.style_notes = "formal literary tone".into();
         state.characters.push(CharacterEntry {
             name: "Alice".into(),
             role: "protagonist".into(),
             traits: "brave and curious".into(),
             aliases: vec!["Al".into()],
+            voice: "confident and articulate".into(),
         });
         state
     }
@@ -641,7 +655,7 @@ mod tests {
     /// 构造带 2 条 terminology 的 analysis（独立于 sample_analysis，后者不含 terminology）。
     fn analysis_with_terminology() -> BootstrapState {
         let mut state = BootstrapState::default();
-        state.source_language = "Japanese".into();
+        state.source_language = crate::modules::translation::premium::bootstrap::bootstrap_agent::SourceLanguage::Japanese;
         state.style_notes = "轻松明快".into();
         state.terminology.push(TerminologyEntry {
             term: "タバスコ".into(),
@@ -716,5 +730,54 @@ mod tests {
             .find(|e| e.prompt_hint.as_deref().unwrap_or("").contains("文风翻译提示"))
             .expect("文风条目应存在");
         assert_eq!(style_entry.term_type, glossary_term_type::STYLE);
+    }
+
+    fn analysis_with_voice_and_lang() -> BootstrapState {
+        let mut state = BootstrapState::default();
+        state.source_language = super::bootstrap_agent::SourceLanguage::Japanese;
+        state.style_notes = "文风".into();
+        state.characters.push(super::bootstrap_agent::CharacterEntry {
+            name: "小佐内さん".into(),
+            role: "protagonist".into(),
+            traits: "女生".into(),
+            aliases: vec![],
+            voice: "语气活泼带撒娇".into(),
+        });
+        state
+    }
+
+    #[tokio::test]
+    async fn persist_writes_source_language_to_novel() {
+        let db = setup_test_db().await;
+        let novel_id = "n_lang";
+        let job_id = "j_lang";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+
+        persist_bootstrap_result(&db, job_id, &analysis_with_voice_and_lang(), novel_id)
+            .await
+            .expect("persist");
+
+        let novel = OrmNovel::Entity::find_by_id(novel_id).one(&db).await.unwrap().unwrap();
+        assert_eq!(novel.source_language.as_deref(), Some("Japanese"));
+    }
+
+    #[tokio::test]
+    async fn persist_character_glossary_contains_voice() {
+        let db = setup_test_db().await;
+        let novel_id = "n_voice";
+        let job_id = "j_voice";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+
+        persist_bootstrap_result(&db, job_id, &analysis_with_voice_and_lang(), novel_id)
+            .await
+            .expect("persist");
+
+        let char_entry = OrmGlossaryEntry::Entity::find()
+            .filter(OrmGlossaryEntry::Column::ScopeId.eq(novel_id))
+            .filter(OrmGlossaryEntry::Column::TermType.eq("person"))
+            .one(&db).await.unwrap().unwrap();
+        assert!(char_entry.prompt_hint.unwrap().contains("语气: 语气活泼带撒娇"));
     }
 }

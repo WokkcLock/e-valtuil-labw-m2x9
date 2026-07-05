@@ -38,6 +38,8 @@ pub enum QaIssueKind {
     UnbalancedQuote,
     /// 长度比例异常
     LengthRatio,
+    /// 译文残留人物原文 name（人物未译成中文）
+    CharacterNotTranslated,
 }
 
 impl QaReport {

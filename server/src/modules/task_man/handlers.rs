@@ -56,10 +56,10 @@ pub async fn start(
         .filter(J::Column::NovelId.eq(&body.novel_id))
         .filter(J::Column::JobKind.eq("premium"))
         .filter(J::Column::Status.is_in(vec![
-            premium_job_status::QUEUED.to_string(),
-            premium_job_status::RUNNING.to_string(),
-            premium_job_status::BOOTSRAP.to_string(),
-            premium_job_status::TRANSLATING.to_string(),
+            premium_job_status::QUEUED,
+            premium_job_status::RUNNING,
+            premium_job_status::BOOTSRAP,
+            premium_job_status::TRANSLATING,
         ]))
         .order_by_desc(J::Column::CreatedAt)
         .one(&state.db)

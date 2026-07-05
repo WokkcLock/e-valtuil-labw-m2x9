@@ -10,6 +10,36 @@ use crate::{
 
 const MAX_RETRIES: usize = 5;
 
+/// 源文本语言。用于 translator system prompt 按语言拼接规则段。
+/// `#[serde(other)]` 兜底未知字符串为 Other，兼容 LLM 偶发产出非枚举值。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq, Hash)]
+pub enum SourceLanguage {
+    Japanese,
+    English,
+    Chinese,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl SourceLanguage {
+    /// 序列化为字符串供落库（novels.source_language 列）。
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            SourceLanguage::Japanese => "Japanese",
+            SourceLanguage::English => "English",
+            SourceLanguage::Chinese => "Chinese",
+            SourceLanguage::Other => "Other",
+        }
+    }
+}
+
+impl std::fmt::Display for SourceLanguage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_db_str())
+    }
+}
+
 /// Phase 1（strict）用：任务 + 字段说明，不含 JSON Schema 文本、不含防御文案。
 /// strict 由 response_format 在解码层强制合规，无需 prompt 提示 schema/防御。
 fn build_system_prompt_strict(target_language: &str) -> String {
@@ -30,6 +60,9 @@ Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
 
 # Rules
 
+- source_language MUST be one of: Japanese, English, Chinese, Other.
+- For every character, provide voice: a brief description of that character's speech style / tone / register, written in target_language.
+- For every terminology entry's target_term: translate non-English proper nouns; KEEP English proper nouns as-is when there is no natural Chinese rendering (e.g. a magazine name like ORCA); ALWAYS translate character names into Chinese.
 - For every terminology entry, provide target_term: a translation of the term into target_language. Prefer official/common Chinese translations; otherwise transliterate or translate by meaning. Never leave the original form (e.g. katakana) as the target_term.
 - style_notes describes tone/register/narrative voice ONLY. It MUST NOT contain translation directives such as "keep original" or "preserve katakana".
 - Output the FULL updated JSON every time. Merge, do not diff.
@@ -81,6 +114,9 @@ fields to the top level.
 
 # Rules
 
+- source_language MUST be one of: Japanese, English, Chinese, Other.
+- For every character, provide voice: a brief description of that character's speech style / tone / register, written in target_language.
+- For every terminology entry's target_term: translate non-English proper nouns; KEEP English proper nouns as-is when there is no natural Chinese rendering (e.g. a magazine name like ORCA); ALWAYS translate character names into Chinese.
 - For every terminology entry, provide target_term: a translation of the term into target_language. Prefer official/common Chinese translations; otherwise transliterate or translate by meaning. Never leave the original form (e.g. katakana) as the target_term.
 - style_notes describes tone/register/narrative voice ONLY. It MUST NOT contain translation directives such as "keep original" or "preserve katakana".
 - Output the FULL updated JSON every time. Merge, do not diff.
@@ -140,6 +176,8 @@ pub struct CharacterEntry {
     /// Optional by default: Not all characters have aliases; treat as empty array when missing
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// 该角色的说话方式/语气/用词风格（target_lang 写）。translator 据此区分人物语气。
+    pub voice: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -164,8 +202,8 @@ pub struct TerminologyEntry {
 //`Default` 仅用于初始化 `CheckpointState`，不参与反序列化。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 pub struct BootstrapState {
-    /// Detected language of the source text. Use the English identifier (e.g. "Japanese", "Chinese", "English").
-    pub source_language: String,
+    /// Detected language of the source text.
+    pub source_language: SourceLanguage,
     /// Literary genre (e.g. fantasy, romance, thriller, sci-fi, literary fiction). Write in target_lang.
     pub genre: String,
     /// Dominant tone (e.g. serious, humorous, dark, whimsical). Write in target_lang.
@@ -191,7 +229,7 @@ pub struct BootstrapState {
 /// 最终对外暴露的 bootstrap 分析结果（BootstrapState 的关键子集）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapAnalysis {
-    pub source_language: String,
+    pub source_language: SourceLanguage,
     pub genre: String,
     pub tone: String,
     pub narration: String,
@@ -467,5 +505,57 @@ mod tests {
         let json = serde_json::to_string(&ck).unwrap();
         let back: CheckpointState = serde_json::from_str(&json).unwrap();
         assert!(back.bootstrap_completed);
+    }
+
+    // ========== Task 1 测试：SourceLanguage 枚举 ==========
+
+    #[test]
+    fn source_language_enum_parses_known() {
+        let j = r#""Japanese""#;
+        let l: SourceLanguage = serde_json::from_str(j).unwrap();
+        assert!(matches!(l, SourceLanguage::Japanese));
+    }
+
+    #[test]
+    fn source_language_enum_unknown_falls_back_to_other() {
+        // 未知语言字符串 → Other（#[serde(other)] 兜底，不报错）
+        let j = r#""French""#;
+        let l: SourceLanguage = serde_json::from_str(j).unwrap();
+        assert!(matches!(l, SourceLanguage::Other));
+    }
+
+    #[test]
+    fn bootstrap_state_source_language_backwards_compatible() {
+        // 旧 checkpoint 里 source_language 是 "Japanese" 字符串 → 反序列化为枚举 Japanese
+        let j = r#"{"source_language":"Japanese","genre":"g","tone":"t","narration":"n","characters":[],"terminology":[],"worldbuilding":"","style_notes":"","chapter_summary":"","open_questions":[],"motifs":[]}"#;
+        let s: BootstrapState = serde_json::from_str(j).unwrap();
+        assert!(matches!(s.source_language, SourceLanguage::Japanese));
+    }
+
+    // ========== Task 2 测试：CharacterEntry.voice 字段 ==========
+
+    #[test]
+    fn character_entry_requires_voice() {
+        // 缺 voice 必须反序列化失败（严格：保证 LLM 必产语气）
+        let j = r#"{"name":"小佐内さん","role":"protagonist","traits":"女生"}"#;
+        let res: Result<CharacterEntry, _> = serde_json::from_str(j);
+        assert!(res.is_err(), "缺 voice 必须反序列化失败");
+    }
+
+    #[test]
+    fn character_entry_parses_with_voice() {
+        let j = r#"{"name":"小佐内さん","role":"protagonist","traits":"女生","voice":"语气活泼带撒娇"}"#;
+        let e: CharacterEntry = serde_json::from_str(j).unwrap();
+        assert_eq!(e.voice, "语气活泼带撒娇");
+    }
+
+    // ========== Task 3 测试：bootstrap system prompt 加规则 ==========
+
+    #[test]
+    fn strict_prompt_guides_source_language_voice_and_proper_nouns() {
+        let p = build_system_prompt_strict("Chinese");
+        assert!(p.contains("source_language"), "应指示产 source_language: {p}");
+        assert!(p.contains("voice"), "应指示产 voice: {p}");
+        assert!(p.contains("target_term") && p.contains("English"), "专名策略应提到 English: {p}");
     }
 }

@@ -30,17 +30,55 @@ use crate::modules::translation::premium::types::{
     QaIssue, QaIssueKind, QaReport, Segment, TranslationOutput,
 };
 
-/// 构造 translator 的 system prompt。抽成自由函数便于对 prompt 文本做断言。
-fn translator_system_prompt(target_lang: &str, book_prefix: &str, chapter_prefix: &str) -> String {
+use crate::modules::translation::premium::bootstrap::SourceLanguage;
+
+/// 判断人物原文 name 是否需要 QA「未译」检查（CharacterNotTranslated）。
+///
+/// 日文人物名分两类，contains(原文) 检查的命运完全不同：
+/// - 假名/带敬语名（如「小佐内さん」「小鳩くん」）：中文译文会译出（さん→同学），
+///   译文不该再含原文 さん → contains 检查有意义 → **需检查**。
+/// - 纯 CJK 汉字名（如「古城春臣」「田坂瑠璃子」「佐伯」）：中文译文原样保留同样汉字
+///   （汉字中文可直接读，不需翻译），contains(原文) 在正确译文里必然命中 → 无法区分
+///   「译对了」和「没译」→ **必须跳过，否则误报**。
+///
+/// 判据：name 含片假名/平假名/拉丁字母 → 可能需翻译 → 检查；纯 CJK 汉字 → 跳过。
+fn character_name_needs_check(name: &str) -> bool {
+    name.chars().any(|c| matches!(c,
+        '\u{3040}'..='\u{309F}' |  // 平假名（さん/くん/ちゃん 等敬语）
+        '\u{30A0}'..='\u{30FF}' |  // 片假名（外来语人名）
+        'a'..='z' | 'A'..='Z'      // 拉丁字母
+    ))
+}
+
+/// 按 source_language 取源语言特定规则段（编译期 map，match 实现）。
+fn source_specific_rules(lang: SourceLanguage) -> &'static str {
+    use crate::modules::translation::premium::bootstrap::SourceLanguage;
+    match lang {
+        SourceLanguage::Japanese => "日语敬称必须译成中文，严禁罗马音保留：さん→同学/小姐、くん→同学、ちゃん→小、先生→老师、様→大人。",
+        SourceLanguage::English | SourceLanguage::Chinese | SourceLanguage::Other => "",
+    }
+}
+
+/// 构造 translator 的 system prompt（language-aware：common 规则 + source 特定规则）。抽成自由函数便于对 prompt 文本做断言。
+fn translator_system_prompt(
+    target_lang: &str,
+    source_lang: SourceLanguage,
+    book_prefix: &str,
+    chapter_prefix: &str,
+) -> String {
+    let common = concat!(
+        "Rules:\n",
+        "- 对话统一用「」。\n",
+        "- 专名策略：英文专有名词可保留原文；非英文专名必译；无明显中文译名时用英文；人物名必须译成中文。\n",
+        "- Glossary 中的术语必须使用 target_term；角色对话语气参考已知角色信息中的 voice。\n",
+        "- Output ONLY a JSON object: {\"sections\":[{\"id\":...,\"translation\":...}]} matching input section ids.",
+    );
+    let specific = source_specific_rules(source_lang);
     format!(
         "You are a literary translator. Target language: {target_lang}.\n\
-         Translate each section, keeping the section ids and order. Output per-section JSON.\n\n\
-         {book_prefix}\n\n\
-         The Glossary above maps source terms to their required translations. \
-         You MUST use the target_term for every glossary entry that appears in the source. \
-         Do NOT retain the original form (e.g. katakana) when a glossary translation exists.\n\n\
-         Chapter summary: {chapter_prefix}\n\n\
-         Output ONLY a JSON object: {{\"sections\":[{{\"id\":...,\"translation\":...}}]}} matching input section ids."
+         Translate each section, keeping the section ids and order.\n\n\
+         {common}\n\nSource-specific:\n{specific}\n\n\
+         {book_prefix}\n\nChapter summary: {chapter_prefix}"
     )
 }
 
@@ -68,11 +106,12 @@ impl TranslatorAgent {
         segment: &Segment,
         book_prefix: &str,
         chapter_prefix: &str,
+        source_lang: SourceLanguage,
         left_context: Option<&str>,
         qa_feedback: Option<&str>,
     ) -> anyhow::Result<TranslationOutput> {
         let target_lang = &self.config.translation_target_language;
-        let system = translator_system_prompt(target_lang, book_prefix, chapter_prefix);
+        let system = translator_system_prompt(target_lang, source_lang, book_prefix, chapter_prefix);
         let mut user = format!("{}\n", segment.original_text_marked());
         if let Some(lc) = left_context {
             user.push_str(&format!("\nPrevious section's translation (for continuity):\n{}\n", lc));
@@ -186,6 +225,7 @@ impl QaAgent {
         segment: &Segment,
         output: &TranslationOutput,
         glossary_source_terms: &[String],
+        character_names: &[String],
     ) -> QaReport {
         let mut issues = Vec::new();
 
@@ -242,6 +282,38 @@ impl QaAgent {
             }
         }
 
+        // 4. 人物未译：译文残留 character 原文 name
+        if !character_names.is_empty() {
+            // (name, 命中的 section_ids)；附 section_id 便于 repair 定位
+            let mut retained: Vec<(String, Vec<String>)> = Vec::new();
+            for name in character_names {
+                // 长度 < 2 跳过：避免单字符 name 误匹配正常译文
+                if name.chars().count() < 2 {
+                    continue;
+                }
+                // 纯 CJK 汉字名（古城春臣等）跳过：中文译文原样保留同样汉字，
+                // contains 必然命中正确译文，无法区分译对/没译 → 会误报
+                if !character_name_needs_check(name) {
+                    continue;
+                }
+                let hits: Vec<String> = output
+                    .sections
+                    .iter()
+                    .filter(|s| s.translation.contains(name.as_str()))
+                    .map(|s| s.id.clone())
+                    .collect();
+                if !hits.is_empty() {
+                    retained.push((name.clone(), hits));
+                }
+            }
+            if !retained.is_empty() {
+                issues.push(QaIssue {
+                    kind: QaIssueKind::CharacterNotTranslated,
+                    detail: format!("译文残留人物原文（name, section_ids）：{:?}", retained),
+                });
+            }
+        }
+
         if issues.is_empty() {
             QaReport::pass()
         } else {
@@ -266,12 +338,13 @@ impl RepairAgent {
         segment: &Segment,
         book_prefix: &str,
         chapter_prefix: &str,
+        source_lang: SourceLanguage,
         left_context: Option<&str>,
         qa_report: &QaReport,
     ) -> anyhow::Result<TranslationOutput> {
         let feedback = qa_report.to_feedback();
         self.translator
-            .translate(segment, book_prefix, chapter_prefix, left_context, Some(&feedback))
+            .translate(segment, book_prefix, chapter_prefix, source_lang, left_context, Some(&feedback))
             .await
     }
 }
@@ -333,7 +406,7 @@ mod tests {
                 TranslatedSection { id: "s1".into(), translation: "译文1".into() },
             ],
         };
-        let report = QaAgent.check(&seg, &out, &[]);
+        let report = QaAgent.check(&seg, &out, &[], &[]);
         assert!(report.passed);
     }
 
@@ -345,7 +418,7 @@ mod tests {
                 TranslatedSection { id: "s0".into(), translation: "译文0".into() },
             ],
         };
-        let report = QaAgent.check(&seg, &out, &[]);
+        let report = QaAgent.check(&seg, &out, &[], &[]);
         assert!(!report.passed);
         assert!(report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::IdMismatch)));
     }
@@ -359,7 +432,7 @@ mod tests {
                 TranslatedSection { id: "s9".into(), translation: "extra".into() },
             ],
         };
-        let report = QaAgent.check(&seg, &out, &[]);
+        let report = QaAgent.check(&seg, &out, &[], &[]);
         assert!(!report.passed);
     }
 
@@ -369,7 +442,7 @@ mod tests {
         let out = TranslationOutput {
             sections: vec![TranslatedSection { id: "s0".into(), translation: "x".into() }], // 1 字符，比例 <0.3
         };
-        let report = QaAgent.check(&seg, &out, &[]);
+        let report = QaAgent.check(&seg, &out, &[], &[]);
         assert!(!report.passed);
     }
 
@@ -383,7 +456,7 @@ mod tests {
                 TranslatedSection { id: "so".into(), translation: "译文错位".into() }, // so≠s1
             ],
         };
-        let report = QaAgent.check(&seg, &out, &[]);
+        let report = QaAgent.check(&seg, &out, &[], &[]);
         assert!(!report.passed);
         let id_issue = report.issues.iter().find(|i| matches!(i.kind, QaIssueKind::IdMismatch));
         assert!(id_issue.is_some(), "应有 IdMismatch issue");
@@ -401,7 +474,7 @@ mod tests {
         let out = TranslationOutput {
             sections: vec![TranslatedSection { id: "s0".into(), translation: "很长很长的译文内容".into() }], // 9 字符，ratio=9.0
         };
-        let report = QaAgent.check(&seg, &out, &[]);
+        let report = QaAgent.check(&seg, &out, &[], &[]);
         assert!(!report.passed);
         assert!(report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::LengthRatio)));
     }
@@ -415,17 +488,22 @@ mod tests {
         let out = TranslationOutput {
             sections: vec![TranslatedSection { id: "s0".into(), translation: "译文五个字哦".into() }], // 6 字符，ratio=1.2
         };
-        let report = QaAgent.check(&seg, &out, &[]);
+        let report = QaAgent.check(&seg, &out, &[], &[]);
         assert!(report.passed, "ratio=1.2 应在正常区间，但 issues={:?}", report.issues);
     }
 
     #[test]
     fn translator_system_prompt_requires_glossary_target_term() {
-        // 直接断言抽出的 translator_system_prompt 输出含强制译名指令
-        let s = translator_system_prompt("Chinese", "Glossary:\nタバスコ → 塔巴斯科", "summary");
+        // 直接断言抽出的 translator_system_prompt 输出含强制译名指令（新 common 文本）
+        let s = translator_system_prompt(
+            "Chinese",
+            crate::modules::translation::premium::bootstrap::SourceLanguage::Other,
+            "Glossary:\nタバスコ → 塔巴斯科",
+            "summary",
+        );
         assert!(
-            s.contains("MUST use the target_term for every glossary entry"),
-            "prompt 应强制使用 glossary target_term: {s}"
+            s.contains("人物名必须译成中文"),
+            "prompt common 段应含人物名必须译成中文: {s}"
         );
     }
 
@@ -438,7 +516,7 @@ mod tests {
                 translation: "我用了タバスコ辣椒酱".into(), // 残留原文 term
             }],
         };
-        let report = QaAgent.check(&seg, &out, &["タバスコ".into()]);
+        let report = QaAgent.check(&seg, &out, &["タバスコ".into()], &[]);
         assert!(!report.passed);
         assert!(
             report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::TermMissing)),
@@ -455,7 +533,7 @@ mod tests {
                 translation: "我用了塔巴斯科辣椒酱".into(), // 用译名，无残留
             }],
         };
-        let report = QaAgent.check(&seg, &out, &["タバスコ".into()]);
+        let report = QaAgent.check(&seg, &out, &["タバスコ".into()], &[]);
         assert!(report.passed, "用译名不应触发 TermMissing: {:?}", report.issues);
     }
 
@@ -468,7 +546,7 @@ mod tests {
                 translation: "任意译文".into(),
             }],
         };
-        let report = QaAgent.check(&seg, &out, &[]); // 空 glossary
+        let report = QaAgent.check(&seg, &out, &[], &[]); // 空 glossary
         assert!(report.passed);
     }
 
@@ -482,7 +560,84 @@ mod tests {
                 translation: "正常译文".into(),
             }],
         };
-        let report = QaAgent.check(&seg, &out, &["ア".into()]);
+        let report = QaAgent.check(&seg, &out, &["ア".into()], &[]);
         assert!(report.passed, "单字符 term 应跳过不误报: {:?}", report.issues);
+    }
+
+    #[test]
+    fn source_specific_rules_japanese_has_honorifics() {
+        use crate::modules::translation::premium::bootstrap::SourceLanguage;
+        let r = super::source_specific_rules(SourceLanguage::Japanese);
+        assert!(r.contains("さん") && r.contains("同学"), "日文段应有敬称规则: {r}");
+    }
+
+    #[test]
+    fn translator_system_prompt_is_language_aware() {
+        use crate::modules::translation::premium::bootstrap::SourceLanguage;
+        let p = super::translator_system_prompt(
+            "Chinese",
+            SourceLanguage::Japanese,
+            "Glossary:\nタバスコ → 塔巴斯科",
+            "summary",
+        );
+        // common 段（跨源语言）
+        assert!(p.contains("「」"), "common 应含对话符号: {p}");
+        assert!(p.contains("人物名必须译成中文"));
+        // source 特定段（日文）
+        assert!(p.contains("さん→同学"));
+    }
+
+    #[test]
+    fn translator_system_prompt_english_has_no_honorifics() {
+        use crate::modules::translation::premium::bootstrap::SourceLanguage;
+        let p = super::translator_system_prompt(
+            "Chinese", SourceLanguage::English, "Glossary:", "summary",
+        );
+        assert!(!p.contains("さん→同学"), "英文段不应含日文敬称: {p}");
+    }
+
+    #[test]
+    fn qa_fails_when_translation_retains_character_name() {
+        let seg = seg_with(&["s0"]);
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection {
+                id: "s0".into(),
+                translation: "小佐内さん忽然说话".into(),  // 残留人物原文 name
+            }],
+        };
+        let report = QaAgent.check(&seg, &out, &[], &["小佐内さん".into()]);
+        assert!(!report.passed);
+        assert!(report.issues.iter().any(|i| matches!(i.kind, QaIssueKind::CharacterNotTranslated)));
+    }
+
+    #[test]
+    fn qa_passes_when_character_translated() {
+        let seg = seg_with(&["s0"]);
+        let out = TranslationOutput {
+            sections: vec![TranslatedSection {
+                id: "s0".into(),
+                translation: "小佐内同学忽然说话".into(),  // 译成中文
+            }],
+        };
+        let report = QaAgent.check(&seg, &out, &[], &["小佐内さん".into()]);
+        assert!(report.passed, "译成中文不应触发: {:?}", report.issues);
+    }
+
+    #[test]
+    fn character_name_needs_check_for_kana_or_latin() {
+        use super::character_name_needs_check;
+        // 含假名/拉丁的 name 需检查（可能要翻译敬称/外来语）
+        assert!(character_name_needs_check("小佐内さん"), "含平假名さん→检查");
+        assert!(character_name_needs_check("小鳩くん"), "含平假名くん→检查");
+        assert!(character_name_needs_check("ORCA"), "拉丁→检查");
+    }
+
+    #[test]
+    fn character_name_needs_check_skips_pure_cjk_han() {
+        use super::character_name_needs_check;
+        // 纯 CJK 汉字名：中文译文原样保留同样汉字，contains 必命中正确译文 → 跳过防误报
+        assert!(!character_name_needs_check("古城春臣"));
+        assert!(!character_name_needs_check("田坂瑠璃子"));
+        assert!(!character_name_needs_check("佐伯"));
     }
 }
