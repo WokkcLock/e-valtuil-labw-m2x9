@@ -1,0 +1,16 @@
+# 《小市民》实时评测：默认只跑第 0 章（巴黎马卡龙之谜）快速迭代 Prompt
+case = "shoshimin"
+tag = "shoshimin-v1"
+pipeline = "premium_v1"
+mode = "live"
+chapters = [0]
+
+# 可选：为本套组指定不同的模型/温度配置文件
+# backend_config = "../../backend-config.toml"
+
+# 可选：复用已有种子库（先用 mode = "bootstrap_only" 跑一次，之后开下面两行即可跳过 Bootstrap 反复重翻第 0 章）
+# reuse_db = "runs/shoshimin-boot-xxxx/bench.db"
+# reset_target_chapters = true
+
+# 可选：与历史基线目录做四栏 A/B 对比
+# compare = "runs/shoshimin-baseline-xxxx"

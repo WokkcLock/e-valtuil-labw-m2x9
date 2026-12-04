@@ -160,12 +160,28 @@ impl Orchestrator {
         novel_id: &str,
         cancel: CancellationToken,
     ) -> AppResult<()> {
+        self.resume_selected_chapters(novel_id, None, cancel).await
+    }
+
+    /// 逐章翻译循环（支持 `target_chapters` 切片过滤，供 `bench` 只翻指定章节）。
+    pub async fn resume_selected_chapters(
+        &self,
+        novel_id: &str,
+        target_chapters: Option<&[usize]>,
+        cancel: CancellationToken,
+    ) -> AppResult<()> {
         let chapters = self.load_chapters_in_order(novel_id).await?;
         for chapter in chapters {
             // 章间检查点：已取消则提前退出
             if cancel.is_cancelled() {
                 tracing::info!("resume_chapter_loop cancelled, exit");
                 return Ok(());
+            }
+            if let Some(allowed) = target_chapters {
+                let idx = chapter.chapter_idx as usize;
+                if !allowed.contains(&idx) {
+                    continue;
+                }
             }
             // 跳过已完成章（断点续跑关键）
             if chapter.translation_status == chapter_status::TRANSLATED {

@@ -1,0 +1,11 @@
+# 《秒杀外挂 12》实时评测：异世界高密度专名与多角色泛化测试
+case = "instant-death"
+tag = "instant-death-v1"
+pipeline = "premium_v1"
+mode = "live"
+chapters = [0, 1]
+
+# backend_config = "../../backend-config.toml"
+# reuse_db = "runs/instant-death-boot-xxxx/bench.db"
+# reset_target_chapters = true
+# compare = "runs/instant-death-v1-xxxx"

@@ -1,0 +1,16 @@
+# elab 翻译评测总控配置
+# 运行命令永远只需要一句：
+#   cd server && cargo run -p bench
+#
+# 在 `profiles` 里勾选要跑的子配置文件（支持一次跑多个，按顺序执行；注释掉某行即可跳过）。
+
+log_level = "bench=info,translate=info,common=warn"
+
+# [可选] 全局默认后端 LLM 配置（单个 profile 也可各自覆盖以对比不同模型/参数）
+# backend_config = "../../backend-config.toml"
+
+profiles = [
+    "profiles/shoshimin-baseline.toml",
+    # "profiles/shoshimin-live.toml",
+    # "profiles/instant-death-live.toml",
+]

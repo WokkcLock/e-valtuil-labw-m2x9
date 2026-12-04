@@ -1,0 +1,7 @@
+# 零 Token 导出：把现有 runtime-data/app.db 中的《小市民》译文与人工参照对齐，生成基线报告
+case = "shoshimin"
+tag = "baseline"
+pipeline = "premium_v1"
+mode = "from_db"
+chapters = []
+from_db = "../../../runtime-data/app.db"

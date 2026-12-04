@@ -33,6 +33,7 @@ pub struct BenchRunReport {
     pub case_name: String,
     pub case_title: String,
     pub tag: String,
+    pub pipeline: String,
     pub generated_at: String,
     pub mode: String,
     pub model: String,
@@ -218,7 +219,7 @@ fn render_html(report: &BenchRunReport) -> Result<String> {
           <div class="row">
             <div>
               <h1>${{esc(DATA.case_title)}} <span style="font-weight:400;color:var(--accent)">[${{esc(DATA.tag)}}]</span></h1>
-              <div class="meta">case=${{esc(DATA.case_name)}} · mode=${{esc(DATA.mode)}} · model=${{esc(DATA.model)}} · lang=${{esc(DATA.source_language || "unknown")}} · elapsed=${{DATA.elapsed_secs.toFixed(1)}}s · ${{esc(DATA.generated_at)}}</div>
+              <div class="meta">case=${{esc(DATA.case_name)}} · pipeline=${{esc(DATA.pipeline)}} · mode=${{esc(DATA.mode)}} · model=${{esc(DATA.model)}} · lang=${{esc(DATA.source_language || "unknown")}} · elapsed=${{DATA.elapsed_secs.toFixed(1)}}s · ${{esc(DATA.generated_at)}}</div>
             </div>
             <div class="controls">
               <button id="btn-theme">切换亮/暗</button>

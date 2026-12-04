@@ -7,13 +7,16 @@ pub mod types;
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use common::config::Config;
 use common::constants::{chapter_section_status, chapter_status, premium_job_status};
 use common::error::AppResult;
 use crate::llm_client::LlmClient;
+use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
 use crate::premium::bootstrap::BootStrapNode;
 use crate::premium::orchestrator::Orchestrator;
 
@@ -28,7 +31,78 @@ impl Default for ResumeOptions {
     }
 }
 
-/// 精翻 pipeline 入口
+/// 现行精翻流水线的统一契约实现（注册名 `"premium_v1"`）。
+///
+/// 流程：全书抽样预分析（Bootstrap）→ 逐章按 8k 分段翻译 → 机械 QA + 最多 2 轮 Repair → 章末拼接。
+pub struct PremiumV1Pipeline;
+
+#[async_trait]
+impl TranslationPipeline for PremiumV1Pipeline {
+    fn name(&self) -> &'static str {
+        "premium_v1"
+    }
+
+    fn description(&self) -> &'static str {
+        "现行精翻流水线：全书抽样 Bootstrap + 逐章分段翻译 + 规则 QA/Repair"
+    }
+
+    async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()> {
+        let span = tracing::info_span!(
+            "task",
+            task_id = %ctx.job_id,
+            pipeline = self.name()
+        );
+        async move {
+            // 1. failed 策略
+            if ctx.options.retry_failed {
+                reset_failed_sections(&ctx.db, &ctx.novel_id).await?;
+            }
+
+            // 2. bootstrap：总调 do_bootstrap，按 checkpoint.bootstrap_completed 幂等跳过已完成
+            let node = BootStrapNode::new(
+                ctx.db.clone(),
+                Arc::clone(&ctx.llm_client),
+                Arc::clone(&ctx.config),
+            );
+            let job = node.get_or_create_job(&ctx.novel_id).await?;
+            node.do_bootstrap(&job, &ctx.novel_id, ctx.cancel.clone())
+                .await?;
+
+            if ctx.options.bootstrap_only {
+                tracing::info!("premium_v1: bootstrap_only requested, stopping after bootstrap");
+                return Ok(());
+            }
+
+            if ctx.cancel.is_cancelled() {
+                tracing::info!("premium_v1: cancelled after bootstrap, exit");
+                return Ok(());
+            }
+
+            // 3. 翻译续跑（支持 target_chapters 切片过滤）
+            let orch = Orchestrator::new(
+                ctx.db.clone(),
+                Arc::clone(&ctx.llm_client),
+                Arc::clone(&ctx.config),
+            );
+            orch.resume_selected_chapters(
+                &ctx.novel_id,
+                ctx.options.target_chapters.as_deref(),
+                ctx.cancel.clone(),
+            )
+            .await?;
+
+            // 4. 全部章节 settled（无 no_translate/translating）时标 job 为 done
+            if all_chapters_settled(&ctx.db, &ctx.novel_id).await? {
+                mark_job_done(&ctx.db, &ctx.novel_id).await?;
+            }
+            Ok(())
+        }
+        .instrument(span)
+        .await
+    }
+}
+
+/// 精翻 pipeline 入口（面向 `worker.rs` 的有状态轻量封装，内部直接委托给 [`PremiumV1Pipeline`]）。
 pub struct PremiumPipeline {
     db: DatabaseConnection,
     llm_client: Arc<LlmClient>,
@@ -40,14 +114,7 @@ impl PremiumPipeline {
         PremiumPipeline { db, config, llm_client }
     }
 
-    /// 统一入口：根据当前进度决定走 bootstrap 还是直接续跑翻译。
-    /// - retry_failed=true 时先把 failed section 重置为 no_translate
-    /// - job 不存在或仍在 bootstrap 阶段时补做 bootstrap
-    /// - 调用 Orchestrator::resume_chapter_loop 续跑（幂等：跳过已 translated）
-    /// - 全部章节 settled 时标 job 为 done
-    ///
-    /// `cancel`：外部传入的取消令牌；用户 cancel 时本方法与下游循环会在检查点提前退出。
-    /// `job_id`：用作 tracing span 的 task_id，便于日志按任务维度过滤。
+    /// 统一入口：委托给 [`PremiumV1Pipeline`] 执行全书断点续跑。
     pub async fn resume(
         &self,
         novel_id: &str,
@@ -55,43 +122,21 @@ impl PremiumPipeline {
         cancel: CancellationToken,
         job_id: &str,
     ) -> AppResult<()> {
-        // 建立 task_id span，下游所有日志自动带上 task_id 字段
-        let span = tracing::info_span!("task", task_id = %job_id);
-        let _enter = span.enter();
-
-        // 1. failed 策略
-        if options.retry_failed {
-            reset_failed_sections(&self.db, novel_id).await?;
-        }
-        // 2. bootstrap：总调 do_bootstrap，它按 checkpoint 决定从头 / 续跑 / 跳过已完成。
-        //    不再用 job_status 判——worker claim 后 status=running 不经过 BOOTSRAP，旧逻辑会
-        //    跳过 bootstrap（bug）；改由 checkpoint.bootstrap_completed 判，recover 不重置 checkpoint。
-        let node = BootStrapNode::new(
-            self.db.clone(),
-            Arc::clone(&self.llm_client),
-            Arc::clone(&self.config),
-        );
-        let job = node.get_or_create_job(novel_id).await?;
-        node.do_bootstrap(&job, novel_id, cancel.clone()).await?;
-
-        // 检查点：bootstrap 后若已取消，直接返回（不进入翻译循环）
-        if cancel.is_cancelled() {
-            tracing::info!("resume cancelled after bootstrap, exit");
-            return Ok(());
-        }
-
-        // 3. 翻译续跑（幂等：跳过已 translated，处理未完成 / failed-reset）
-        let orch = Orchestrator::new(
-            self.db.clone(),
-            Arc::clone(&self.llm_client),
-            Arc::clone(&self.config),
-        );
-        orch.resume_chapter_loop(novel_id, cancel.clone()).await?;
-        // 4. 全部章节 settled（无 no_translate/translating）时标 done
-        if all_chapters_settled(&self.db, novel_id).await? {
-            mark_job_done(&self.db, novel_id).await?;
-        }
-        Ok(())
+        let ctx = PipelineRunContext {
+            db: self.db.clone(),
+            config: Arc::clone(&self.config),
+            llm_client: Arc::clone(&self.llm_client),
+            novel_id: novel_id.to_string(),
+            job_id: job_id.to_string(),
+            options: PipelineRunOptions {
+                retry_failed: options.retry_failed,
+                target_chapters: None,
+                bootstrap_only: false,
+                params: serde_json::Value::Object(Default::default()),
+            },
+            cancel,
+        };
+        PremiumV1Pipeline.run(&ctx).await
     }
 }
 
