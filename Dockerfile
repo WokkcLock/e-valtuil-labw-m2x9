@@ -14,19 +14,15 @@ registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"\n\
 [registries.mirror]\n\
 index = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"\n' > $CARGO_HOME/config.toml
 
-WORKDIR /app
+WORKDIR /app/server
 
-# Cache dependencies
-COPY Cargo.toml Cargo.lock ./
-COPY server/Cargo.toml server/Cargo.toml
-COPY server/migrations server/migrations
-RUN mkdir -p server/src && echo "fn main(){}" > server/src/main.rs \
-    && cargo build --release -p elab-server && rm -rf server/src
+# Copy workspace manifests & migrations
+COPY server/Cargo.toml server/Cargo.lock ./
+COPY server/migrations ./migrations
+COPY server/crates ./crates
 
-# Build actual binary
-COPY server/src server/src
-COPY server/migrations server/migrations
-RUN touch server/src/main.rs && cargo build --release -p elab-server
+# Build app binary
+RUN cargo build --release -p app
 
 # ---- Stage 2: Build frontend ----
 FROM ${NODE_IMAGE} AS frontend-builder
@@ -60,7 +56,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=backend-builder /app/target/release/elab-server .
+COPY --from=backend-builder /app/server/target/release/app .
 COPY --from=frontend-builder /app/web/dist ./web/dist
 COPY server/backend-config.toml ./backend-config.toml
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -75,4 +71,4 @@ EXPOSE 8080
 VOLUME ["/app/data"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-CMD ["./elab-server"]
+CMD ["./app"]

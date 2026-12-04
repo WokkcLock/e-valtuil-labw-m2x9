@@ -16,7 +16,7 @@ bootstrap_default_user() {
 
   echo "Bootstrapping default user: $email"
   set +e
-  output="$(./elab-server admin user create --email "$email" --password "$password" 2>&1)"
+  output="$(./app admin user create --email "$email" --password "$password" 2>&1)"
   status=$?
   set -e
 
@@ -35,7 +35,7 @@ bootstrap_default_user() {
   return $status
 }
 
-if [ "${1:-}" = "./elab-server" ] || [ "${1:-}" = "elab-server" ]; then
+if [ "${1:-}" = "./app" ] || [ "${1:-}" = "app" ]; then
   bootstrap_default_user
 fi
 

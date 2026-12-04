@@ -7,7 +7,7 @@ Type=simple
 User=novel
 Group=novel
 WorkingDirectory=/opt/novel/app
-ExecStart=/opt/novel/app/elab-server
+ExecStart=/opt/novel/app/app
 Restart=on-failure
 RestartSec=5
 Environment=BACKEND_CONFIG_PATH=/opt/novel/app/backend-config.toml

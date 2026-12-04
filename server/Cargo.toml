@@ -1,9 +1,24 @@
-[package]
-name = "elab-server"
+[workspace]
+resolver = "3"
+members = [
+    "crates/common",
+    "crates/translate",
+    "crates/api",
+    "crates/app",
+    "crates/bench",
+]
+default-members = ["crates/app"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+# Internal workspace crates
+common = { path = "crates/common" }
+translate = { path = "crates/translate" }
+api = { path = "crates/api" }
+
 # Web framework
 axum = { version = "0.8", features = ["macros", "multipart"] }
 tokio = { version = "1", features = ["full"] }
@@ -32,7 +47,6 @@ uuid = { version = "1", features = ["v7", "serde"] }
 tracing = { version = "0.1", features = ["max_level_trace"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono", "json"] }
 tracing-appender = "0.2"
-time = { version = "0.3", features = ["local-offset"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
 hex = "0.4"
@@ -43,32 +57,24 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 epub = "2"
 zip = { version = "3", default-features = false }
 html2text = "0.14"
-scraper = "0.22"
 
-# HTTP client (for translation API)
+# HTTP client
 reqwest = { version = "0.12", features = ["json", "stream"] }
 async-trait = "0.1"
 
-# Caching
-moka = { version = "0.12", features = ["future"] }
-
-# Graceful shutdown
+# Shutdown
 tokio-util = "0.7"
 
-# Email (for verification codes)
+# Email
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 
-# async-stream
+# Async stream & JSON Schema
 async-stream = "0.3.6"
-
-# JSON Schema generation
 schemars = "1.2"
 
-# OpenAPI 文档生成 + Scalar UI（utoipa 5.x 兼容 axum 0.8）
+# OpenAPI
 utoipa = { version = "5", features = ["axum_extras", "chrono"] }
 utoipa-scalar = { version = "0.3", features = ["axum"] }
 
-
-[dev-dependencies]
+# Testing
 axum-test = "20"
-# pprof = { version = "0.15", features = ["flamegraph"] }  # 暂时移除：perf 采样在 release 下崩溃，后续性能阶段再恢复

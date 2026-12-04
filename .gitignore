@@ -14,3 +14,7 @@ server/dev.sh
 tmp-dir/
 .superpowers/
 server/logs/
+server/crates/bench/datasets/*
+!server/crates/bench/datasets/.gitkeep
+server/crates/bench/runs/*
+!server/crates/bench/runs/.gitkeep

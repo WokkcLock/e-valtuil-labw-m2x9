@@ -1,0 +1,8 @@
+name = "shoshimin"
+title = "小市民系列 05：巴黎马卡龙之谜（米泽穗信）"
+description = "日式日常推理文艺轻小说；重点考察人物礼貌口吻与语气区分、法式甜品专名策略、敬称翻译与省略主语还原。"
+source_epub = "datasets/shoshimin-src.epub"
+reference_epub = "datasets/shoshimin-ref.epub"
+reference_chapter_offset = 2
+default_chapters = [0]
+style_tags = ["日系日常推理", "文艺克制", "强人物口吻"]
