@@ -17,8 +17,8 @@ use common::constants::{chapter_section_status, chapter_status, premium_job_stat
 use common::error::AppResult;
 use crate::llm_client::LlmClient;
 use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
-use crate::premium::bootstrap::BootStrapNode;
-use crate::premium::orchestrator::Orchestrator;
+use crate::pipelines::bootstrap_qa::bootstrap::BootStrapNode;
+use crate::pipelines::bootstrap_qa::orchestrator::Orchestrator;
 
 /// 断点续跑选项
 pub struct ResumeOptions {
@@ -31,15 +31,15 @@ impl Default for ResumeOptions {
     }
 }
 
-/// 现行精翻流水线的统一契约实现（注册名 `"premium_v1"`）。
+/// 现行精翻流水线的统一契约实现（注册名 `"bootstrap_qa"`）。
 ///
 /// 流程：全书抽样预分析（Bootstrap）→ 逐章按 8k 分段翻译 → 机械 QA + 最多 2 轮 Repair → 章末拼接。
-pub struct PremiumV1Pipeline;
+pub struct BootstrapQaPipeline;
 
 #[async_trait]
-impl TranslationPipeline for PremiumV1Pipeline {
+impl TranslationPipeline for BootstrapQaPipeline {
     fn name(&self) -> &'static str {
-        "premium_v1"
+        "bootstrap_qa"
     }
 
     fn description(&self) -> &'static str {
@@ -69,12 +69,12 @@ impl TranslationPipeline for PremiumV1Pipeline {
                 .await?;
 
             if ctx.options.bootstrap_only {
-                tracing::info!("premium_v1: bootstrap_only requested, stopping after bootstrap");
+                tracing::info!("bootstrap_qa: bootstrap_only requested, stopping after bootstrap");
                 return Ok(());
             }
 
             if ctx.cancel.is_cancelled() {
-                tracing::info!("premium_v1: cancelled after bootstrap, exit");
+                tracing::info!("bootstrap_qa: cancelled after bootstrap, exit");
                 return Ok(());
             }
 
@@ -102,7 +102,7 @@ impl TranslationPipeline for PremiumV1Pipeline {
     }
 }
 
-/// 精翻 pipeline 入口（面向 `worker.rs` 的有状态轻量封装，内部直接委托给 [`PremiumV1Pipeline`]）。
+/// 精翻 pipeline 入口（面向 `worker.rs` 的有状态轻量封装，内部直接委托给 [`BootstrapQaPipeline`]）。
 pub struct PremiumPipeline {
     db: DatabaseConnection,
     llm_client: Arc<LlmClient>,
@@ -114,7 +114,7 @@ impl PremiumPipeline {
         PremiumPipeline { db, config, llm_client }
     }
 
-    /// 统一入口：委托给 [`PremiumV1Pipeline`] 执行全书断点续跑。
+    /// 统一入口：委托给 [`BootstrapQaPipeline`] 执行全书断点续跑。
     pub async fn resume(
         &self,
         novel_id: &str,
@@ -136,7 +136,7 @@ impl PremiumPipeline {
             },
             cancel,
         };
-        PremiumV1Pipeline.run(&ctx).await
+        BootstrapQaPipeline.run(&ctx).await
     }
 }
 

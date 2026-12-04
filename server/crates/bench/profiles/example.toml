@@ -4,58 +4,50 @@
 # 说明：
 #   1. 所有相对路径统一以 `server/crates/bench/` 目录为基准，也可直接写绝对路径。
 #   2. 本文件作为完整字段参考，未启用项保留注释即可使用默认值。
+#   3. 注意 TOML 语法：[pipeline_params] 表头必须放在文件最底部，避免把后面的字段归入该表。
 # ==============================================================================
 
 # [必填] 关联的小说案例名，对应 `cases/<case>.toml` 中的 `name`
 # 当前内置：
-#   - "shoshimin"      （《小市民 05 巴黎马卡龙之谜》，带人工参照译本）
+#   - "shoshimin"      （《小市民 05 巴黎马卡龙之谜》，带人工参照译本，支持按小节号精确对齐）
 #   - "instant-death"  （《秒杀外挂 12》，异世界高密度专名）
 case = "shoshimin"
 
-# [可选] 本次评测标签，用于输出目录名、报告标题与后续 A/B 对比列名称
-# 留空或不填时，自动使用本配置文件的文件名
+# [可选] 本次评测标签，用于输出目录名、报告标题与排行榜展示
 tag = "my-experiment-v1"
 
-# [可选] 指定要执行的翻译流水线实现（默认 "premium_v1"）
-# 对应 `crates/translate/src/pipeline.rs` 中注册的流水线名称；
-# 后续你参照 GitHub 项目新增其他流水线（如 "two_pass" / "reflective"）后，只需在这里改名字即可切换对比
-pipeline = "premium_v1"
-
-# [可选] 透传给该流水线的自定义实验参数（会转为 serde_json::Value 放入 ctx.options.params）
-# 适合在不新建流水线结构体的情况下做参数消融实验
-[pipeline_params]
-# enable_reviewer = true
-# temperature_override = 0.4
+# [可选] 指定要执行的翻译流水线（默认 "bootstrap_qa"）
+# 对应 `crates/translate/src/pipeline.rs` 注册表；新增 GitHub 参考流水线后改此项即可切换对比
+pipeline = "bootstrap_qa"
 
 # [可选] 运行模式（默认 "live"）：
-#   - "live"           : 完整执行（导入或复用 DB -> Bootstrap -> 翻译指定章节 -> 出报告）
-#   - "bootstrap_only" : 仅执行全书 Bootstrap 预分析，产出种子库 bench.db 与术语报告
-#   - "from_db"        : 零 Token 模式，只读已有 SQLite 导出对照报告
+#   - "live"           : 导入或复用 DB -> 执行流水线翻译指定章节 -> 裁判打分 & 出报告
+#   - "bootstrap_only" : 仅跑预分析阶段，产出种子库 bench.db 与术语报告
+#   - "from_db"        : 零翻译 Token，只读已有 SQLite 导出对照报告（若 [judge].enabled=true 仍可打分）
 mode = "live"
 
-# [可选] 要翻译或导出的章节索引列表（0-based，例如 [0] 表示第 1 章，[0, 2] 表示第 1、3 章）
-# 留空 [] 时：
-#   - mode = "live"    使用对应 case TOML 中的 default_chapters
-#   - mode = "from_db" 导出全部章节
+# [可选] 要翻译或导出的章节索引列表（0-based）；留空 [] 时 live 用 case.default_chapters，from_db 导全部
 chapters = [0]
 
-# [可选] 覆盖全局后端 LLM 配置文件路径（默认继承 bench.toml 或读取 server/backend-config.toml）
-# 典型用途：为同一本书建两个子配置，分别指向不同模型 / temperature / response_format 的配置对比效果
-# backend_config = "../../backend-config.toml"
+# [可选] 从模型池中按名选择本实验使用的翻译 Provider / Model（与 [judge] 完全独立！）
+# provider = "ark"
+# model = "doubao-seed-2-0-pro-260215"
+# llm_config = "llm.toml"
 
-# [可选] 仅 mode = "live" / "bootstrap_only" 生效：
-# 复用某次历史运行产出的 bench.db（程序会复制到新 run 目录再操作，绝不修改原文件）
-# 若该库已完成 Bootstrap，本次运行会自动跳过 Bootstrap 省去预分析 Token
+# [可选] 复用历史运行产出的 bench.db（会复制副本，绝不污染原文件）
 # reuse_db = "runs/shoshimin-boot-v1-20261204-190000/bench.db"
 
-# [可选] 配合 reuse_db 使用（默认 false）：
-# 设为 true 时，保留原库里的 Bootstrap 术语/角色成果，仅清空本次 `chapters` 的旧译文后重新翻译
-# 非常适合「固定同一份 Bootstrap，反复调 Translator/QA Prompt」
+# [可选] 配合 reuse_db：设为 true 时保留 Bootstrap 成果，仅清空目标章节的旧译文重翻
 reset_target_chapters = false
 
-# [可选] 仅 mode = "from_db" 生效：要只读导出的已有 SQLite 文件路径
+# [可选] 仅 mode = "from_db" 生效：只读导出的已有 SQLite 路径
 # from_db = "../../../runtime-data/app.db"
 
-# [可选] 历史对比基线目录（或直接指向其 summary.json）
-# 填写后，本次生成的 report.html 会额外增加一列「对比基线」方便人眼做四栏 A/B 对照
-# compare = "runs/shoshimin-baseline-20261204-185142"
+# [可选] 历史对比基线目录（或 summary.json）：报告多出一列对比，配合 [judge].pairwise_enabled=true 可算盲测胜率
+# compare = "runs/shoshimin-baseline-20261204-191037"
+
+# [可选] 透传给该流水线的自定义实验参数（转为 serde_json::Value 放入 ctx.options.params）
+# 必须放在文件最底部！
+[pipeline_params]
+# enable_reviewer = true
+# max_repair_rounds = 1

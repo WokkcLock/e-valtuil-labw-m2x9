@@ -12,10 +12,12 @@ use tokio_util::sync::CancellationToken;
 
 use tracing::Instrument;
 
+use common::config::Config;
 use common::constants::premium_job_status;
 use common::entities::translation_jobs as J;
 use common::error::AppResult;
-use crate::premium::{PremiumPipeline, ResumeOptions};
+use crate::llm_client::LlmClient;
+use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
 
 /// 任务队列：封装 `tokio::mpsc` 为多消费者语义（N 个 worker 共享同一个 receiver）。
 ///
@@ -93,22 +95,23 @@ pub type CancelRegistry = Arc<RwLock<HashMap<String, CancellationToken>>>;
 ///    已是 `cancelled`，则不再覆盖（避免把用户取消的 job 错改成 FAILED/DONE）。
 pub async fn run_job(
     db: DatabaseConnection,
-    pipeline: Arc<PremiumPipeline>,
+    config: Arc<Config>,
+    llm_client: Arc<LlmClient>,
+    pipeline: Arc<dyn TranslationPipeline>,
     job_id: String,
     cancel_registry: CancelRegistry,
 ) {
-    // 用 instrument 而非 .entered()：EnteredSpan 非 Send，跨 await 会让整个 future 非 Send，
-    // 无法被 tokio::spawn 调度（worker pool 内每个 worker 是独立 task）。
-    // instrument 把 span 作为 future 的上下文，await 期间正确进出 span 且保持 Send。
-    let span = tracing::info_span!("task", task_id = %job_id);
-    run_job_inner(db, pipeline, job_id, cancel_registry)
+    let span = tracing::info_span!("task", task_id = %job_id, pipeline = pipeline.name());
+    run_job_inner(db, config, llm_client, pipeline, job_id, cancel_registry)
         .instrument(span)
         .await;
 }
 
 async fn run_job_inner(
     db: DatabaseConnection,
-    pipeline: Arc<PremiumPipeline>,
+    config: Arc<Config>,
+    llm_client: Arc<LlmClient>,
+    pipeline: Arc<dyn TranslationPipeline>,
     job_id: String,
     cancel_registry: CancelRegistry,
 ) {
@@ -144,12 +147,18 @@ async fn run_job_inner(
         }
     };
 
-    // 跑 resume，catch_unwind 兜 panic：panic 时 worker task 不死，仅标 FAILED
-    let result = AssertUnwindSafe(
-        pipeline.resume(&novel_id, &ResumeOptions::default(), cancel.clone(), &job_id),
-    )
-    .catch_unwind()
-    .await;
+    let ctx = PipelineRunContext {
+        db: db.clone(),
+        config,
+        llm_client,
+        novel_id,
+        job_id: job_id.clone(),
+        options: PipelineRunOptions::default(),
+        cancel,
+    };
+
+    // 跑 pipeline，catch_unwind 兜 panic：panic 时 worker task 不死，仅标 FAILED
+    let result = AssertUnwindSafe(pipeline.run(&ctx)).catch_unwind().await;
 
     let final_status = match result {
         Ok(Ok(())) => premium_job_status::DONE,
@@ -262,7 +271,7 @@ mod recover_tests {
     use super::recover_incomplete_jobs;
     use common::constants::premium_job_status;
     use common::entities::{novels, translation_jobs as J};
-    use crate::premium::test_support::setup_test_db;
+    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
     use uuid::Uuid;
 

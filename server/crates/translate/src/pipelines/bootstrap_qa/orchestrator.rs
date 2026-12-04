@@ -7,10 +7,10 @@ use common::constants::{chapter_section_status, chapter_status};
 use common::entities::chapters as OrmChapter;
 use common::error::AppResult;
 use crate::llm_client::LlmClient;
-use crate::premium::agents::{QaAgent, RepairAgent, TranslatorAgent};
-use crate::premium::context::ContextBuilder;
-use crate::premium::segment::split_into_segments;
-use crate::premium::types::TranslationOutput;
+use crate::pipelines::bootstrap_qa::agents::{QaAgent, RepairAgent, TranslatorAgent};
+use crate::pipelines::bootstrap_qa::context::ContextBuilder;
+use crate::pipelines::bootstrap_qa::segment::split_into_segments;
+use crate::pipelines::bootstrap_qa::types::TranslationOutput;
 use sea_orm::ActiveModelTrait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set};
@@ -213,7 +213,7 @@ impl Orchestrator {
 
         // 读 novel.source_language（bootstrap 落库），供 translator 拼 source 特定规则段
         let source_lang = {
-            use crate::premium::bootstrap::SourceLanguage;
+            use crate::pipelines::bootstrap_qa::bootstrap::SourceLanguage;
             use common::entities::novels;
             novels::Entity::find_by_id(&novel_id)
                 .one(&self.db)
@@ -259,7 +259,7 @@ impl Orchestrator {
         // 取不到（无 job / checkpoint 损坏 / bootstrap 未产角色）→ 空列表，QA 人物检查为 no-op。
         let character_names: Vec<String> = {
             use common::entities::translation_jobs as J;
-            use crate::premium::bootstrap::CheckpointState;
+            use crate::pipelines::bootstrap_qa::bootstrap::CheckpointState;
             J::Entity::find()
                 .filter(J::Column::NovelId.eq(&novel_id))
                 .filter(J::Column::JobKind.eq("premium"))
@@ -395,8 +395,8 @@ mod tests {
     use super::{finalize_chapter_status, load_pending_sections, mark_segment_failed, persist_segment};
     use common::constants::{chapter_section_status, chapter_status};
     use common::entities::{chapter_sections, chapters, novels};
-    use crate::premium::test_support::setup_test_db;
-    use crate::premium::types::{TranslationOutput, TranslatedSection};
+    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
+    use crate::pipelines::bootstrap_qa::types::{TranslationOutput, TranslatedSection};
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, ActiveValue::Set};
 
     /// 构造测试用 chapter + N 个 section（translation_status=no_translate）

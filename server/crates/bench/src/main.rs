@@ -1,5 +1,7 @@
+mod align;
 mod case;
 mod config;
+mod judge;
 mod metrics;
 mod report;
 
@@ -9,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use common::config::Config;
+use common::config::LlmConfig;
 use common::constants::{chapter_section_status, chapter_status};
 use common::db;
 use common::entities::{chapter_sections, chapters, glossary_entries, novels};
@@ -28,18 +30,22 @@ use translate::pipeline::{
 };
 use uuid::Uuid;
 
+use align::{RawSectionSlice, align_chapter};
 use case::{BenchCase, bench_root, load_all_cases, load_case};
-use config::{BenchMode, MasterConfig, ProfileConfig, resolve_path};
+use config::{
+    BenchMode, JudgeConfig, MasterConfig, ProfileConfig, resolve_llm_config_path, resolve_path,
+};
+use judge::{JudgeEngine, JudgeSummary};
 use metrics::{GlossaryPair, RunMetrics, analyze_section};
-use report::{BenchRunReport, ChapterReport, SectionReport, write_run_artifacts};
+use report::{
+    AlignedUnitReport, BenchRunReport, ChapterReport, LeaderboardRow, SectionReport,
+    write_leaderboard_artifacts, write_run_artifacts,
+};
 
 struct ProfileSummary {
     profile_path: String,
-    case_name: String,
-    pipeline: String,
-    tag: String,
-    report_path: Option<PathBuf>,
-    metrics: Option<RunMetrics>,
+    row: Option<LeaderboardRow>,
+    report_abs_path: Option<PathBuf>,
     error: Option<String>,
 }
 
@@ -62,6 +68,13 @@ async fn main() -> Result<()> {
         .collect();
     println!("Master config        : {}", master_path.display());
     println!("Registered pipelines : {:?}", registered);
+    println!(
+        "Judge enabled        : {} (version={}, max_units={}, pairwise={})",
+        master.judge.enabled,
+        master.judge.judge_version,
+        master.judge.max_units,
+        master.judge.pairwise_enabled
+    );
     if master.profiles.is_empty() {
         println!("No profiles enabled in bench.toml (`profiles = []`). Nothing to run.");
         return Ok(());
@@ -72,6 +85,9 @@ async fn main() -> Result<()> {
         master.profiles
     );
 
+    let judge_engine = build_judge_engine(&root, &master)?;
+    let batch_ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+
     let mut results = Vec::with_capacity(master.profiles.len());
     for (idx, profile_ref) in master.profiles.iter().enumerate() {
         println!(
@@ -80,15 +96,12 @@ async fn main() -> Result<()> {
             master.profiles.len(),
             profile_ref
         );
-        match run_profile(&root, &master, profile_ref).await {
-            Ok((case_name, pipeline, tag, report_path, metrics)) => {
+        match run_profile(&root, &master, judge_engine.as_ref(), profile_ref).await {
+            Ok((row, report_abs_path)) => {
                 results.push(ProfileSummary {
                     profile_path: profile_ref.clone(),
-                    case_name,
-                    pipeline,
-                    tag,
-                    report_path: Some(report_path),
-                    metrics: Some(metrics),
+                    row: Some(row),
+                    report_abs_path: Some(report_abs_path),
                     error: None,
                 });
             }
@@ -96,16 +109,20 @@ async fn main() -> Result<()> {
                 eprintln!("Profile `{}` failed: {:#}", profile_ref, e);
                 results.push(ProfileSummary {
                     profile_path: profile_ref.clone(),
-                    case_name: "-".into(),
-                    pipeline: "-".into(),
-                    tag: "-".into(),
-                    report_path: None,
-                    metrics: None,
+                    row: None,
+                    report_abs_path: None,
                     error: Some(format!("{e:#}")),
                 });
             }
         }
     }
+
+    let ok_rows: Vec<LeaderboardRow> = results.iter().filter_map(|r| r.row.clone()).collect();
+    let lb_path = if !ok_rows.is_empty() {
+        Some(write_leaderboard_artifacts(&root.join("runs"), &batch_ts, &ok_rows)?)
+    } else {
+        None
+    };
 
     println!("\n════════════════════════════════════════════════════════════");
     println!("Bench Batch Summary ({} profiles):", results.len());
@@ -114,23 +131,40 @@ async fn main() -> Result<()> {
         if let Some(err) = &r.error {
             failed += 1;
             println!("  [FAIL] {} -> {}", r.profile_path, err);
-        } else if let (Some(m), Some(rp)) = (&r.metrics, &r.report_path) {
+        } else if let (Some(row), Some(rp)) = (&r.row, &r.report_abs_path) {
+            let mqm_str = row
+                .judge
+                .as_ref()
+                .map(|j| {
+                    format!(
+                        "MQM={:.1} (A:{:.0}/V:{:.0}/S:{:.0}/T:{:.0}/F:{:.0})",
+                        j.mqm_total,
+                        j.by_dimension.accuracy,
+                        j.by_dimension.voice,
+                        j.by_dimension.style,
+                        j.by_dimension.terminology,
+                        j.by_dimension.format
+                    )
+                })
+                .unwrap_or_else(|| "MQM=off".to_string());
             println!(
-                "  [OK]   {} ({} | pipeline={} [{}]) | sec={}/{} failed={} | quotes={} kana={} miss={} coll={}\n         Report: {}",
+                "  [OK]   {} ({} | {} [{}]) | {} | Hard={:.1} | sec={}/{} fail={}\n         Report: {}",
                 r.profile_path,
-                r.case_name,
-                r.pipeline,
-                r.tag,
-                m.translated_sections,
-                m.total_sections,
-                m.failed_sections,
-                m.unbalanced_quote_sections,
-                m.kana_leak_hits,
-                m.glossary_target_miss_hits,
-                m.colloquial_hint_hits,
+                row.case_name,
+                row.pipeline,
+                row.tag,
+                mqm_str,
+                row.hard_score,
+                row.metrics.translated_sections,
+                row.metrics.total_sections,
+                row.metrics.failed_sections,
                 rp.display()
             );
         }
+    }
+    if let Some(lb) = lb_path {
+        println!("  Leaderboard : {}", lb.display());
+        println!("  Latest      : {}", root.join("runs/latest-leaderboard.html").display());
     }
     println!("════════════════════════════════════════════════════════════");
 
@@ -140,11 +174,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn build_judge_engine(root: &Path, master: &MasterConfig) -> Result<Option<JudgeEngine>> {
+    if !master.judge.enabled {
+        return Ok(None);
+    }
+    let llm_path = resolve_llm_config_path(root, master.llm_config.as_deref())?;
+    let llm_cfg = LlmConfig::from_path(&llm_path)?;
+    let (pname, pcfg, model_id) = llm_cfg.resolve_provider_and_model(
+        master.judge.provider.as_deref(),
+        master.judge.model.as_deref(),
+    )?;
+    let client = Arc::new(LlmClient::with_provider(pcfg, &model_id));
+    println!(
+        "Judge client ready   : provider={} model={} (from {})",
+        pname,
+        model_id,
+        llm_path.display()
+    );
+    Ok(Some(JudgeEngine::new(
+        client,
+        pname,
+        model_id,
+        master.judge.judge_version.clone(),
+        master.judge.temperature,
+    )))
+}
+
 async fn run_profile(
     root: &Path,
     master: &MasterConfig,
+    judge_engine: Option<&JudgeEngine>,
     profile_ref: &str,
-) -> Result<(String, String, String, PathBuf, RunMetrics)> {
+) -> Result<(LeaderboardRow, PathBuf)> {
     let (profile, profile_path) = ProfileConfig::load(root, profile_ref)?;
     let all_cases = load_all_cases(root)?;
     let case = load_case(root, &profile.case).with_context(|| {
@@ -168,17 +229,16 @@ async fn run_profile(
 
     let pipeline_name = profile.pipeline.clone();
     println!("  Case     : {} ({})", case.name, case.title);
-    println!("  Pipeline : {} | Mode: {:?} | Tag: {}", pipeline_name, profile.mode, tag);
+    println!(
+        "  Pipeline : {} | Mode: {:?} | Tag: {}",
+        pipeline_name, profile.mode, tag
+    );
 
-    let out_dir = root
-        .join("runs")
-        .join(format!("{}-{}-{}", case.name, sanitize_tag(&tag), ts));
+    let run_folder_name = format!("{}-{}-{}", case.name, sanitize_tag(&tag), ts);
+    let out_dir = root.join("runs").join(&run_folder_name);
     std::fs::create_dir_all(&out_dir)?;
 
-    let compare_path = profile
-        .compare
-        .as_deref()
-        .map(|p| resolve_path(root, p));
+    let compare_path = profile.compare.as_deref().map(|p| resolve_path(root, p));
     let baseline_map = load_baseline_map(compare_path.as_deref())?;
     let compare_tag = baseline_map.as_ref().map(|(t, _)| t.clone());
     let ref_chapters = load_reference_chapters(&case, root).await?;
@@ -214,14 +274,22 @@ async fn run_profile(
         }
         BenchMode::Live | BenchMode::BootstrapOnly => {
             let pipeline = build_pipeline(&pipeline_name)?;
-            let effective_backend = profile
-                .backend_config
-                .as_deref()
-                .or(master.backend_config.as_deref());
-            let backend_cfg = load_backend_config(root, effective_backend)?;
-            let cfg = Arc::new(backend_cfg);
-            let model = cfg.active_provider().default_model.clone();
-            let llm = Arc::new(LlmClient::with_provider_default_model(cfg.active_provider()));
+            let llm_path = resolve_llm_config_path(
+                root,
+                profile
+                    .llm_config
+                    .as_deref()
+                    .or(master.llm_config.as_deref()),
+            )?;
+            let llm_cfg = LlmConfig::from_path(&llm_path)?;
+            let (pname, pcfg, model_id) = llm_cfg.resolve_provider_and_model(
+                profile.provider.as_deref(),
+                profile.model.as_deref(),
+            )?;
+            let cfg = Arc::new(llm_cfg.to_translation_config(&pname, &pipeline_name)?);
+            let llm = Arc::new(LlmClient::with_provider(pcfg, &model_id));
+            let model_label = format!("{pname}/{model_id}");
+            println!("  Model    : {} (from {})", model_label, llm_path.display());
 
             let (conn, novel_id) = if let Some(ref reuse_raw) = profile.reuse_db {
                 let reuse_src = resolve_path(root, reuse_raw);
@@ -300,7 +368,7 @@ async fn run_profile(
                     conn,
                     novel_id,
                     "bootstrap_only".to_string(),
-                    model,
+                    model_label,
                     Some(vec![]),
                 )
             } else {
@@ -308,7 +376,7 @@ async fn run_profile(
                     conn,
                     novel_id,
                     format!("live(chapters={selected:?})"),
-                    model,
+                    model_label,
                     target_chapters,
                 )
             }
@@ -329,29 +397,29 @@ async fn run_profile(
         &ref_chapters,
         baseline_map.as_ref().map(|(_, m)| m),
         compare_tag,
+        judge_engine,
+        &master.judge,
     )
     .await?;
 
     write_run_artifacts(&out_dir, &report)?;
-    Ok((
-        case.name,
-        pipeline_name,
+
+    let report_abs = out_dir.join("report.html");
+    let row = LeaderboardRow {
+        profile: profile_ref.to_string(),
+        case_name: case.name,
+        pipeline: pipeline_name,
         tag,
-        out_dir.join("report.html"),
-        report.metrics,
-    ))
+        model: model_name,
+        elapsed_secs,
+        hard_score: report.metrics.hard_score,
+        metrics: report.metrics,
+        judge: report.judge,
+        report_rel_path: format!("{run_folder_name}/report.html"),
+    };
+    Ok((row, report_abs))
 }
 
-fn load_backend_config(root: &Path, custom: Option<&str>) -> Result<Config> {
-    if let Some(p) = custom {
-        let resolved = resolve_path(root, p);
-        return Config::from_path(&resolved)
-            .with_context(|| format!("failed to load backend_config: {}", resolved.display()));
-    }
-    Config::load().context("failed to load backend-config.toml")
-}
-
-/// 复用 Bootstrap 种子库重翻时，重置指定章节的译文与状态，便于反复调 Prompt / 换流水线。
 async fn reset_chapter_translations(db: &DatabaseConnection, chapter_id: &str) -> Result<()> {
     chapter_sections::Entity::update_many()
         .col_expr(
@@ -522,6 +590,8 @@ async fn build_report(
     ref_chapters: &[(Option<String>, String)],
     baseline_map: Option<&HashMap<(i64, i64), String>>,
     compare_tag: Option<String>,
+    judge_engine: Option<&JudgeEngine>,
+    judge_cfg: &JudgeConfig,
 ) -> Result<BenchRunReport> {
     let novel = novels::Entity::find_by_id(novel_id)
         .one(db)
@@ -553,6 +623,8 @@ async fn build_report(
     let mut metrics = RunMetrics::default();
     let mut ratio_sum = 0.0f64;
     let mut ratio_cnt = 0usize;
+    let mut all_unit_judge_results = Vec::new();
+    let mut judged_so_far = 0usize;
 
     for ch in ch_rows {
         let idx = ch.chapter_idx as usize;
@@ -572,8 +644,69 @@ async fn build_report(
         let ref_total_chars = ref_full.as_ref().map(|t| t.chars().count()).unwrap_or(0);
         let src_total_chars = ch.source_text_scalar_count.max(1) as usize;
 
-        // 兼容「整章直翻」类流水线：若各 section 译文全为空但整章 translation_text 非空，则按整章生成 1 条对照项
-        let any_section_translated = sec_rows.iter().any(|s| !s.translation_text.trim().is_empty());
+        let raw_slices: Vec<RawSectionSlice> = sec_rows
+            .iter()
+            .map(|s| RawSectionSlice {
+                section_idx: s.section_idx,
+                scalar_start: s.source_text_scalar_start.max(0) as usize,
+                scalar_end: s.source_text_scalar_end.max(0) as usize,
+                source_text: s.source_text.clone(),
+                translation_text: s.translation_text.clone(),
+                baseline_text: baseline_map
+                    .and_then(|m| m.get(&(ch.chapter_idx, s.section_idx)))
+                    .cloned(),
+            })
+            .collect();
+
+        // 1. 精确对齐单元（优先按小节号 1:1 对齐，供裁判与精读使用）
+        let aligned = align_chapter(
+            ch.chapter_idx,
+            &ch.source_text,
+            &ch.translation_text,
+            ref_full.as_deref(),
+            &raw_slices,
+        );
+
+        let mut aligned_reports = Vec::with_capacity(aligned.len());
+        for unit in aligned {
+            let judge_res = if let Some(engine) = judge_engine {
+                let under_cap = judge_cfg.max_units == 0 || judged_so_far < judge_cfg.max_units;
+                if under_cap && !unit.translation_text.trim().is_empty() {
+                    judged_so_far += 1;
+                    tracing::info!(
+                        chapter = ch.chapter_idx,
+                        unit = %unit.label,
+                        "bench judge: evaluating aligned unit"
+                    );
+                    match engine
+                        .evaluate_unit(&unit, &glossary, judge_cfg.pairwise_enabled)
+                        .await
+                    {
+                        Ok(res) => {
+                            all_unit_judge_results.push(res.clone());
+                            Some(res)
+                        }
+                        Err(e) => {
+                            tracing::warn!(unit = %unit.label, error = %e, "judge failed on unit");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            aligned_reports.push(AlignedUnitReport {
+                unit,
+                judge: judge_res,
+            });
+        }
+
+        // 2. 底层 section 细粒度硬规则诊断（兼顾整章直翻流水线）
+        let any_section_translated = sec_rows
+            .iter()
+            .any(|s| !s.translation_text.trim().is_empty());
         let mut sec_reports = Vec::new();
 
         if !any_section_translated && !ch.translation_text.trim().is_empty() {
@@ -645,6 +778,7 @@ async fn build_report(
             status: ch.translation_status,
             reference_title: ref_pair.and_then(|(t, _)| t.clone()),
             reference_full_text: ref_full,
+            aligned_units: aligned_reports,
             sections: sec_reports,
         });
     }
@@ -652,6 +786,12 @@ async fn build_report(
     if ratio_cnt > 0 {
         metrics.avg_length_ratio = ratio_sum / (ratio_cnt as f64);
     }
+    metrics.compute_hard_score();
+
+    let judge_summary: Option<JudgeSummary> = match (judge_engine, all_unit_judge_results.is_empty()) {
+        (Some(engine), false) => Some(engine.aggregate(&all_unit_judge_results, compare_tag.as_deref())),
+        _ => None,
+    };
 
     Ok(BenchRunReport {
         case_name: case.name.clone(),
@@ -664,6 +804,7 @@ async fn build_report(
         elapsed_secs,
         source_language: novel.source_language,
         metrics,
+        judge: judge_summary,
         glossary,
         chapters: chapter_reports,
         compare_tag,

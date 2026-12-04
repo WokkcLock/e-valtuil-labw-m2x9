@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::premium::segment::group_by_scalar;
+use crate::pipelines::bootstrap_qa::segment::group_by_scalar;
 use common::config::Config;
 use common::constants::chapter_status;
 use common::constants::glossary_default_priority;
@@ -495,8 +495,8 @@ mod tests {
     use common::constants::premium_job_status;
     use common::entities::{glossary_entries as OrmGlossaryEntry, novels as OrmNovel,
         translation_jobs as OrmTranslationJob};
-    use crate::premium::bootstrap::BootstrapState;
-    use crate::premium::test_support::setup_test_db;
+    use crate::pipelines::bootstrap_qa::bootstrap::BootstrapState;
+    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
     // bootstrap_agent 是 bootstrap mod 的私有子模块，tests 同属 bootstrap，
     // 可通过 super:: 相对路径访问其 pub 项。
     use super::bootstrap_agent::CharacterEntry;
@@ -548,7 +548,7 @@ mod tests {
     /// 构造一份带 1 个角色的 BootstrapState。
     fn sample_analysis() -> BootstrapState {
         let mut state = BootstrapState::default();
-        state.source_language = crate::premium::bootstrap::bootstrap_agent::SourceLanguage::English;
+        state.source_language = crate::pipelines::bootstrap_qa::bootstrap::bootstrap_agent::SourceLanguage::English;
         state.style_notes = "formal literary tone".into();
         state.characters.push(CharacterEntry {
             name: "Alice".into(),
@@ -655,7 +655,7 @@ mod tests {
     /// 构造带 2 条 terminology 的 analysis（独立于 sample_analysis，后者不含 terminology）。
     fn analysis_with_terminology() -> BootstrapState {
         let mut state = BootstrapState::default();
-        state.source_language = crate::premium::bootstrap::bootstrap_agent::SourceLanguage::Japanese;
+        state.source_language = crate::pipelines::bootstrap_qa::bootstrap::bootstrap_agent::SourceLanguage::Japanese;
         state.style_notes = "轻松明快".into();
         state.terminology.push(TerminologyEntry {
             term: "タバスコ".into(),

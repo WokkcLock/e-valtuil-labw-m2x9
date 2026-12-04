@@ -92,28 +92,34 @@ fn main() {
         );
 
         let cfg_arc = Arc::new(cfg);
-        let llm_client =
-            translate::llm_client::LlmClient::with_provider_default_model(cfg_arc.active_provider());
-        let pipeline = Arc::new(translate::premium::PremiumPipeline::new(
-            db.clone(),
-            Arc::clone(&cfg_arc),
-            Arc::new(llm_client),
-        ));
+        let llm_client = Arc::new(
+            translate::llm_client::LlmClient::with_provider_default_model(cfg_arc.active_provider()),
+        );
+        let pipeline = translate::pipeline::build_pipeline(&cfg_arc.active_pipeline)
+            .expect("invalid active_pipeline in backend-config.toml");
+        tracing::info!(
+            active_pipeline = pipeline.name(),
+            "translation pipeline selected"
+        );
         let cancel_registry: translate::worker::CancelRegistry =
             Arc::new(tokio::sync::RwLock::new(Default::default()));
 
         let worker_count = cfg_arc.premium_worker_count;
         let db2 = db.clone();
+        let cfg2 = Arc::clone(&cfg_arc);
+        let llm2 = Arc::clone(&llm_client);
         let cancel2 = Arc::clone(&cancel_registry);
         let pipe2 = Arc::clone(&pipeline);
         let job_queue = Arc::new(translate::worker::JobQueue::spawn(
             worker_count,
             move |job_id: String| {
                 let db = db2.clone();
+                let cfg = Arc::clone(&cfg2);
+                let llm = Arc::clone(&llm2);
                 let pipe = Arc::clone(&pipe2);
                 let cancel = Arc::clone(&cancel2);
                 async move {
-                    translate::worker::run_job(db, pipe, job_id, cancel).await;
+                    translate::worker::run_job(db, cfg, llm, pipe, job_id, cancel).await;
                 }
             },
         ));

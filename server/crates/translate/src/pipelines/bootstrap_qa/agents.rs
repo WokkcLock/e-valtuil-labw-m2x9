@@ -26,11 +26,11 @@ pub trait TranslationAgent: Send + Sync {
     fn role(&self) -> &str;
 }
 
-use crate::premium::types::{
+use crate::pipelines::bootstrap_qa::types::{
     QaIssue, QaIssueKind, QaReport, Segment, TranslationOutput,
 };
 
-use crate::premium::bootstrap::SourceLanguage;
+use crate::pipelines::bootstrap_qa::bootstrap::SourceLanguage;
 
 /// 判断人物原文 name 是否需要 QA「未译」检查（CharacterNotTranslated）。
 ///
@@ -52,7 +52,7 @@ fn character_name_needs_check(name: &str) -> bool {
 
 /// 按 source_language 取源语言特定规则段（编译期 map，match 实现）。
 fn source_specific_rules(lang: SourceLanguage) -> &'static str {
-    use crate::premium::bootstrap::SourceLanguage;
+    use crate::pipelines::bootstrap_qa::bootstrap::SourceLanguage;
     match lang {
         SourceLanguage::Japanese => "日语敬称必须译成中文，严禁罗马音保留：さん→同学/小姐、くん→同学、ちゃん→小、先生→老师、様→大人。",
         SourceLanguage::English | SourceLanguage::Chinese | SourceLanguage::Other => "",
@@ -92,7 +92,7 @@ pub struct TranslatorAgent {
 impl TranslatorAgent {
     pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
         let schema = serde_json::to_value(schemars::schema_for!(
-            crate::premium::types::TranslationOutput
+            crate::pipelines::bootstrap_qa::types::TranslationOutput
         ))
         .expect("TranslationOutput schema serialization failed");
         Self { llm_client, config, schema }
@@ -385,7 +385,7 @@ impl TranslationAgent for BootstrapAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::premium::types::*;
+    use crate::pipelines::bootstrap_qa::types::*;
 
     fn seg_with(ids: &[&str]) -> Segment {
         Segment {
@@ -497,7 +497,7 @@ mod tests {
         // 直接断言抽出的 translator_system_prompt 输出含强制译名指令（新 common 文本）
         let s = translator_system_prompt(
             "Chinese",
-            crate::premium::bootstrap::SourceLanguage::Other,
+            crate::pipelines::bootstrap_qa::bootstrap::SourceLanguage::Other,
             "Glossary:\nタバスコ → 塔巴斯科",
             "summary",
         );
@@ -566,14 +566,14 @@ mod tests {
 
     #[test]
     fn source_specific_rules_japanese_has_honorifics() {
-        use crate::premium::bootstrap::SourceLanguage;
+        use crate::pipelines::bootstrap_qa::bootstrap::SourceLanguage;
         let r = super::source_specific_rules(SourceLanguage::Japanese);
         assert!(r.contains("さん") && r.contains("同学"), "日文段应有敬称规则: {r}");
     }
 
     #[test]
     fn translator_system_prompt_is_language_aware() {
-        use crate::premium::bootstrap::SourceLanguage;
+        use crate::pipelines::bootstrap_qa::bootstrap::SourceLanguage;
         let p = super::translator_system_prompt(
             "Chinese",
             SourceLanguage::Japanese,
@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn translator_system_prompt_english_has_no_honorifics() {
-        use crate::premium::bootstrap::SourceLanguage;
+        use crate::pipelines::bootstrap_qa::bootstrap::SourceLanguage;
         let p = super::translator_system_prompt(
             "Chinese", SourceLanguage::English, "Glossary:", "summary",
         );

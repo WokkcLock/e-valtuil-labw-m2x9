@@ -18,3 +18,4 @@ server/crates/bench/datasets/*
 !server/crates/bench/datasets/.gitkeep
 server/crates/bench/runs/*
 !server/crates/bench/runs/.gitkeep
+server/crates/bench/llm.toml

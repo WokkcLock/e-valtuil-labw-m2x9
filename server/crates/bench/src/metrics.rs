@@ -42,6 +42,31 @@ pub struct RunMetrics {
     pub glossary_target_miss_hits: usize,
     pub colloquial_hint_hits: usize,
     pub avg_length_ratio: f64,
+    /// 第 1 层确定性硬规则分（0..100，0 LLM 成本，100% 稳定可复现）
+    #[serde(default)]
+    pub hard_score: f64,
+}
+
+impl RunMetrics {
+    /// 基于硬规则计数计算 0..100 确定性基础分（反映工程干净度与术语/格式遵守度）。
+    pub fn compute_hard_score(&mut self) {
+        if self.total_sections == 0 {
+            self.hard_score = 0.0;
+            return;
+        }
+        let n = self.total_sections as f64;
+        // 归一化到每 10 个 section 的扣分权重，跨不同长度章节可比
+        let scale = 10.0 / n;
+        let penalty = (self.failed_sections as f64 * 12.0
+            + self.romaji_honorific_hits as f64 * 5.0
+            + self.kana_leak_hits as f64 * 4.0
+            + self.glossary_source_leak_hits as f64 * 4.0
+            + self.unbalanced_quote_sections as f64 * 2.5
+            + self.glossary_target_miss_hits as f64 * 1.2
+            + self.colloquial_hint_hits as f64 * 0.6)
+            * scale;
+        self.hard_score = (100.0 - penalty).clamp(0.0, 100.0);
+    }
 }
 
 const ROMAJI_HONORIFICS: &[&str] = &["-san", "-kun", "-chan", "-sama", "-sensei", "-senpai"];

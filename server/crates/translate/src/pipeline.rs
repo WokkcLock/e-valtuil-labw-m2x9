@@ -30,7 +30,7 @@ use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm_client::LlmClient;
-use crate::premium::PremiumV1Pipeline;
+use crate::pipelines::BootstrapQaPipeline;
 
 /// 控制单次流水线运行的范围与可选参数。
 #[derive(Debug, Clone)]
@@ -124,7 +124,7 @@ impl Default for PipelineRegistry {
 /// 默认内置注册表：后续新增实验流水线只需在此 `reg.register(...)` 一行即可。
 pub fn default_registry() -> PipelineRegistry {
     let mut reg = PipelineRegistry::new();
-    reg.register(PremiumV1Pipeline);
+    reg.register(BootstrapQaPipeline);
     reg
 }
 
@@ -138,15 +138,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_contains_premium_v1_and_rejects_unknown() {
+    fn registry_contains_bootstrap_qa_and_rejects_unknown() {
         let reg = default_registry();
-        let p = reg.get("premium_v1").expect("premium_v1 should be registered");
-        assert_eq!(p.name(), "premium_v1");
+        let p = reg
+            .get("bootstrap_qa")
+            .expect("bootstrap_qa should be registered");
+        assert_eq!(p.name(), "bootstrap_qa");
         assert!(!p.description().is_empty());
 
         let err = reg.get("nonexistent_pipeline").err().unwrap();
         let msg = err.to_string();
         assert!(msg.contains("nonexistent_pipeline"));
-        assert!(msg.contains("premium_v1"));
+        assert!(msg.contains("bootstrap_qa"));
     }
 }

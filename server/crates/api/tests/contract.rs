@@ -64,6 +64,7 @@ fn test_config() -> Config {
         rate_limit_upload_per_min: 20,
         rate_limit_translate_per_min: 60,
         translation_target_language: "Chinese Simplified".into(),
+        active_pipeline: "bootstrap_qa".into(),
         app_cors_allow_any: true,
         premium_worker_count: 1,
         log_file: "test.log".into(),

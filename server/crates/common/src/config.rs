@@ -36,6 +36,8 @@ pub struct Config {
     pub rate_limit_upload_per_min: u32,
     pub rate_limit_translate_per_min: u32,
     pub translation_target_language: String,
+    /// 当前启用的翻译流水线名称（对应 `translate::pipeline` 注册名，默认 `bootstrap_qa`）
+    pub active_pipeline: String,
     pub app_cors_allow_any: bool,
     /// premium 翻译 worker 数量
     pub premium_worker_count: usize,
@@ -146,51 +148,7 @@ impl Config {
     }
 
     fn from_raw(raw: RawConfig) -> Result<Self> {
-        if raw.providers.is_empty() {
-            return Err(anyhow::anyhow!(
-                "config.providers is empty; define at least one provider"
-            ));
-        }
-
-        let mut providers = HashMap::new();
-        for (name, p) in raw.providers {
-            let kind = ProviderKind::parse(&p.provider_type)?;
-            let mut models = HashMap::new();
-            for (model_name, m) in p.models {
-                let extra_params = m
-                    .extra_params
-                    .map(toml_value_to_json)
-                    .unwrap_or_else(|| serde_json::json!({}));
-                models.insert(
-                    model_name,
-                    LlmModelConfig {
-                        extra_params,
-                        bootstrap_segment_size: m.bootstrap_segment_size,
-                        translation_segment_size: m.translation_segment_size,
-                        response_format: m.response_format,
-                    },
-                );
-            }
-            providers.insert(
-                name,
-                LlmProviderConfig {
-                    kind,
-                    api_key: p.api_key,
-                    base_url: p.base_url,
-                    timeout_seconds: p.timeout_seconds,
-                    stream: p.stream,
-                    default_model: p.default_model,
-                    default_temperature: p.default_temperature,
-                    bootstrap_segment_size: p.bootstrap_segment_size,
-                    translation_segment_size: p.translation_segment_size,
-                    rate_limit_per_min: p.rate_limit_per_min,
-
-                    max_concurrency: p.max_concurrency,
-
-                    models,
-                },
-            );
-        }
+        let providers = parse_providers(raw.providers)?;
 
         if !providers.contains_key(&raw.llm.active_provider) {
             return Err(anyhow::anyhow!(
@@ -230,6 +188,7 @@ impl Config {
             rate_limit_upload_per_min: raw.rate_limit_upload_per_min,
             rate_limit_translate_per_min: raw.rate_limit_translate_per_min,
             translation_target_language: raw.translation_target_language,
+            active_pipeline: raw.active_pipeline,
             app_cors_allow_any: raw.app_cors_allow_any,
             premium_worker_count: raw.premium_worker_count,
             log_file: raw.log_file,
@@ -270,6 +229,184 @@ impl Config {
             PathBuf::from("server/backend-config.toml"),
         ]
     }
+}
+
+/// 纯 LLM 模型池配置（不含任何 Web/SMTP/Session 字段）。
+///
+/// - `bench` 独立使用（如 `crates/bench/llm.toml`），与生产 `backend-config.toml` 彻底隔离；
+/// - 同时 100% 兼容直接读取 `server/backend-config.toml`（自动忽略其中的 Web 字段）。
+#[derive(Debug, Clone)]
+pub struct LlmConfig {
+    pub translation_target_language: String,
+    pub section_split_target_scalar_count: i32,
+    pub active_provider: Option<String>,
+    pub providers: HashMap<String, LlmProviderConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawLlmOnlyConfig {
+    #[serde(default = "default_translation_target_language")]
+    translation_target_language: String,
+    #[serde(default = "default_section_split_target_scalar_count")]
+    section_split_target_scalar_count: i32,
+    #[serde(default)]
+    llm: Option<RawLlmConfig>,
+    #[serde(default)]
+    providers: HashMap<String, RawProviderConfig>,
+}
+
+impl LlmConfig {
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read LLM config file: {}", path.display()))?;
+        Self::from_toml_str(&content)
+            .with_context(|| format!("failed to parse LLM TOML config: {}", path.display()))
+    }
+
+    pub fn from_toml_str(content: &str) -> Result<Self> {
+        let raw: RawLlmOnlyConfig = toml::from_str(content)?;
+        let providers = parse_providers(raw.providers)?;
+        let active_provider = raw.llm.map(|l| l.active_provider);
+        Ok(Self {
+            translation_target_language: raw.translation_target_language,
+            section_split_target_scalar_count: raw.section_split_target_scalar_count,
+            active_provider,
+            providers,
+        })
+    }
+
+    /// 按显式 provider 名称或默认 `active_provider`（若只有 1 个 provider 则自动回退该 provider）取出配置。
+    pub fn resolve_provider(&self, requested: Option<&str>) -> Result<(String, &LlmProviderConfig)> {
+        let chosen = if let Some(name) = requested.filter(|s| !s.trim().is_empty()) {
+            name.to_string()
+        } else if let Some(ref active) = self.active_provider {
+            active.clone()
+        } else if self.providers.len() == 1 {
+            self.providers.keys().next().unwrap().clone()
+        } else {
+            let names: Vec<&String> = self.providers.keys().collect();
+            anyhow::bail!(
+                "multiple providers configured ({:?}) and no `provider` / `[llm].active_provider` specified",
+                names
+            );
+        };
+
+        let cfg = self.providers.get(&chosen).ok_or_else(|| {
+            let names: Vec<&String> = self.providers.keys().collect();
+            anyhow::anyhow!(
+                "provider '{}' not found in LLM config (available: {:?})",
+                chosen,
+                names
+            )
+        })?;
+        Ok((chosen, cfg))
+    }
+
+    /// 解析 `(provider_name, provider_cfg, model_id)`；model 未指定时回退该 provider 的 `default_model`。
+    pub fn resolve_provider_and_model(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(String, &LlmProviderConfig, String)> {
+        let (pname, pcfg) = self.resolve_provider(provider)?;
+        let model_id = model
+            .filter(|m| !m.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| pcfg.default_model.clone());
+        Ok((pname, pcfg, model_id))
+    }
+
+    /// 构造仅用于翻译引擎 `PipelineRunContext` 的最小 `Config`（不依赖任何 Web/SMTP 项）。
+    pub fn to_translation_config(&self, active_provider: &str, active_pipeline: &str) -> Result<Config> {
+        if !self.providers.contains_key(active_provider) {
+            anyhow::bail!("active_provider '{}' not found in LlmConfig", active_provider);
+        }
+        Ok(Config {
+            log_level: default_log_level(),
+            app_host: default_app_host(),
+            app_port: default_app_port(),
+            app_base_url: default_app_base_url(),
+            database_url: default_database_url(),
+            upload_dir: default_upload_dir(),
+            cover_dir: default_cover_dir(),
+            session_ttl_seconds: default_session_ttl_seconds(),
+            session_cookie_secure: false,
+            auth_registration_enabled: false,
+            auth_verify_code_ttl_seconds: default_auth_verify_code_ttl_seconds(),
+            auth_verify_code_resend_cooldown_seconds: default_auth_verify_code_resend_cooldown_seconds(),
+            auth_verify_code_max_attempts: default_auth_verify_code_max_attempts(),
+            smtp_host: String::new(),
+            smtp_port: default_smtp_port(),
+            smtp_username: String::new(),
+            smtp_password: String::new(),
+            smtp_from: String::new(),
+            smtp_use_starttls: true,
+            llm_active_provider: active_provider.to_string(),
+            llm_providers: self.providers.clone(),
+            cache_l1_capacity: default_cache_l1_capacity(),
+            cache_l1_ttl_seconds: default_cache_l1_ttl_seconds(),
+            cache_l1_enabled: false,
+            section_split_target_scalar_count: self.section_split_target_scalar_count,
+            upload_max_mb: default_upload_max_mb(),
+            rate_limit_login_per_min: default_rate_limit_login_per_min(),
+            rate_limit_upload_per_min: default_rate_limit_upload_per_min(),
+            rate_limit_translate_per_min: default_rate_limit_translate_per_min(),
+            translation_target_language: self.translation_target_language.clone(),
+            active_pipeline: active_pipeline.to_string(),
+            app_cors_allow_any: true,
+            premium_worker_count: 1,
+            log_file: default_log_file(),
+        })
+    }
+}
+
+fn parse_providers(
+    raw_providers: HashMap<String, RawProviderConfig>,
+) -> Result<HashMap<String, LlmProviderConfig>> {
+    if raw_providers.is_empty() {
+        return Err(anyhow::anyhow!(
+            "config.providers is empty; define at least one provider"
+        ));
+    }
+
+    let mut providers = HashMap::new();
+    for (name, p) in raw_providers {
+        let kind = ProviderKind::parse(&p.provider_type)?;
+        let mut models = HashMap::new();
+        for (model_name, m) in p.models {
+            let extra_params = m
+                .extra_params
+                .map(toml_value_to_json)
+                .unwrap_or_else(|| serde_json::json!({}));
+            models.insert(
+                model_name,
+                LlmModelConfig {
+                    extra_params,
+                    bootstrap_segment_size: m.bootstrap_segment_size,
+                    translation_segment_size: m.translation_segment_size,
+                    response_format: m.response_format,
+                },
+            );
+        }
+        providers.insert(
+            name,
+            LlmProviderConfig {
+                kind,
+                api_key: p.api_key,
+                base_url: p.base_url,
+                timeout_seconds: p.timeout_seconds,
+                stream: p.stream,
+                default_model: p.default_model,
+                default_temperature: p.default_temperature,
+                bootstrap_segment_size: p.bootstrap_segment_size,
+                translation_segment_size: p.translation_segment_size,
+                rate_limit_per_min: p.rate_limit_per_min,
+                max_concurrency: p.max_concurrency,
+                models,
+            },
+        );
+    }
+    Ok(providers)
 }
 
 fn toml_value_to_json(value: toml::Value) -> serde_json::Value {
@@ -334,6 +471,8 @@ struct RawConfig {
     rate_limit_translate_per_min: u32,
     #[serde(default = "default_translation_target_language")]
     translation_target_language: String,
+    #[serde(default = "default_active_pipeline")]
+    active_pipeline: String,
     #[serde(default = "default_false")]
     app_cors_allow_any: bool,
     /// premium 翻译 worker 数量，默认 2
@@ -467,6 +606,9 @@ fn default_rate_limit_translate_per_min() -> u32 {
 }
 fn default_translation_target_language() -> String {
     "Chinese Simplified".into()
+}
+fn default_active_pipeline() -> String {
+    "bootstrap_qa".into()
 }
 fn default_llm_active_provider() -> String {
     "default".into()

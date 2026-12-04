@@ -2,15 +2,31 @@
 # 运行命令永远只需要一句：
 #   cd server && cargo run -p bench
 #
-# 在 `profiles` 里勾选要跑的子配置文件（支持一次跑多个，按顺序执行；注释掉某行即可跳过）。
+# 模型池查找顺序：llm_config 指定路径 → crates/bench/llm.toml → ../../backend-config.toml
+# 建议从 llm.example.toml 复制一份 llm.toml（已 gitignore）放评测与裁判用的多套 API Key。
 
 log_level = "bench=info,translate=info,common=warn"
 
-# [可选] 全局默认后端 LLM 配置（单个 profile 也可各自覆盖以对比不同模型/参数）
-# backend_config = "../../backend-config.toml"
+# [可选] 显式指定模型池文件（留空则优先读同目录 llm.toml，不存在则回退 backend-config.toml）
+# llm_config = "llm.toml"
 
+# ── 勾选要依次执行的评测子配置（注意：必须写在 [judge] 段上方，属于顶层键）──
 profiles = [
     "profiles/shoshimin-baseline.toml",
     # "profiles/shoshimin-live.toml",
     # "profiles/instant-death-live.toml",
 ]
+
+# ── 三层量化裁判配置（建议与翻译模型异构，温度锁 0.0）──────────────────────
+[judge]
+# 设为 true 开启 Reference-Guided MQM 5 维量化打分（0~100）；false 则仅跑零成本硬规则分
+enabled = false
+# 裁判 provider / model（从模型池中按名取用；例如 opencode_go + deepseek）
+provider = "opencode_go"
+model = "deepseek-chat"
+temperature = 0.0
+judge_version = "mqm_lit_v1"
+# 每个 profile 最多送评的对齐小节数（0 = 全部；日常快速迭代可设为 6）
+max_units = 6
+# 若子配置填了 `compare`，设为 true 额外跑位置交换 Pairwise 盲测算胜率
+pairwise_enabled = false

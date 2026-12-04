@@ -311,6 +311,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "common",
+ "schemars",
  "sea-orm",
  "serde",
  "serde_json",

@@ -2,6 +2,53 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+use crate::judge::DEFAULT_JUDGE_VERSION;
+
+/// 裁判配置段（`bench.toml` 中的 `[judge]`）。
+/// 强烈建议使用与翻译模型**不同家族（异构）**的模型，且 `temperature = 0.0`。
+#[derive(Debug, Clone, Deserialize)]
+pub struct JudgeConfig {
+    /// 是否启用 LLM 量化裁判（默认 false，0 额外 Token；开启后计算 MQM 5 维分与可选盲测胜率）
+    #[serde(default)]
+    pub enabled: bool,
+    /// 裁判使用的 provider 名称（来自 `llm_config` 的 `[providers.*]`）
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// 裁判使用的具体模型 ID（留空则用该 provider 的 `default_model`）
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 裁判采样温度（默认 0.0 保证评分稳定复现）
+    #[serde(default)]
+    pub temperature: f32,
+    /// 冻结的裁判 Prompt 版本标签，写入 `summary.json` 避免跨版本混比
+    #[serde(default = "default_judge_version")]
+    pub judge_version: String,
+    /// 每个 profile 最多评审的对齐单元数（0 = 不限制，评测全部；日常快跑可设如 6）
+    #[serde(default)]
+    pub max_units: usize,
+    /// 若 profile 配置了 `compare`，是否额外跑位置交换 Pairwise 盲测算胜率（默认 false）
+    #[serde(default)]
+    pub pairwise_enabled: bool,
+}
+
+fn default_judge_version() -> String {
+    DEFAULT_JUDGE_VERSION.to_string()
+}
+
+impl Default for JudgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: None,
+            model: None,
+            temperature: 0.0,
+            judge_version: default_judge_version(),
+            max_units: 0,
+            pairwise_enabled: false,
+        }
+    }
+}
+
 /// 总控配置：`crates/bench/bench.toml`
 /// 只需执行 `cargo run -p bench`，自动读取此文件并依次执行 `profiles` 中指定的全部评测配置。
 #[derive(Debug, Clone, Deserialize)]
@@ -9,9 +56,13 @@ pub struct MasterConfig {
     /// 全局日志过滤规则
     #[serde(default = "default_log_level")]
     pub log_level: String,
-    /// 可选：全局默认后端配置文件（单个 profile 可单独覆盖）
+    /// 模型池配置文件路径（相对 `crates/bench/` 或绝对路径）。
+    /// 留空时自动按顺序查找：`crates/bench/llm.toml` → `../../backend-config.toml`。
     #[serde(default)]
-    pub backend_config: Option<String>,
+    pub llm_config: Option<String>,
+    /// 量化裁判配置
+    #[serde(default)]
+    pub judge: JudgeConfig,
     /// 要依次执行的子配置文件路径列表（相对 `crates/bench/` 或绝对路径）
     #[serde(default)]
     pub profiles: Vec<String>,
@@ -24,11 +75,11 @@ fn default_log_level() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchMode {
-    /// 导入（或复用）DB → Bootstrap → 翻译指定章节
+    /// 导入（或复用）DB → 执行流水线翻译指定章节
     Live,
-    /// 仅跑 Bootstrap 预分析并产出种子库 bench.db + 报告
+    /// 仅跑预分析（Bootstrap）阶段并产出种子库 bench.db + 报告
     BootstrapOnly,
-    /// 零 Token：只读已有 SQLite 导出对照报告
+    /// 零翻译 Token：只读已有 SQLite 导出对照报告（若 `[judge].enabled = true` 仍可对其进行量化打分）
     FromDb,
 }
 
@@ -43,10 +94,10 @@ impl Default for BenchMode {
 pub struct ProfileConfig {
     /// 关联的小说数据集案例名称（对应 `cases/<case>.toml`）
     pub case: String,
-    /// 本次评测标签（留空则自动用子配置文件名 + 时间戳）
+    /// 本次评测标签（留空则自动用子配置文件名）
     #[serde(default)]
     pub tag: Option<String>,
-    /// 要执行的翻译流水线名称（对应 `translate::pipeline` 注册名，默认 `"premium_v1"`）
+    /// 要执行的翻译流水线名称（对应 `translate::pipeline` 注册名，默认 `"bootstrap_qa"`）
     #[serde(default = "default_pipeline")]
     pub pipeline: String,
     /// 透传给该流水线的自定义实验超参（`[pipeline_params]` 表）
@@ -58,9 +109,15 @@ pub struct ProfileConfig {
     /// 要评测的章节索引（0-based）；留空时 live 用 case.default_chapters，from_db 导出全部章节
     #[serde(default)]
     pub chapters: Vec<usize>,
-    /// 可选：覆盖全局 backend_config（用于同一本书对比不同模型/温度配置）
+    /// 可选：覆盖全局模型池文件（默认继承 `bench.toml` 的 `llm_config`）
     #[serde(default)]
-    pub backend_config: Option<String>,
+    pub llm_config: Option<String>,
+    /// 可选：从模型池中按名选择翻译 Provider（留空则用模型池的 `[llm].active_provider`）
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// 可选：从选定 Provider 中覆盖翻译 Model ID（留空则用该 Provider 的 `default_model`）
+    #[serde(default)]
+    pub model: Option<String>,
     /// 可选：复用已有 bench.db（会复制副本，不改动原库）
     #[serde(default)]
     pub reuse_db: Option<String>,
@@ -76,7 +133,7 @@ pub struct ProfileConfig {
 }
 
 fn default_pipeline() -> String {
-    "premium_v1".to_string()
+    "bootstrap_qa".to_string()
 }
 
 fn default_pipeline_params() -> toml::Value {
@@ -122,26 +179,57 @@ pub fn resolve_path(bench_root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// 解析模型池文件：显式路径 → `crates/bench/llm.toml` → `server/backend-config.toml`。
+pub fn resolve_llm_config_path(bench_root: &Path, explicit: Option<&str>) -> Result<PathBuf> {
+    if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
+        let resolved = resolve_path(bench_root, p);
+        if resolved.exists() {
+            return Ok(resolved);
+        }
+        anyhow::bail!("specified llm_config not found: {}", resolved.display());
+    }
+    let bench_llm = bench_root.join("llm.toml");
+    if bench_llm.exists() {
+        return Ok(bench_llm);
+    }
+    let fallback = bench_root.join("../../backend-config.toml");
+    if fallback.exists() {
+        return Ok(fallback);
+    }
+    anyhow::bail!(
+        "no LLM config found (create crates/bench/llm.toml from llm.example.toml, or ensure server/backend-config.toml exists)"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::case::bench_root;
+    use common::config::LlmConfig;
 
     #[test]
-    fn loads_master_and_all_bundled_profiles() {
+    fn loads_master_all_profiles_and_llm_example() {
         let root = bench_root();
         let (master, _) = MasterConfig::load(&root).expect("load bench.toml");
         assert!(!master.profiles.is_empty(), "bench.toml should list at least one profile");
+
+        // 校验 llm.example.toml 可以被 LlmConfig 正常解析
+        let llm_ex = LlmConfig::from_path(&root.join("llm.example.toml"))
+            .expect("parse llm.example.toml");
+        assert!(llm_ex.providers.contains_key("ark"));
+        assert!(llm_ex.providers.contains_key("opencode_go"));
 
         let profiles_dir = root.join("profiles");
         let mut count = 0;
         for entry in std::fs::read_dir(&profiles_dir).expect("read profiles dir") {
             let p = entry.unwrap().path();
             if p.extension().and_then(|e| e.to_str()) == Some("toml") {
-                ProfileConfig::load(&root, p.to_str().unwrap()).expect("parse profile");
+                let (prof, _) =
+                    ProfileConfig::load(&root, p.to_str().unwrap()).expect("parse profile");
+                assert!(!prof.pipeline.is_empty());
                 count += 1;
             }
         }
-        assert!(count >= 3, "expected at least 3 bundled profiles");
+        assert!(count >= 4, "expected bundled profiles + example.toml");
     }
 }
