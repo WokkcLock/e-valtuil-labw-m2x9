@@ -2,12 +2,29 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// 案例级中立关键专名表（独立于流水线内部 `glossary_entries`，保证跨流水线评分公平）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoldenTerm {
+    pub source: String,
+    #[serde(default)]
+    pub acceptable_targets: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_source_language() -> String {
+    "Japanese".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchCase {
     pub name: String,
     pub title: String,
     #[serde(default)]
     pub description: String,
+    /// 原文语种（如 `"Japanese"` / `"English"`；默认 `"Japanese"`）
+    #[serde(default = "default_source_language")]
+    pub source_language: String,
     /// 相对于 `crates/bench/` 的原版 EPUB 路径
     pub source_epub: String,
     /// 可选：相对于 `crates/bench/` 的人工参照译本 EPUB 路径
@@ -21,6 +38,9 @@ pub struct BenchCase {
     pub default_chapters: Vec<usize>,
     #[serde(default)]
     pub style_tags: Vec<String>,
+    /// 中立关键专名表（用于跨流水线硬规则与裁判术语校验）
+    #[serde(default)]
+    pub golden_terms: Vec<GoldenTerm>,
 }
 
 impl BenchCase {
@@ -81,5 +101,78 @@ mod tests {
         let cases = load_all_cases(&root).expect("load cases");
         assert!(cases.iter().any(|c| c.name == "shoshimin"));
         assert!(cases.iter().any(|c| c.name == "instant-death"));
+    }
+
+    #[test]
+    fn loads_source_language_and_golden_terms_from_shoshimin() {
+        let root = bench_root();
+        let all_cases = load_all_cases(&root).expect("load all cases");
+        for c in &all_cases {
+            for term in &c.golden_terms {
+                assert!(
+                    !term.source.trim().is_empty(),
+                    "case '{}' has empty golden_term source",
+                    c.name
+                );
+                assert!(
+                    !term.acceptable_targets.is_empty(),
+                    "case '{}' golden_term '{}' must define acceptable_targets",
+                    c.name,
+                    term.source
+                );
+                assert!(
+                    term.acceptable_targets.iter().all(|t| !t.trim().is_empty()),
+                    "case '{}' golden_term '{}' has blank acceptable_target",
+                    c.name,
+                    term.source
+                );
+            }
+        }
+
+        let case = load_case(&root, "shoshimin").expect("load shoshimin");
+        assert_eq!(case.source_language, "Japanese");
+        assert!(
+            case.golden_terms.len() >= 4,
+            "shoshimin should define neutral golden_terms"
+        );
+        assert!(case.golden_terms.iter().any(|t| {
+            t.source == "オルカ" && t.acceptable_targets.iter().any(|a| a == "ORCA")
+        }));
+        assert!(case.golden_terms.iter().any(|t| {
+            t.source == "マカロン" && t.acceptable_targets.iter().any(|a| a == "马卡龙")
+        }));
+
+        let minimal: BenchCase = toml::from_str(
+            r#"
+name = "minimal"
+title = "Minimal Case"
+source_epub = "datasets/minimal.epub"
+"#,
+        )
+        .expect("parse minimal case");
+        assert_eq!(minimal.source_language, "Japanese");
+        assert!(minimal.golden_terms.is_empty());
+
+        let english_case: BenchCase = toml::from_str(
+            r#"
+name = "english-sample"
+title = "English Sample"
+source_language = "English"
+source_epub = "datasets/english.epub"
+
+[[golden_terms]]
+source = "Hogwarts"
+"#,
+        )
+        .expect("parse english case with minimal golden_term");
+        assert_eq!(english_case.source_language, "English");
+        assert_eq!(
+            english_case.golden_terms,
+            vec![GoldenTerm {
+                source: "Hogwarts".to_string(),
+                acceptable_targets: vec![],
+                note: String::new(),
+            }]
+        );
     }
 }

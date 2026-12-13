@@ -29,10 +29,27 @@ pub struct JudgeConfig {
     /// 若 profile 配置了 `compare`，是否额外跑位置交换 Pairwise 盲测算胜率（默认 false）
     #[serde(default)]
     pub pairwise_enabled: bool,
+    /// 裁判单元级并发信号量上限（默认 3）
+    #[serde(default = "default_judge_concurrency")]
+    pub concurrency: usize,
+    /// 是否启用按输入内容 SHA-256 键控的裁判单元缓存（默认 true）
+    #[serde(default = "default_cache_enabled")]
+    pub cache_enabled: bool,
+    /// 当案例具备人工参照译本时，是否额外执行「候选译文 vs 人工参照」位置交换盲测（默认 false）
+    #[serde(default)]
+    pub pairwise_vs_reference: bool,
 }
 
 fn default_judge_version() -> String {
     DEFAULT_JUDGE_VERSION.to_string()
+}
+
+fn default_judge_concurrency() -> usize {
+    3
+}
+
+fn default_cache_enabled() -> bool {
+    true
 }
 
 impl Default for JudgeConfig {
@@ -45,6 +62,9 @@ impl Default for JudgeConfig {
             judge_version: default_judge_version(),
             max_units: 0,
             pairwise_enabled: false,
+            concurrency: default_judge_concurrency(),
+            cache_enabled: default_cache_enabled(),
+            pairwise_vs_reference: false,
         }
     }
 }
@@ -72,21 +92,16 @@ fn default_log_level() -> String {
     "bench=info,translate=info,common=warn".to_string()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchMode {
     /// 导入（或复用）DB → 执行流水线翻译指定章节
+    #[default]
     Live,
     /// 仅跑预分析（Bootstrap）阶段并产出种子库 bench.db + 报告
     BootstrapOnly,
     /// 零翻译 Token：只读已有 SQLite 导出对照报告（若 `[judge].enabled = true` 仍可对其进行量化打分）
     FromDb,
-}
-
-impl Default for BenchMode {
-    fn default() -> Self {
-        Self::Live
-    }
 }
 
 /// 单个评测任务配置：`crates/bench/profiles/*.toml`
@@ -237,5 +252,38 @@ mod tests {
             }
         }
         assert!(count >= 4, "expected bundled profiles + example.toml");
+    }
+
+    #[test]
+    fn judge_config_defaults_concurrency_cache_and_ref_pairwise() {
+        let cfg = JudgeConfig::default();
+        assert_eq!(cfg.concurrency, 3);
+        assert!(cfg.cache_enabled);
+        assert!(!cfg.pairwise_vs_reference);
+
+        let partial: JudgeConfig = toml::from_str(
+            r#"
+enabled = true
+max_units = 4
+"#,
+        )
+        .expect("parse partial judge config");
+        assert!(partial.enabled);
+        assert_eq!(partial.max_units, 4);
+        assert_eq!(partial.concurrency, 3);
+        assert!(partial.cache_enabled);
+        assert!(!partial.pairwise_vs_reference);
+
+        let overridden: JudgeConfig = toml::from_str(
+            r#"
+concurrency = 6
+cache_enabled = false
+pairwise_vs_reference = true
+"#,
+        )
+        .expect("parse overridden judge config");
+        assert_eq!(overridden.concurrency, 6);
+        assert!(!overridden.cache_enabled);
+        assert!(overridden.pairwise_vs_reference);
     }
 }

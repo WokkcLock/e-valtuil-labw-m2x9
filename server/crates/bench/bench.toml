@@ -25,8 +25,14 @@ enabled = true
 provider = "ark_agent_plan"
 model = "glm-5.3-flash"
 temperature = 0.0
-judge_version = "mqm_lit_v1"
+judge_version = "mqm_lit_v2"
 # 每个 profile 最多送评的对齐小节数（0 = 全部；日常快速迭代可设为 6）
 max_units = 6
 # 若子配置填了 `compare`，设为 true 额外跑位置交换 Pairwise 盲测算胜率
 pairwise_enabled = false
+# 裁判单元并发度上限（默认 3，建议 2~4 以兼顾吞吐与限流）
+concurrency = 3
+# 是否开启基于 SHA-256 的单元级裁判缓存（复用 runs/.judge_cache.json，默认 true）
+cache_enabled = true
+# 案例具备人工参照译本时，是否额外跑「候选译文 vs 人工参照」盲测（默认 false）
+pairwise_vs_reference = false

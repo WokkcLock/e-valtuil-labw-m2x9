@@ -24,6 +24,8 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder,
 };
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use translate::contract::ChapterTranslationOutput;
@@ -33,12 +35,12 @@ use translate::pipeline::{
 };
 use uuid::Uuid;
 
-use align::{RawSectionSlice, align_chapter};
-use case::{BenchCase, bench_root, load_all_cases, load_case};
+use align::{AlignedUnit, RawSectionSlice, align_chapter};
+use case::{BenchCase, GoldenTerm, bench_root, load_all_cases, load_case};
 use config::{
     BenchMode, JudgeConfig, MasterConfig, ProfileConfig, resolve_llm_config_path, resolve_path,
 };
-use judge::{JudgeEngine, JudgeSummary};
+use judge::{JudgeCache, JudgeEngine, JudgeSummary, UnitJudgeResult, compute_unit_cache_key};
 use metrics::{GlossaryPair, RunMetrics, analyze_section};
 use report::{
     AlignedUnitReport, BenchRunReport, ChapterReport, LeaderboardRow, SectionReport,
@@ -72,11 +74,14 @@ async fn main() -> Result<()> {
     println!("Master config        : {}", master_path.display());
     println!("Registered pipelines : {:?}", registered);
     println!(
-        "Judge enabled        : {} (version={}, max_units={}, pairwise={})",
+        "Judge enabled        : {} (version={}, max_units={}, concurrency={}, cache={}, pairwise={}, vs_ref={})",
         master.judge.enabled,
         master.judge.judge_version,
         master.judge.max_units,
-        master.judge.pairwise_enabled
+        master.judge.concurrency.max(1),
+        master.judge.cache_enabled,
+        master.judge.pairwise_enabled,
+        master.judge.pairwise_vs_reference,
     );
     if master.profiles.is_empty() {
         println!("No profiles enabled in bench.toml (`profiles = []`). Nothing to run.");
@@ -88,7 +93,15 @@ async fn main() -> Result<()> {
         master.profiles
     );
 
+    let runs_dir = root.join("runs");
     let judge_engine = build_judge_engine(&root, &master)?;
+    let judge_cache: Option<Arc<Mutex<JudgeCache>>> =
+        if master.judge.enabled && master.judge.cache_enabled {
+            let cache_path = runs_dir.join(".judge_cache.json");
+            Some(Arc::new(Mutex::new(JudgeCache::load(cache_path))))
+        } else {
+            None
+        };
     let batch_ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
 
     let mut results = Vec::with_capacity(master.profiles.len());
@@ -99,7 +112,15 @@ async fn main() -> Result<()> {
             master.profiles.len(),
             profile_ref
         );
-        match run_profile(&root, &master, judge_engine.as_ref(), profile_ref).await {
+        match run_profile(
+            &root,
+            &master,
+            judge_engine.clone(),
+            judge_cache.clone(),
+            profile_ref,
+        )
+        .await
+        {
             Ok((row, report_abs_path)) => {
                 results.push(ProfileSummary {
                     profile_path: profile_ref.clone(),
@@ -122,7 +143,7 @@ async fn main() -> Result<()> {
 
     let ok_rows: Vec<LeaderboardRow> = results.iter().filter_map(|r| r.row.clone()).collect();
     let lb_path = if !ok_rows.is_empty() {
-        Some(write_leaderboard_artifacts(&root.join("runs"), &batch_ts, &ok_rows)?)
+        Some(write_leaderboard_artifacts(&runs_dir, &batch_ts, &ok_rows)?)
     } else {
         None
     };
@@ -135,39 +156,15 @@ async fn main() -> Result<()> {
             failed += 1;
             println!("  [FAIL] {} -> {}", r.profile_path, err);
         } else if let (Some(row), Some(rp)) = (&r.row, &r.report_abs_path) {
-            let mqm_str = row
-                .judge
-                .as_ref()
-                .map(|j| {
-                    format!(
-                        "MQM={:.1} (A:{:.0}/V:{:.0}/S:{:.0}/T:{:.0}/F:{:.0})",
-                        j.mqm_total,
-                        j.by_dimension.accuracy,
-                        j.by_dimension.voice,
-                        j.by_dimension.style,
-                        j.by_dimension.terminology,
-                        j.by_dimension.format
-                    )
-                })
-                .unwrap_or_else(|| "MQM=off".to_string());
-            println!(
-                "  [OK]   {} ({} | {} [{}]) | {} | Hard={:.1} | sec={}/{} fail={}\n         Report: {}",
-                r.profile_path,
-                row.case_name,
-                row.pipeline,
-                row.tag,
-                mqm_str,
-                row.hard_score,
-                row.metrics.translated_sections,
-                row.metrics.total_sections,
-                row.metrics.failed_sections,
-                rp.display()
-            );
+            println!("{}", format_batch_summary_row(&r.profile_path, row, rp));
         }
     }
     if let Some(lb) = lb_path {
         println!("  Leaderboard : {}", lb.display());
-        println!("  Latest      : {}", root.join("runs/latest-leaderboard.html").display());
+        println!(
+            "  Latest      : {}",
+            runs_dir.join("latest-leaderboard.html").display()
+        );
     }
     println!("════════════════════════════════════════════════════════════");
 
@@ -177,7 +174,52 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn build_judge_engine(root: &Path, master: &MasterConfig) -> Result<Option<JudgeEngine>> {
+fn format_batch_summary_row(profile_path: &str, row: &LeaderboardRow, rp: &Path) -> String {
+    let mqm_str = row
+        .judge
+        .as_ref()
+        .map(|j| {
+            format!(
+                "MQM={:.1} (Pen/1k={:.1} C/M/m={}/{}/{} A:{:.0}/V:{:.0}/S:{:.0}/T:{:.0}/F:{:.0})",
+                j.mqm_total,
+                j.penalty_per_1k,
+                j.critical_count,
+                j.major_count,
+                j.minor_count,
+                j.by_dimension.accuracy,
+                j.by_dimension.voice,
+                j.by_dimension.style,
+                j.by_dimension.terminology,
+                j.by_dimension.format
+            )
+        })
+        .unwrap_or_else(|| "MQM=off".to_string());
+
+    let mut pairwise_extra = String::new();
+    if let Some(pw) = row.judge.as_ref().and_then(|j| j.pairwise.as_ref()) {
+        pairwise_extra.push_str(&format!(" | vsBase={:.0}%", pw.effective_win_rate));
+    }
+    if let Some(pw_ref) = row.judge.as_ref().and_then(|j| j.pairwise_vs_ref.as_ref()) {
+        pairwise_extra.push_str(&format!(" | vsRef={:.0}%", pw_ref.effective_win_rate));
+    }
+
+    format!(
+        "  [OK]   {} ({} | {} [{}]) | {} | Hard={:.1}{} | sec={}/{} fail={}\n         Report: {}",
+        profile_path,
+        row.case_name,
+        row.pipeline,
+        row.tag,
+        mqm_str,
+        row.hard_score,
+        pairwise_extra,
+        row.metrics.translated_sections,
+        row.metrics.total_sections,
+        row.metrics.failed_sections,
+        rp.display()
+    )
+}
+
+fn build_judge_engine(root: &Path, master: &MasterConfig) -> Result<Option<Arc<JudgeEngine>>> {
     if !master.judge.enabled {
         return Ok(None);
     }
@@ -194,19 +236,20 @@ fn build_judge_engine(root: &Path, master: &MasterConfig) -> Result<Option<Judge
         model_id,
         llm_path.display()
     );
-    Ok(Some(JudgeEngine::new(
+    Ok(Some(Arc::new(JudgeEngine::new(
         client,
         pname,
         model_id,
         master.judge.judge_version.clone(),
         master.judge.temperature,
-    )))
+    ))))
 }
 
 async fn run_profile(
     root: &Path,
     master: &MasterConfig,
-    judge_engine: Option<&JudgeEngine>,
+    judge_engine: Option<Arc<JudgeEngine>>,
+    judge_cache: Option<Arc<Mutex<JudgeCache>>>,
     profile_ref: &str,
 ) -> Result<(LeaderboardRow, PathBuf)> {
     let (profile, profile_path) = ProfileConfig::load(root, profile_ref)?;
@@ -384,6 +427,7 @@ async fn run_profile(
         baseline_map.as_ref().map(|(_, m)| m),
         compare_tag,
         judge_engine,
+        judge_cache,
         &master.judge,
     )
     .await?;
@@ -537,9 +581,9 @@ async fn load_reference_chapters(
         .collect())
 }
 
-fn load_baseline_map(
-    compare_dir: Option<&Path>,
-) -> Result<Option<(String, HashMap<(i64, i64), String>)>> {
+type BaselineMap = HashMap<(i64, i64), String>;
+
+fn load_baseline_map(compare_dir: Option<&Path>) -> Result<Option<(String, BaselineMap)>> {
     let Some(dir) = compare_dir else {
         return Ok(None);
     };
@@ -623,6 +667,7 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
 struct DocIrSlicesAnalysis {
     slices: Vec<RawSectionSlice>,
     missing_translatable_blocks: usize,
+    missing_source_chars: usize,
 }
 
 fn analyze_doc_ir_slices_with_doc(
@@ -734,9 +779,15 @@ fn analyze_doc_ir_slices_with_doc(
         .collect();
 
     let missing_translatable_blocks = offsets.len().saturating_sub(covered_blocks.len());
+    let missing_source_chars = offsets
+        .iter()
+        .filter(|(block_idx, _)| !covered_blocks.contains(block_idx))
+        .map(|(_, (_, _, piece))| piece.chars().count())
+        .sum();
     Some(DocIrSlicesAnalysis {
         slices,
         missing_translatable_blocks,
+        missing_source_chars,
     })
 }
 
@@ -765,6 +816,121 @@ pub(crate) fn build_raw_slices_from_doc_ir(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn evaluate_judge_units_concurrently(
+    engine: Arc<JudgeEngine>,
+    judge_cache: Option<Arc<Mutex<JudgeCache>>>,
+    units: Vec<(usize, usize, AlignedUnit)>,
+    source_language: String,
+    golden_terms: Vec<GoldenTerm>,
+    concurrency: usize,
+    run_pairwise_base: bool,
+    run_pairwise_ref: bool,
+) -> Vec<(usize, usize, UnitJudgeResult)> {
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let source_language = Arc::new(source_language);
+    let golden_terms = Arc::new(golden_terms);
+    let mut join_set = JoinSet::new();
+
+    for (ch_pos, unit_pos, unit) in units {
+        let engine = Arc::clone(&engine);
+        let judge_cache = judge_cache.clone();
+        let sem = Arc::clone(&sem);
+        let source_language = Arc::clone(&source_language);
+        let golden_terms = Arc::clone(&golden_terms);
+
+        join_set.spawn(async move {
+            let cache_key = compute_unit_cache_key(
+                engine.judge_version(),
+                engine.provider(),
+                engine.model(),
+                engine.temperature(),
+                &source_language,
+                &unit,
+                &golden_terms,
+                run_pairwise_base,
+                run_pairwise_ref,
+            );
+
+            let cached = if let Some(ref cache) = judge_cache {
+                let guard = cache.lock().await;
+                guard.get(&cache_key)
+            } else {
+                None
+            };
+            if let Some(res) = cached {
+                tracing::info!(
+                    chapter = unit.chapter_idx,
+                    unit = %unit.label,
+                    "bench judge: cache hit"
+                );
+                return (ch_pos, unit_pos, unit.label, Ok(res));
+            }
+
+            let permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        ch_pos,
+                        unit_pos,
+                        unit.label,
+                        Err(anyhow::anyhow!("judge semaphore closed: {e}")),
+                    );
+                }
+            };
+
+            tracing::info!(
+                chapter = unit.chapter_idx,
+                unit = %unit.label,
+                "bench judge: evaluating aligned unit"
+            );
+            let eval_res = engine
+                .evaluate_unit(
+                    &unit,
+                    &source_language,
+                    &golden_terms,
+                    run_pairwise_base,
+                    run_pairwise_ref,
+                )
+                .await;
+            drop(permit);
+
+            if let Ok(ref res) = eval_res
+                && let Some(ref cache) = judge_cache
+            {
+                let mut guard = cache.lock().await;
+                if let Err(e) = guard.insert_and_save(cache_key, res.clone()) {
+                    tracing::warn!(
+                        unit = %unit.label,
+                        error = %e,
+                        "bench judge: failed to persist cache entry"
+                    );
+                }
+            }
+
+            (ch_pos, unit_pos, unit.label, eval_res)
+        });
+    }
+
+    let mut completed = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((ch_pos, unit_pos, _label, Ok(res))) => {
+                completed.push((ch_pos, unit_pos, res));
+            }
+            Ok((_ch_pos, _unit_pos, label, Err(e))) => {
+                tracing::warn!(unit = %label, error = %e, "judge failed on unit");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "judge task join failed");
+            }
+        }
+    }
+
+    completed.sort_by_key(|(ch_pos, unit_pos, _)| (*ch_pos, *unit_pos));
+    completed
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_report(
     db: &DatabaseConnection,
     novel_id: &str,
@@ -778,7 +944,8 @@ async fn build_report(
     ref_chapters: &[(Option<String>, String)],
     baseline_map: Option<&HashMap<(i64, i64), String>>,
     compare_tag: Option<String>,
-    judge_engine: Option<&JudgeEngine>,
+    judge_engine: Option<Arc<JudgeEngine>>,
+    judge_cache: Option<Arc<Mutex<JudgeCache>>>,
     judge_cfg: &JudgeConfig,
 ) -> Result<BenchRunReport> {
     let novel = novels::Entity::find_by_id(novel_id)
@@ -811,15 +978,13 @@ async fn build_report(
     let mut metrics = RunMetrics::default();
     let mut ratio_sum = 0.0f64;
     let mut ratio_cnt = 0usize;
-    let mut all_unit_judge_results = Vec::new();
-    let mut judged_so_far = 0usize;
 
     for ch in ch_rows {
         let idx = ch.chapter_idx as usize;
-        if let Some(allowed) = chapter_filter {
-            if !allowed.contains(&idx) {
-                continue;
-            }
+        if let Some(allowed) = chapter_filter
+            && !allowed.contains(&idx)
+        {
+            continue;
         }
         let sec_rows = chapter_sections::Entity::find()
             .filter(chapter_sections::Column::ChapterId.eq(&ch.id))
@@ -880,6 +1045,10 @@ async fn build_report(
             .as_ref()
             .map(|a| a.missing_translatable_blocks)
             .unwrap_or(0);
+        let missing_ir_source_chars = ir_analysis
+            .as_ref()
+            .map(|a| a.missing_source_chars)
+            .unwrap_or(0);
 
         let is_ir_chapter = parsed_source_doc.is_some();
         let raw_slices: Vec<RawSectionSlice> = if let Some(analysis) = ir_analysis {
@@ -919,59 +1088,36 @@ async fn build_report(
             &raw_slices,
         );
 
-        let mut aligned_reports = Vec::with_capacity(aligned.len());
-        for unit in aligned {
-            let judge_res = if let Some(engine) = judge_engine {
-                let under_cap = judge_cfg.max_units == 0 || judged_so_far < judge_cfg.max_units;
-                if under_cap && !unit.translation_text.trim().is_empty() {
-                    judged_so_far += 1;
-                    tracing::info!(
-                        chapter = ch.chapter_idx,
-                        unit = %unit.label,
-                        "bench judge: evaluating aligned unit"
-                    );
-                    match engine
-                        .evaluate_unit(&unit, &glossary, judge_cfg.pairwise_enabled)
-                        .await
-                    {
-                        Ok(res) => {
-                            all_unit_judge_results.push(res.clone());
-                            Some(res)
-                        }
-                        Err(e) => {
-                            tracing::warn!(unit = %unit.label, error = %e, "judge failed on unit");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            aligned_reports.push(AlignedUnitReport {
-                unit,
-                judge: judge_res,
-            });
-        }
+        let aligned_reports: Vec<AlignedUnitReport> = aligned
+            .into_iter()
+            .map(|unit| AlignedUnitReport { unit, judge: None })
+            .collect();
 
         // 2. 底层 section / Doc IR span 细粒度硬规则诊断（兼顾整章直翻流水线与失败章统计）
         let mut sec_reports = Vec::new();
 
         if synthesized_from_ir && (!raw_slices.is_empty() || missing_ir_blocks > 0) {
             for slice in &raw_slices {
+                let slice_chars = slice.source_text.chars().count();
                 metrics.total_sections += 1;
+                metrics.total_source_chars += slice_chars;
                 let status = if ch.translation_status == chapter_status::QA_FAILED
                     || slice.translation_text.trim().is_empty()
                 {
                     metrics.failed_sections += 1;
+                    metrics.missing_source_chars += slice_chars;
                     chapter_section_status::FAILED.to_string()
                 } else {
                     metrics.translated_sections += 1;
                     chapter_section_status::TRANSLATED.to_string()
                 };
 
-                let diag = analyze_section(&slice.source_text, &slice.translation_text, &glossary);
+                let diag = analyze_section(
+                    &slice.source_text,
+                    &slice.translation_text,
+                    &case.golden_terms,
+                    &case.source_language,
+                );
                 accumulate_diag(&mut metrics, &diag, &mut ratio_sum, &mut ratio_cnt);
 
                 let reference_slice = ref_full.as_ref().map(|full| {
@@ -998,15 +1144,25 @@ async fn build_report(
             if missing_ir_blocks > 0 {
                 metrics.total_sections += missing_ir_blocks;
                 metrics.failed_sections += missing_ir_blocks;
+                metrics.total_source_chars += missing_ir_source_chars;
+                metrics.missing_source_chars += missing_ir_source_chars;
             }
         } else if !any_section_translated && !ch.translation_text.trim().is_empty() {
+            let ch_chars = chapter_source_text.chars().count();
             metrics.total_sections += 1;
+            metrics.total_source_chars += ch_chars;
             if ch.translation_status == chapter_status::TRANSLATED {
                 metrics.translated_sections += 1;
             } else if ch.translation_status == chapter_status::QA_FAILED {
                 metrics.failed_sections += 1;
+                metrics.missing_source_chars += ch_chars;
             }
-            let diag = analyze_section(&chapter_source_text, &ch.translation_text, &glossary);
+            let diag = analyze_section(
+                &chapter_source_text,
+                &ch.translation_text,
+                &case.golden_terms,
+                &case.source_language,
+            );
             accumulate_diag(&mut metrics, &diag, &mut ratio_sum, &mut ratio_cnt);
             let baseline_text = baseline_map
                 .and_then(|m| m.get(&(ch.chapter_idx, 0)))
@@ -1026,9 +1182,17 @@ async fn build_report(
             && sec_rows.is_empty()
         {
             if ch.translation_status != chapter_status::SKIPPED {
+                let ch_chars = chapter_source_text.chars().count();
                 metrics.total_sections += 1;
                 metrics.failed_sections += 1;
-                let diag = analyze_section(&chapter_source_text, "", &glossary);
+                metrics.total_source_chars += ch_chars;
+                metrics.missing_source_chars += ch_chars;
+                let diag = analyze_section(
+                    &chapter_source_text,
+                    "",
+                    &case.golden_terms,
+                    &case.source_language,
+                );
                 sec_reports.push(SectionReport {
                     section_idx: 0,
                     section_id: format!("chapter:{}", ch.id),
@@ -1044,13 +1208,6 @@ async fn build_report(
             }
         } else {
             for s in sec_rows {
-                metrics.total_sections += 1;
-                if s.translation_status == chapter_section_status::TRANSLATED {
-                    metrics.translated_sections += 1;
-                } else if s.translation_status == chapter_section_status::FAILED {
-                    metrics.failed_sections += 1;
-                }
-
                 let (source_text, translation_text) = if is_ir_chapter {
                     (
                         strip_micro_markup(&s.source_text),
@@ -1060,7 +1217,27 @@ async fn build_report(
                     (s.source_text, s.translation_text)
                 };
 
-                let diag = analyze_section(&source_text, &translation_text, &glossary);
+                let sec_chars = source_text.chars().count();
+                metrics.total_sections += 1;
+                metrics.total_source_chars += sec_chars;
+                if s.translation_status == chapter_section_status::TRANSLATED {
+                    metrics.translated_sections += 1;
+                    if translation_text.trim().is_empty() {
+                        metrics.missing_source_chars += sec_chars;
+                    }
+                } else if s.translation_status == chapter_section_status::FAILED {
+                    metrics.failed_sections += 1;
+                    metrics.missing_source_chars += sec_chars;
+                } else if translation_text.trim().is_empty() {
+                    metrics.missing_source_chars += sec_chars;
+                }
+
+                let diag = analyze_section(
+                    &source_text,
+                    &translation_text,
+                    &case.golden_terms,
+                    &case.source_language,
+                );
                 accumulate_diag(&mut metrics, &diag, &mut ratio_sum, &mut ratio_cnt);
 
                 let reference_slice = ref_full.as_ref().map(|full| {
@@ -1108,10 +1285,53 @@ async fn build_report(
     }
     metrics.compute_hard_score();
 
-    let judge_summary: Option<JudgeSummary> = match (judge_engine, all_unit_judge_results.is_empty()) {
-        (Some(engine), false) => Some(engine.aggregate(&all_unit_judge_results, compare_tag.as_deref())),
-        _ => None,
-    };
+    let mut all_unit_judge_results = Vec::new();
+    if let Some(ref engine) = judge_engine {
+        let mut pending_units: Vec<(usize, usize, AlignedUnit)> = Vec::new();
+        'collect: for (ch_pos, ch_report) in chapter_reports.iter().enumerate() {
+            for (unit_pos, item) in ch_report.aligned_units.iter().enumerate() {
+                if item.unit.translation_text.trim().is_empty() {
+                    continue;
+                }
+                if judge_cfg.max_units > 0 && pending_units.len() >= judge_cfg.max_units {
+                    break 'collect;
+                }
+                pending_units.push((ch_pos, unit_pos, item.unit.clone()));
+            }
+        }
+
+        if !pending_units.is_empty() {
+            let judged = evaluate_judge_units_concurrently(
+                Arc::clone(engine),
+                judge_cache,
+                pending_units,
+                case.source_language.clone(),
+                case.golden_terms.clone(),
+                judge_cfg.concurrency,
+                judge_cfg.pairwise_enabled,
+                judge_cfg.pairwise_vs_reference,
+            )
+            .await;
+
+            for (ch_pos, unit_pos, res) in judged {
+                if let Some(slot) = chapter_reports
+                    .get_mut(ch_pos)
+                    .and_then(|c| c.aligned_units.get_mut(unit_pos))
+                {
+                    slot.judge = Some(res.clone());
+                }
+                all_unit_judge_results.push(res);
+            }
+        }
+    }
+
+    let judge_summary: Option<JudgeSummary> =
+        match (judge_engine.as_deref(), all_unit_judge_results.is_empty()) {
+            (Some(engine), false) => {
+                Some(engine.aggregate(&all_unit_judge_results, compare_tag.as_deref()))
+            }
+            _ => None,
+        };
 
     Ok(BenchRunReport {
         case_name: case.name.clone(),
@@ -1139,6 +1359,13 @@ fn accumulate_diag(
 ) {
     if diag.unbalanced_quotes {
         metrics.unbalanced_quote_sections += 1;
+    }
+    metrics.unbalanced_punct_hits += diag.unbalanced_punctuation.len();
+    if diag.copy_suspect {
+        metrics.copy_suspect_sections += 1;
+    }
+    if diag.repeat_suspect {
+        metrics.repeat_suspect_sections += 1;
     }
     metrics.romaji_honorific_hits += diag.romaji_honorifics.len();
     metrics.kana_leak_hits += diag.kana_leaks.len();
@@ -1185,11 +1412,13 @@ mod tests {
             name: name.into(),
             title: name.into(),
             description: String::new(),
+            source_language: "Japanese".to_string(),
             source_epub: String::new(),
             reference_epub: None,
             reference_chapter_offset: 0,
             default_chapters: vec![0],
             style_tags: vec![],
+            golden_terms: vec![],
         }
     }
 
@@ -1558,6 +1787,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &judge_cfg,
         )
         .await
@@ -1572,6 +1802,8 @@ mod tests {
         assert_eq!(report_ch0.metrics.total_sections, 2);
         assert_eq!(report_ch0.metrics.translated_sections, 2);
         assert_eq!(report_ch0.metrics.failed_sections, 0);
+        assert!(report_ch0.metrics.total_source_chars > 0);
+        assert_eq!(report_ch0.metrics.missing_source_chars, 0);
         assert_eq!(report_ch0.chapters[0].aligned_units.len(), 2);
         assert_eq!(
             report_ch0.chapters[0].sections[0].section_id,
@@ -1628,6 +1860,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &judge_cfg,
         )
         .await
@@ -1636,6 +1869,8 @@ mod tests {
         assert_eq!(report_partial.metrics.total_sections, 3);
         assert_eq!(report_partial.metrics.translated_sections, 1);
         assert_eq!(report_partial.metrics.failed_sections, 2);
+        assert_eq!(report_partial.metrics.total_source_chars, 30);
+        assert_eq!(report_partial.metrics.missing_source_chars, 20);
         assert!(
             report_partial.metrics.hard_score < 100.0,
             "missing translatable blocks must penalize hard_score, got {}",
@@ -1677,6 +1912,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &judge_cfg,
         )
         .await
@@ -1685,6 +1921,14 @@ mod tests {
         assert_eq!(report_failed.metrics.total_sections, 1);
         assert_eq!(report_failed.metrics.translated_sections, 0);
         assert_eq!(report_failed.metrics.failed_sections, 1);
+        assert_eq!(
+            report_failed.metrics.total_source_chars,
+            source_text.chars().count()
+        );
+        assert_eq!(
+            report_failed.metrics.missing_source_chars,
+            report_failed.metrics.total_source_chars
+        );
         assert!(
             report_failed.metrics.hard_score < 100.0,
             "completely failed IR chapter must penalize hard_score, got {}",
@@ -2031,6 +2275,7 @@ mod tests {
         for (gid, src_term, tgt_term) in [
             ("g_railgun", "超電磁砲", "超电磁炮"),
             ("g_amp", "A & B", "甲与乙"),
+            ("g_db_only", "重点", "要点"),
         ] {
             glossary_entries::ActiveModel {
                 id: Set(gid.into()),
@@ -2164,7 +2409,19 @@ mod tests {
         .await
         .expect("insert legacy section");
 
-        let case = dummy_case("strip-sec");
+        let mut case = dummy_case("strip-sec");
+        case.golden_terms = vec![
+            case::GoldenTerm {
+                source: "超電磁砲".into(),
+                acceptable_targets: vec!["超电磁炮".into()],
+                note: String::new(),
+            },
+            case::GoldenTerm {
+                source: "A & B".into(),
+                acceptable_targets: vec!["甲与乙".into()],
+                note: String::new(),
+            },
+        ];
         let judge_cfg = JudgeConfig::default();
 
         let report_ir = build_report(
@@ -2181,14 +2438,55 @@ mod tests {
             None,
             None,
             None,
+            None,
             &judge_cfg,
         )
         .await
         .expect("build_report succeeds for IR chapter with sections");
 
-        assert_eq!(report_ir.metrics.kana_leak_hits, 0, "ruby <rt> must not trigger false-positive kana_leaks");
+        assert_eq!(
+            report_ir.glossary.len(),
+            3,
+            "DB glossary_entries must still be surfaced in report.glossary for display"
+        );
+        assert_eq!(
+            report_ir.metrics.kana_leak_hits, 0,
+            "ruby <rt> must not trigger false-positive kana_leaks"
+        );
         assert_eq!(report_ir.metrics.glossary_source_leak_hits, 1);
         assert_eq!(report_ir.metrics.glossary_target_miss_hits, 1);
+        assert!(report_ir.metrics.total_source_chars > 0);
+        assert_eq!(report_ir.metrics.missing_source_chars, 0);
+
+        // Verify DB glossary_entries NEVER affect hard_score when case.golden_terms is empty
+        let case_no_golden = dummy_case("strip-sec-no-golden");
+        let report_no_golden = build_report(
+            &conn,
+            novel_id,
+            &case_no_golden,
+            "bqa-ir-no-golden",
+            "bootstrap_qa",
+            "live",
+            "mock",
+            1.0,
+            Some(&[0]),
+            &[],
+            None,
+            None,
+            None,
+            None,
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds with empty golden_terms");
+        assert_eq!(report_no_golden.glossary.len(), 3);
+        assert_eq!(report_no_golden.metrics.glossary_source_leak_hits, 0);
+        assert_eq!(report_no_golden.metrics.glossary_target_miss_hits, 0);
+        assert!(
+            (report_no_golden.metrics.hard_score - 100.0).abs() < 1e-9,
+            "DB glossary_entries must not penalize hard_score, got {}",
+            report_no_golden.metrics.hard_score
+        );
 
         let ch_ir = &report_ir.chapters[0];
         assert_eq!(ch_ir.sections.len(), 2);
@@ -2237,6 +2535,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &judge_cfg,
         )
         .await
@@ -2247,6 +2546,666 @@ mod tests {
         assert_eq!(ch_leg.sections[0].translation_text, legacy_tr);
         assert_eq!(ch_leg.aligned_units[0].unit.source_text, legacy_src);
         assert_eq!(ch_leg.aligned_units[0].unit.translation_text, legacy_tr);
+
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn build_report_accumulates_new_hard_rules_and_ignores_db_glossary_for_scoring() {
+        let tmp = TempDir::new("elab_bench_new_hard_rules");
+        let db_path = tmp.path().join("bench.db");
+        let conn = db::init_db(&format!("sqlite:{}?mode=rwc", db_path.display()))
+            .await
+            .expect("init temp db");
+
+        let now = chrono::Utc::now().timestamp();
+        let novel_id = "n_hard_rules";
+        novels::ActiveModel {
+            id: Set(novel_id.into()),
+            user_id: Set("u_bench".into()),
+            folder_id: Set(None),
+            title: Set("Hard Rules Test".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("hr.epub".into()),
+            storage_path: Set("hr.epub".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(Some("Japanese".into())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            series_id: Set(None),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert novel");
+
+        // DB glossary entry whose target does NOT appear in translation — must NEVER penalize hard_score
+        glossary_entries::ActiveModel {
+            id: Set("g_db_ignored".into()),
+            scope_type: Set("novel".into()),
+            scope_id: Set(Some(novel_id.into())),
+            source_term: Set(Some("秘密の言葉".into())),
+            target_term: Set(Some("绝密暗语".into())),
+            term_type: Set("term".into()),
+            prompt_hint: Set(None),
+            description: Set(None),
+            status: Set("approved".into()),
+            origin: Set("user".into()),
+            priority: Set(10),
+            note: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert db glossary");
+
+        let sec0_src = "オルカで秘密の言葉を聞いた。";
+        let sec0_tr = "「在ORCA听到了秘语」（未闭合括号。";
+        let sec1_src = "小佐内さんは放課後に喫茶店でマカロンをゆっくり食べた。";
+        let sec1_tr = "小佐内さんは放課後に喫茶店でマカロンをゆっくり食べた。";
+        let sec2_src = "彼女は静かに頷いて窓の外を見つめた。";
+        let sec2_tr = "她静静点头看着窗外。她静静点头看着窗外。她静静点头看着窗外。她静静点头看着窗外。";
+        let sec3_src = "失敗した段落の二十文字テスト本文だよ。"; // 20 chars
+
+        let full_src = format!("{sec0_src}\n{sec1_src}\n{sec2_src}\n{sec3_src}");
+        chapters::ActiveModel {
+            id: Set("ch_hr_0".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(0),
+            title: Set(Some("第一章".into())),
+            translated_title: Set(None),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set(full_src.clone()),
+            normalized_text: Set(full_src.clone()),
+            source_doc_json: Set(String::new()),
+            source_text_scalar_count: Set(full_src.chars().count() as i64),
+            summary: Set(None),
+            translation_text: Set(format!("{sec0_tr}\n{sec1_tr}\n{sec2_tr}")),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert ch");
+
+        let rows = [
+            ("sec_hr_0", 0i64, sec0_src, sec0_tr, chapter_section_status::TRANSLATED),
+            ("sec_hr_1", 1i64, sec1_src, sec1_tr, chapter_section_status::TRANSLATED),
+            ("sec_hr_2", 2i64, sec2_src, sec2_tr, chapter_section_status::TRANSLATED),
+            ("sec_hr_3", 3i64, sec3_src, "", chapter_section_status::FAILED),
+        ];
+        let mut cursor = 0i64;
+        for (sid, sidx, src, tr, status) in rows {
+            let len = src.chars().count() as i64;
+            chapter_sections::ActiveModel {
+                id: Set(sid.into()),
+                chapter_id: Set("ch_hr_0".into()),
+                novel_id: Set(novel_id.into()),
+                section_idx: Set(sidx),
+                source_text_scalar_start: Set(cursor),
+                source_text_scalar_end: Set(cursor + len),
+                source_text: Set(src.into()),
+                source_text_scalar_count: Set(len),
+                status: Set("active".into()),
+                translation_text: Set(tr.into()),
+                translation_status: Set(status.into()),
+                created_at: Set(now),
+            }
+            .insert(&conn)
+            .await
+            .expect("insert section");
+            cursor += len + 1;
+        }
+
+        let mut case = dummy_case("hard-rules");
+        case.golden_terms = vec![case::GoldenTerm {
+            source: "オルカ".into(),
+            acceptable_targets: vec!["ORCA".into(), "Orca".into()],
+            note: String::new(),
+        }];
+        let judge_cfg = JudgeConfig::default();
+
+        let report = build_report(
+            &conn,
+            novel_id,
+            &case,
+            "hr-tag",
+            "bootstrap_qa",
+            "live",
+            "mock",
+            1.0,
+            Some(&[0]),
+            &[],
+            None,
+            None,
+            None,
+            None,
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds");
+
+        let expected_total_chars = sec0_src.chars().count()
+            + sec1_src.chars().count()
+            + sec2_src.chars().count()
+            + sec3_src.chars().count();
+        assert_eq!(report.metrics.total_source_chars, expected_total_chars);
+        assert_eq!(report.metrics.missing_source_chars, sec3_src.chars().count());
+        assert_eq!(report.metrics.unbalanced_punct_hits, 1);
+        assert_eq!(report.metrics.copy_suspect_sections, 1);
+        assert_eq!(report.metrics.repeat_suspect_sections, 1);
+        assert_eq!(
+            report.metrics.glossary_target_miss_hits, 0,
+            "DB glossary_entries must not trigger glossary_target_miss_hits"
+        );
+        assert_eq!(
+            report.metrics.glossary_source_leak_hits, 0,
+            "DB glossary_entries must not trigger glossary_source_leak_hits"
+        );
+        assert_eq!(
+            report.glossary.len(),
+            1,
+            "DB glossary_entries must still be preserved for display in report.glossary"
+        );
+        assert!(report.metrics.hard_score < 100.0);
+
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn concurrent_judge_uses_cache_with_zero_llm_calls_and_deterministic_ordering() {
+        use common::config::{LlmProviderConfig, ProviderKind};
+        use judge::{
+            JudgeCache, MqmDimension, MqmError, MqmSeverity, PairwiseUnitOutcome, PairwiseWinner,
+            UnitJudgeResult, compute_unit_cache_key,
+        };
+
+        let tmp = TempDir::new("elab_bench_judge_cache_concurrent");
+        let cache_path = tmp.path().join(".judge_cache.json");
+
+        // Unreachable local client — if any LLM call is attempted, it fails immediately
+        let dummy_pcfg = LlmProviderConfig {
+            kind: ProviderKind::OpenaiChat,
+            api_key: String::new(),
+            base_url: "http://127.0.0.1:1".into(),
+            chat_path: "/chat/completions".into(),
+            headers: HashMap::new(),
+            timeout_seconds: 1,
+            stream: false,
+            default_model: "dummy-judge".into(),
+            default_temperature: 0.0,
+            models: HashMap::new(),
+            bootstrap_segment_size: 4000,
+            translation_segment_size: 4000,
+            rate_limit_per_min: None,
+            max_concurrency: None,
+        };
+        let client = Arc::new(LlmClient::with_provider(dummy_pcfg, "dummy-judge"));
+        let engine = Arc::new(JudgeEngine::new(
+            client,
+            "dummy_provider".into(),
+            "dummy-judge".into(),
+            judge::DEFAULT_JUDGE_VERSION.into(),
+            0.0,
+        ));
+
+        let golden_terms = vec![case::GoldenTerm {
+            source: "オルカ".into(),
+            acceptable_targets: vec!["ORCA".into()],
+            note: String::new(),
+        }];
+
+        let units = vec![
+            (
+                0usize,
+                0usize,
+                align::AlignedUnit {
+                    unit_idx: 0,
+                    label: "Ch0-U0".into(),
+                    chapter_idx: 0,
+                    source_text: "原文0".into(),
+                    reference_text: Some("参照0".into()),
+                    translation_text: "译文0".into(),
+                    baseline_text: Some("基线0".into()),
+                    align_mode: "subsection".into(),
+                },
+            ),
+            (
+                0usize,
+                1usize,
+                align::AlignedUnit {
+                    unit_idx: 1,
+                    label: "Ch0-U1".into(),
+                    chapter_idx: 0,
+                    source_text: "原文1".into(),
+                    reference_text: Some("参照1".into()),
+                    translation_text: "译文1".into(),
+                    baseline_text: Some("基线1".into()),
+                    align_mode: "subsection".into(),
+                },
+            ),
+            (
+                1usize,
+                0usize,
+                align::AlignedUnit {
+                    unit_idx: 0,
+                    label: "Ch1-U0".into(),
+                    chapter_idx: 1,
+                    source_text: "原文2".into(),
+                    reference_text: Some("参照2".into()),
+                    translation_text: "译文2".into(),
+                    baseline_text: Some("基线2".into()),
+                    align_mode: "subsection".into(),
+                },
+            ),
+            (
+                1usize,
+                1usize,
+                align::AlignedUnit {
+                    unit_idx: 1,
+                    label: "Ch1-U1".into(),
+                    chapter_idx: 1,
+                    source_text: "原文3".into(),
+                    reference_text: Some("参照3".into()),
+                    translation_text: "译文3".into(),
+                    baseline_text: Some("基线3".into()),
+                    align_mode: "subsection".into(),
+                },
+            ),
+        ];
+
+        let mut cache = JudgeCache::load(&cache_path);
+        for (idx, (_, _, u)) in units.iter().enumerate() {
+            let key = compute_unit_cache_key(
+                engine.judge_version(),
+                engine.provider(),
+                engine.model(),
+                engine.temperature(),
+                "Japanese",
+                u,
+                &golden_terms,
+                true,
+                true,
+            );
+            let res = UnitJudgeResult {
+                source_chars: 1000,
+                mqm_score: 99.0 - (idx as f64) * 5.0,
+                penalty_total: 1.0 + (idx as f64) * 5.0,
+                errors: vec![MqmError {
+                    dimension: MqmDimension::Style,
+                    severity: if idx % 2 == 0 {
+                        MqmSeverity::Minor
+                    } else {
+                        MqmSeverity::Major
+                    },
+                    source_quote: format!("s{idx}"),
+                    candidate_quote: format!("c{idx}"),
+                    reason: format!("r{idx}"),
+                    suggestion: format!("g{idx}"),
+                }],
+                brief_comment: format!("cached-{idx}"),
+                pairwise: Some(PairwiseUnitOutcome {
+                    winner: PairwiseWinner::Candidate,
+                    forward_pick: "A".into(),
+                    reverse_pick: "B".into(),
+                    rationale: format!("base-win-{idx}"),
+                }),
+                pairwise_vs_ref: Some(PairwiseUnitOutcome {
+                    winner: if idx == 0 {
+                        PairwiseWinner::Candidate
+                    } else {
+                        PairwiseWinner::Tie
+                    },
+                    forward_pick: "A".into(),
+                    reverse_pick: "tie".into(),
+                    rationale: format!("ref-{idx}"),
+                }),
+            };
+            cache
+                .insert_and_save(key, res)
+                .expect("pre-populate judge cache");
+        }
+
+        let shared_cache = Arc::new(tokio::sync::Mutex::new(JudgeCache::load(&cache_path)));
+        let results = evaluate_judge_units_concurrently(
+            Arc::clone(&engine),
+            Some(Arc::clone(&shared_cache)),
+            units,
+            "Japanese".into(),
+            golden_terms,
+            3,
+            true,
+            true,
+        )
+        .await;
+
+        assert_eq!(results.len(), 4, "all 4 cached units must succeed with 0 LLM calls");
+        let coords: Vec<(usize, usize)> = results.iter().map(|(c, u, _)| (*c, *u)).collect();
+        assert_eq!(coords, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+        let comments: Vec<&str> = results
+            .iter()
+            .map(|(_, _, r)| r.brief_comment.as_str())
+            .collect();
+        assert_eq!(
+            comments,
+            vec!["cached-0", "cached-1", "cached-2", "cached-3"]
+        );
+
+        let ordered_results: Vec<UnitJudgeResult> =
+            results.into_iter().map(|(_, _, r)| r).collect();
+        let summary = engine.aggregate(&ordered_results, Some("prev-run"));
+        assert_eq!(summary.evaluated_units, 4);
+        assert_eq!(summary.total_source_chars, 4000);
+        // 2 Minor (2.0) + 2 Major (10.0) = 12.0 over 4000 chars => penalty_per_1k = 3.0
+        assert!((summary.penalty_per_1k - 3.0).abs() < 1e-9);
+        assert_eq!(summary.critical_count, 0);
+        assert_eq!(summary.major_count, 2);
+        assert_eq!(summary.minor_count, 2);
+        assert_eq!(summary.pairwise.as_ref().expect("pw base").wins, 4);
+        let pw_ref = summary.pairwise_vs_ref.as_ref().expect("pw ref");
+        assert_eq!(pw_ref.wins, 1);
+        assert_eq!(pw_ref.ties, 3);
+        assert_eq!(pw_ref.losses, 0);
+    }
+
+    #[test]
+    fn cli_batch_summary_formats_pen_per_1k_cmm_and_pairwise_rates() {
+        use judge::{DimensionScores, PairwiseSummary};
+
+        let row = LeaderboardRow {
+            profile: "profiles/demo.toml".into(),
+            case_name: "shoshimin".into(),
+            pipeline: "bootstrap_qa".into(),
+            tag: "v2".into(),
+            model: "mock/model".into(),
+            elapsed_secs: 12.3,
+            hard_score: 97.5,
+            metrics: RunMetrics {
+                total_sections: 10,
+                translated_sections: 10,
+                failed_sections: 0,
+                hard_score: 97.5,
+                ..Default::default()
+            },
+            judge: Some(JudgeSummary {
+                judge_version: judge::DEFAULT_JUDGE_VERSION.into(),
+                judge_provider: "p".into(),
+                judge_model: "m".into(),
+                evaluated_units: 6,
+                total_source_chars: 6000,
+                mqm_total: 92.4,
+                penalty_per_1k: 7.6,
+                by_dimension: DimensionScores {
+                    accuracy: 98.0,
+                    voice: 96.0,
+                    style: 95.0,
+                    terminology: 99.0,
+                    format: 100.0,
+                },
+                critical_count: 0,
+                major_count: 4,
+                minor_count: 11,
+                pairwise: Some(PairwiseSummary {
+                    baseline_tag: "base".into(),
+                    total_units: 6,
+                    wins: 4,
+                    ties: 2,
+                    losses: 0,
+                    effective_win_rate: 83.3,
+                }),
+                pairwise_vs_ref: Some(PairwiseSummary {
+                    baseline_tag: "reference".into(),
+                    total_units: 6,
+                    wins: 2,
+                    ties: 2,
+                    losses: 2,
+                    effective_win_rate: 50.0,
+                }),
+            }),
+            report_rel_path: "run/report.html".into(),
+        };
+
+        let line = format_batch_summary_row("profiles/demo.toml", &row, Path::new("/tmp/report.html"));
+        assert!(line.contains("MQM=92.4 (Pen/1k=7.6 C/M/m=0/4/11 A:98/V:96/S:95/T:99/F:100)"));
+        assert!(line.contains("Hard=97.5"));
+        assert!(line.contains("| vsBase=83%"));
+        assert!(line.contains("| vsRef=50%"));
+
+        let mut no_pw_row = row.clone();
+        if let Some(j) = no_pw_row.judge.as_mut() {
+            j.pairwise = None;
+            j.pairwise_vs_ref = None;
+        }
+        let no_pw_line = format_batch_summary_row("profiles/demo.toml", &no_pw_row, Path::new("/tmp/report.html"));
+        assert!(!no_pw_line.contains("vsBase="));
+        assert!(!no_pw_line.contains("vsRef="));
+    }
+
+    #[tokio::test]
+    async fn build_report_wires_judge_cache_skips_empty_units_and_respects_max_units() {
+        use common::config::{LlmProviderConfig, ProviderKind};
+        use judge::{MqmDimension, MqmError, MqmSeverity, UnitJudgeResult};
+
+        let tmp = TempDir::new("elab_bench_build_report_judge_cache");
+        let db_path = tmp.path().join("bench.db");
+        let conn = db::init_db(&format!("sqlite:{}?mode=rwc", db_path.display()))
+            .await
+            .expect("init temp db");
+
+        let now = chrono::Utc::now().timestamp();
+        let novel_id = "n_judge_e2e";
+        novels::ActiveModel {
+            id: Set(novel_id.into()),
+            user_id: Set("u_bench".into()),
+            folder_id: Set(None),
+            title: Set("Judge E2E".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("j.epub".into()),
+            storage_path: Set("j.epub".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(Some("Japanese".into())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            series_id: Set(None),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert novel");
+
+        // Chapter 0 has 3 sections: sec0 translated, sec1 empty (skipped), sec2 translated
+        // Chapter 1 has 1 translated section (excluded by max_units = 2)
+        for (cid, cidx, title, full_src, full_tr) in [
+            ("ch_j0", 0i64, "第一章", "第一段\n第二段\n第三段", "译文一\n\n译文三"),
+            ("ch_j1", 1i64, "第二章", "第四段", "译文四"),
+        ] {
+            chapters::ActiveModel {
+                id: Set(cid.into()),
+                novel_id: Set(novel_id.into()),
+                chapter_idx: Set(cidx),
+                title: Set(Some(title.into())),
+                translated_title: Set(None),
+                chapter_kind: Set(chapter_kind::STORY.into()),
+                source_text: Set(full_src.into()),
+                normalized_text: Set(full_src.into()),
+                source_doc_json: Set(String::new()),
+                source_text_scalar_count: Set(full_src.chars().count() as i64),
+                summary: Set(None),
+                translation_text: Set(full_tr.into()),
+                translation_doc_json: Set(String::new()),
+                translation_status: Set(chapter_status::TRANSLATED.into()),
+            }
+            .insert(&conn)
+            .await
+            .expect("insert ch");
+        }
+
+        for (sid, cid, sidx, src, tr, status) in [
+            ("s_j0_0", "ch_j0", 0i64, "第一段", "译文一", chapter_section_status::TRANSLATED),
+            ("s_j0_1", "ch_j0", 1i64, "第二段", "   ", chapter_section_status::FAILED),
+            ("s_j0_2", "ch_j0", 2i64, "第三段", "译文三", chapter_section_status::TRANSLATED),
+            ("s_j1_0", "ch_j1", 0i64, "第四段", "译文四", chapter_section_status::TRANSLATED),
+        ] {
+            let len = src.chars().count() as i64;
+            chapter_sections::ActiveModel {
+                id: Set(sid.into()),
+                chapter_id: Set(cid.into()),
+                novel_id: Set(novel_id.into()),
+                section_idx: Set(sidx),
+                source_text_scalar_start: Set(0),
+                source_text_scalar_end: Set(len),
+                source_text: Set(src.into()),
+                source_text_scalar_count: Set(len),
+                status: Set("active".into()),
+                translation_text: Set(tr.into()),
+                translation_status: Set(status.into()),
+                created_at: Set(now),
+            }
+            .insert(&conn)
+            .await
+            .expect("insert sec");
+        }
+
+        let dummy_pcfg = LlmProviderConfig {
+            kind: ProviderKind::OpenaiChat,
+            api_key: String::new(),
+            base_url: "http://127.0.0.1:1".into(),
+            chat_path: "/chat/completions".into(),
+            headers: HashMap::new(),
+            timeout_seconds: 1,
+            stream: false,
+            default_model: "dummy-judge".into(),
+            default_temperature: 0.0,
+            models: HashMap::new(),
+            bootstrap_segment_size: 4000,
+            translation_segment_size: 4000,
+            rate_limit_per_min: None,
+            max_concurrency: None,
+        };
+        let client = Arc::new(LlmClient::with_provider(dummy_pcfg, "dummy-judge"));
+        let engine = Arc::new(JudgeEngine::new(
+            client,
+            "dummy_provider".into(),
+            "dummy-judge".into(),
+            judge::DEFAULT_JUDGE_VERSION.into(),
+            0.0,
+        ));
+
+        let case = dummy_case("judge-e2e");
+        let cache_path = tmp.path().join(".judge_cache.json");
+        let mut cache = JudgeCache::load(&cache_path);
+
+        // Pre-populate cache for the 2 eligible units (ch0 sec0 and ch0 sec2)
+        for (unit_idx, label, src, tr, comment) in [
+            (0usize, "Section #0", "第一段", "译文一", "hit-sec0"),
+            (2usize, "Section #2", "第三段", "译文三", "hit-sec2"),
+        ] {
+            let unit = AlignedUnit {
+                unit_idx,
+                label: label.into(),
+                chapter_idx: 0,
+                source_text: src.into(),
+                reference_text: None,
+                translation_text: tr.into(),
+                baseline_text: None,
+                align_mode: "section".into(),
+            };
+            let key = compute_unit_cache_key(
+                engine.judge_version(),
+                engine.provider(),
+                engine.model(),
+                engine.temperature(),
+                &case.source_language,
+                &unit,
+                &case.golden_terms,
+                false,
+                false,
+            );
+            cache
+                .insert_and_save(
+                    key,
+                    UnitJudgeResult {
+                        source_chars: 1000,
+                        mqm_score: 99.0,
+                        penalty_total: 1.0,
+                        errors: vec![MqmError {
+                            dimension: MqmDimension::Style,
+                            severity: MqmSeverity::Minor,
+                            source_quote: src.into(),
+                            candidate_quote: tr.into(),
+                            reason: "minor".into(),
+                            suggestion: String::new(),
+                        }],
+                        brief_comment: comment.into(),
+                        pairwise: None,
+                        pairwise_vs_ref: None,
+                    },
+                )
+                .expect("populate cache");
+        }
+
+        let shared_cache = Arc::new(Mutex::new(JudgeCache::load(&cache_path)));
+        let judge_cfg = JudgeConfig {
+            enabled: true,
+            max_units: 2,
+            concurrency: 2,
+            cache_enabled: true,
+            ..Default::default()
+        };
+
+        let report = build_report(
+            &conn,
+            novel_id,
+            &case,
+            "judge-e2e-tag",
+            "bootstrap_qa",
+            "live",
+            "mock",
+            1.0,
+            None,
+            &[],
+            None,
+            None,
+            Some(Arc::clone(&engine)),
+            Some(shared_cache),
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds with cached judge");
+
+        assert_eq!(report.chapters.len(), 2);
+        assert_eq!(
+            report.chapters[0].aligned_units[0]
+                .judge
+                .as_ref()
+                .expect("sec0 judged")
+                .brief_comment,
+            "hit-sec0"
+        );
+        assert!(
+            report.chapters[0].aligned_units[1].judge.is_none(),
+            "empty translation unit must be skipped"
+        );
+        assert_eq!(
+            report.chapters[0].aligned_units[2]
+                .judge
+                .as_ref()
+                .expect("sec2 judged")
+                .brief_comment,
+            "hit-sec2"
+        );
+        assert!(
+            report.chapters[1].aligned_units[0].judge.is_none(),
+            "ch1 sec0 must not be judged because max_units=2 cap was reached"
+        );
+
+        let summary = report.judge.as_ref().expect("judge summary present");
+        assert_eq!(summary.evaluated_units, 2);
+        assert_eq!(summary.minor_count, 2);
+        assert!((summary.penalty_per_1k - 1.0).abs() < 1e-9);
 
         drop(conn);
     }

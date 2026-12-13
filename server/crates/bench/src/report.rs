@@ -82,6 +82,13 @@ pub fn write_run_artifacts(out_dir: &Path, report: &BenchRunReport) -> Result<()
     Ok(())
 }
 
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// 批量跑完后生成多流水线汇总排行榜 `runs/leaderboard-<ts>.html` + `runs/latest-leaderboard.html`。
 pub fn write_leaderboard_artifacts(
     runs_dir: &Path,
@@ -106,13 +113,14 @@ pub fn write_leaderboard_artifacts(
     });
 
     let data_json = serde_json::to_string(&sorted)?.replace("</", "<\\/");
+    let batch_ts_esc = escape_html(batch_ts);
     let html = format!(
         r##"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bench Leaderboard · {batch_ts}</title>
+  <title>Bench Leaderboard · {batch_ts_esc}</title>
   <style>
     :root {{
       --bg: #f6f3eb; --card: #fffdf7; --side: #efe9dc; --ink: #2c2419; --muted: #6c5d49;
@@ -125,7 +133,7 @@ pub fn write_leaderboard_artifacts(
     }}
     * {{ box-sizing: border-box; }}
     body {{ margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.5; }}
-    .wrap {{ max-width: 1460px; margin: 0 auto; padding: 20px; }}
+    .wrap {{ max-width: 1620px; margin: 0 auto; padding: 20px; }}
     .panel {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 14px; }}
     .row {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }}
     h1 {{ margin: 0 0 4px; font-size: 20px; }}
@@ -149,7 +157,7 @@ pub fn write_leaderboard_artifacts(
       <div class="row">
         <div>
           <h1>翻译流水线多组评测排行榜</h1>
-          <div class="meta">batch={batch_ts} · 按 MQM 总分（未开裁判时按硬规则分）降序排列</div>
+          <div class="meta">batch={batch_ts_esc} · 按 MQM 总分（未开裁判时按硬规则分）降序排列</div>
         </div>
         <button onclick="document.body.classList.toggle('dark')">切换亮/暗</button>
       </div>
@@ -163,14 +171,17 @@ pub fn write_leaderboard_artifacts(
             <th>Case</th>
             <th>翻译模型</th>
             <th class="num">MQM 总分</th>
+            <th class="num">Pen/1k</th>
+            <th class="num">C/M/m</th>
             <th class="num">准确</th>
             <th class="num">语域</th>
             <th class="num">文风</th>
             <th class="num">专名</th>
             <th class="num">格式</th>
             <th class="num">硬规则分</th>
-            <th class="num">盲测胜率</th>
-            <th class="num">失败/引号/假名/漏词</th>
+            <th class="num">vs 基线</th>
+            <th class="num">vs 人工</th>
+            <th class="num">失败/标点/假名/漏词/照抄/复读</th>
             <th class="num">耗时</th>
             <th>详情报告</th>
           </tr>
@@ -182,29 +193,40 @@ pub fn write_leaderboard_artifacts(
   <script id="lb-data" type="application/json">{data_json}</script>
   <script>
     const ROWS = JSON.parse(document.getElementById("lb-data").textContent);
-    const esc = s => (s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-    const fmt = v => (v === null || v === undefined) ? "-" : v.toFixed(1);
+    const esc = s => String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    const fmt = v => (v === null || v === undefined || Number.isNaN(v)) ? "—" : Number(v).toFixed(1);
+    const fmtPairwise = pw => pw
+      ? `${{Number(pw.effective_win_rate || 0).toFixed(0)}}% (${{pw.wins || 0}}/${{pw.ties || 0}}/${{pw.losses || 0}})`
+      : "—";
     const cls = v => v >= 90 ? "ok" : (v >= 75 ? "warn" : "err");
     document.getElementById("rows").innerHTML = ROWS.map((r, i) => {{
       const j = r.judge;
-      const pw = j && j.pairwise
-        ? `${{j.pairwise.effective_win_rate.toFixed(0)}}% (${{j.pairwise.wins}}W/${{j.pairwise.ties}}T/${{j.pairwise.losses}}L)`
-        : "-";
+      const m = r.metrics || {{}};
+      const punctHits = Math.max(m.unbalanced_punct_hits || 0, m.unbalanced_quote_sections || 0);
+      const copyCnt = m.copy_suspect_sections || 0;
+      const repeatCnt = m.repeat_suspect_sections || 0;
+      const pen1k = j ? fmt(j.penalty_per_1k ?? 0) : "—";
+      const cmm = j ? `${{j.critical_count || 0}}/${{j.major_count || 0}}/${{j.minor_count || 0}}` : "—";
+      const pwBase = fmtPairwise(j && j.pairwise);
+      const pwRef = fmtPairwise(j && j.pairwise_vs_ref);
       return `<tr>
         <td class="num"><b>${{i + 1}}</b></td>
         <td><span class="tag">${{esc(r.pipeline)}}</span> <b>${{esc(r.tag)}}</b></td>
         <td>${{esc(r.case_name)}}</td>
         <td class="meta">${{esc(r.model)}}</td>
         <td class="num score ${{j ? cls(j.mqm_total) : ""}}">${{j ? fmt(j.mqm_total) : "未开裁判"}}</td>
-        <td class="num">${{j ? fmt(j.by_dimension.accuracy) : "-"}}</td>
-        <td class="num">${{j ? fmt(j.by_dimension.voice) : "-"}}</td>
-        <td class="num">${{j ? fmt(j.by_dimension.style) : "-"}}</td>
-        <td class="num">${{j ? fmt(j.by_dimension.terminology) : "-"}}</td>
-        <td class="num">${{j ? fmt(j.by_dimension.format) : "-"}}</td>
+        <td class="num meta">${{pen1k}}</td>
+        <td class="num meta">${{cmm}}</td>
+        <td class="num">${{j ? fmt(j.by_dimension.accuracy) : "—"}}</td>
+        <td class="num">${{j ? fmt(j.by_dimension.voice) : "—"}}</td>
+        <td class="num">${{j ? fmt(j.by_dimension.style) : "—"}}</td>
+        <td class="num">${{j ? fmt(j.by_dimension.terminology) : "—"}}</td>
+        <td class="num">${{j ? fmt(j.by_dimension.format) : "—"}}</td>
         <td class="num score ${{cls(r.hard_score)}}">${{fmt(r.hard_score)}}</td>
-        <td class="num">${{pw}}</td>
-        <td class="num meta">${{r.metrics.failed_sections}}/${{r.metrics.unbalanced_quote_sections}}/${{r.metrics.kana_leak_hits}}/${{r.metrics.glossary_target_miss_hits}}</td>
-        <td class="num meta">${{r.elapsed_secs.toFixed(1)}}s</td>
+        <td class="num">${{pwBase}}</td>
+        <td class="num">${{pwRef}}</td>
+        <td class="num meta">${{m.failed_sections || 0}}/${{punctHits}}/${{m.kana_leak_hits || 0}}/${{m.glossary_target_miss_hits || 0}}/${{copyCnt}}/${{repeatCnt}}</td>
+        <td class="num meta">${{Number(r.elapsed_secs || 0).toFixed(1)}}s</td>
         <td><a href="${{esc(r.report_rel_path)}}">打开对照报告 →</a></td>
       </tr>`;
     }}).join("");
@@ -298,32 +320,50 @@ fn render_report_html(report: &BenchRunReport) -> Result<String> {
     let showRefFull = false;
 
     function esc(s) {{
-      return (s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+      return String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
     }}
 
     function scoreCls(v) {{ return v >= 90 ? "ok" : (v >= 75 ? "warn" : "err"); }}
 
     function renderBadges(d, status) {{
       const items = [];
+      const diag = d || {{}};
+      const unbalPunct = Array.isArray(diag.unbalanced_punctuation) ? diag.unbalanced_punctuation : [];
+      const romaji = Array.isArray(diag.romaji_honorifics) ? diag.romaji_honorifics : [];
+      const kana = Array.isArray(diag.kana_leaks) ? diag.kana_leaks : [];
+      const srcLeaks = Array.isArray(diag.glossary_source_leaks) ? diag.glossary_source_leaks : [];
+      const tgtMisses = Array.isArray(diag.glossary_target_misses) ? diag.glossary_target_misses : [];
+      const colloquial = Array.isArray(diag.colloquial_hints) ? diag.colloquial_hints : [];
+      const lenRatio = Number(diag.length_ratio || 0);
+
       if (status === "failed") items.push(`<span class="badge err">FAILED</span>`);
-      if (d.unbalanced_quotes) items.push(`<span class="badge err">引号未闭合</span>`);
-      if (d.romaji_honorifics.length) items.push(`<span class="badge err">罗马音敬称: ${{esc(d.romaji_honorifics.join(", "))}}</span>`);
-      if (d.kana_leaks.length) items.push(`<span class="badge err">假名残留: ${{esc(d.kana_leaks.join(", "))}}</span>`);
-      if (d.glossary_source_leaks.length) items.push(`<span class="badge err">术语原文残留: ${{esc(d.glossary_source_leaks.join("; "))}}</span>`);
-      if (d.glossary_target_misses.length) items.push(`<span class="badge warn">未用约定译名: ${{esc(d.glossary_target_misses.join("; "))}}</span>`);
-      if (d.colloquial_hints.length) items.push(`<span class="badge warn">偏强口语: ${{esc(d.colloquial_hints.join(", "))}}</span>`);
-      if (!items.length) items.push(`<span class="badge ok">硬规则通过 · 长度比 ${{d.length_ratio.toFixed(2)}}</span>`);
-      else items.push(`<span class="badge">长度比 ${{d.length_ratio.toFixed(2)}}</span>`);
+      if (unbalPunct.length) items.push(`<span class="badge err">标点未闭合: ${{esc(unbalPunct.join(" "))}}</span>`);
+      else if (diag.unbalanced_quotes) items.push(`<span class="badge err">引号未闭合</span>`);
+      if (diag.copy_suspect) items.push(`<span class="badge err">照抄嫌疑</span>`);
+      if (diag.repeat_suspect) items.push(`<span class="badge err">复读嫌疑</span>`);
+      if (romaji.length) items.push(`<span class="badge err">罗马音敬称: ${{esc(romaji.join(", "))}}</span>`);
+      if (kana.length) items.push(`<span class="badge err">假名残留: ${{esc(kana.join(", "))}}</span>`);
+      if (srcLeaks.length) items.push(`<span class="badge err">术语原文残留: ${{esc(srcLeaks.join("; "))}}</span>`);
+      if (tgtMisses.length) items.push(`<span class="badge warn">未用约定译名: ${{esc(tgtMisses.join("; "))}}</span>`);
+      if (colloquial.length) items.push(`<span class="badge warn">偏强口语: ${{esc(colloquial.join(", "))}}</span>`);
+      if (!items.length) items.push(`<span class="badge ok">硬规则通过 · 长度比 ${{lenRatio.toFixed(2)}}</span>`);
+      else items.push(`<span class="badge">长度比 ${{lenRatio.toFixed(2)}}</span>`);
       return items.join("");
+    }}
+
+    function renderPairwiseLine(pw, label) {{
+      if (!pw) return "";
+      const clsName = pw.winner === "candidate" ? "ok" : (pw.winner === "baseline" ? "err" : "warn");
+      return `<div style="margin-bottom:6px;"><span class="badge ${{clsName}}">${{esc(label)}}: ${{esc(pw.winner)}} (正:${{esc(pw.forward_pick)}} / 反:${{esc(pw.reverse_pick)}})</span> ${{esc(pw.rationale)}}</div>`;
     }}
 
     function renderJudgeErrors(j) {{
       if (!j) return "";
-      const pwHtml = j.pairwise
-        ? `<div style="margin-bottom:6px;"><span class="badge ${{j.pairwise.winner==='candidate'?'ok':(j.pairwise.winner==='baseline'?'err':'warn')}}">盲测: ${{esc(j.pairwise.winner)}} (正:${{esc(j.pairwise.forward_pick)}} / 反:${{esc(j.pairwise.reverse_pick)}})</span> ${{esc(j.pairwise.rationale)}}</div>`
-        : "";
-      const errHtml = j.errors.length
-        ? j.errors.map(e => `
+      const pwHtml = renderPairwiseLine(j.pairwise, "vs 基线")
+        + renderPairwiseLine(j.pairwise_vs_ref, "vs 人工");
+      const errs = Array.isArray(j.errors) ? j.errors : [];
+      const errHtml = errs.length
+        ? errs.map(e => `
             <div class="err-item">
               <span class="badge ${{e.severity==='critical'||e.severity==='major'?'err':'warn'}}">${{esc(e.severity)}} · ${{esc(e.dimension)}}</span>
               <b>${{esc(e.reason)}}</b>
@@ -333,7 +373,7 @@ fn render_report_html(report: &BenchRunReport) -> Result<String> {
         : `<span class="badge ok">本段裁判无扣分项</span>`;
       return `<div class="judge-box">
         ${{pwHtml}}
-        <div class="meta">MQM 得分: <b>${{j.mqm_score.toFixed(1)}}</b> (总扣分 -${{j.penalty_total.toFixed(1)}} / ${{j.source_chars}} 原文字) ${{j.brief_comment ? "· " + esc(j.brief_comment) : ""}}</div>
+        <div class="meta">MQM 得分: <b>${{Number(j.mqm_score || 0).toFixed(1)}}</b> (总扣分 -${{Number(j.penalty_total || 0).toFixed(1)}} / ${{j.source_chars || 0}} 原文字) ${{j.brief_comment ? "· " + esc(j.brief_comment) : ""}}</div>
         ${{errHtml}}
       </div>`;
     }}
@@ -401,12 +441,15 @@ fn render_report_html(report: &BenchRunReport) -> Result<String> {
       const colCount = 2 + (hasRef ? 1 : 0) + (hasBase ? 1 : 0);
 
       const filtered = ch.sections.filter(s => {{
-        const d = s.diagnostics;
+        const d = s.diagnostics || {{}};
+        const unbalPunctLen = Array.isArray(d.unbalanced_punctuation) ? d.unbalanced_punctuation.length : 0;
         const issues = (s.status === "failed" ? 1 : 0)
-          + (d.unbalanced_quotes ? 1 : 0)
-          + d.romaji_honorifics.length + d.kana_leaks.length
-          + d.glossary_source_leaks.length + d.glossary_target_misses.length
-          + d.colloquial_hints.length;
+          + Math.max(unbalPunctLen, d.unbalanced_quotes ? 1 : 0)
+          + (d.copy_suspect ? 1 : 0)
+          + (d.repeat_suspect ? 1 : 0)
+          + (d.romaji_honorifics || []).length + (d.kana_leaks || []).length
+          + (d.glossary_source_leaks || []).length + (d.glossary_target_misses || []).length
+          + (d.colloquial_hints || []).length;
         if (onlyIssues && issues === 0) return false;
         if (searchTerm) {{
           const q = searchTerm.toLowerCase();
@@ -456,15 +499,21 @@ fn render_report_html(report: &BenchRunReport) -> Result<String> {
 
       const judgePills = j ? `
         <div class="pills">
-          <span class="pill ${{scoreCls(j.mqm_total)}}"><b>MQM 总分: ${{j.mqm_total.toFixed(1)}}</b> (${{esc(j.judge_model)}} · ${{esc(j.judge_version)}})</span>
-          <span class="pill">准确: <b>${{j.by_dimension.accuracy.toFixed(1)}}</b></span>
-          <span class="pill">语域: <b>${{j.by_dimension.voice.toFixed(1)}}</b></span>
-          <span class="pill">文风: <b>${{j.by_dimension.style.toFixed(1)}}</b></span>
-          <span class="pill">专名: <b>${{j.by_dimension.terminology.toFixed(1)}}</b></span>
-          <span class="pill">格式: <b>${{j.by_dimension.format.toFixed(1)}}</b></span>
-          <span class="pill">扣分统计: <b>${{j.critical_count}}C / ${{j.major_count}}M / ${{j.minor_count}}m</b> (${{j.evaluated_units}} 单元)</span>
-          ${{j.pairwise ? `<span class="pill ok">盲测胜率 vs ${{esc(j.pairwise.baseline_tag)}}: <b>${{j.pairwise.effective_win_rate.toFixed(1)}}%</b> (${{j.pairwise.wins}}W/${{j.pairwise.ties}}T/${{j.pairwise.losses}}L)</span>` : ""}}
+          <span class="pill ${{scoreCls(j.mqm_total)}}"><b>MQM 总分: ${{Number(j.mqm_total || 0).toFixed(1)}}</b> (${{esc(j.judge_model)}} · ${{esc(j.judge_version)}})</span>
+          <span class="pill">Pen/1k: <b>${{Number(j.penalty_per_1k ?? 0).toFixed(1)}}</b></span>
+          <span class="pill">准确: <b>${{Number(j.by_dimension.accuracy || 0).toFixed(1)}}</b></span>
+          <span class="pill">语域: <b>${{Number(j.by_dimension.voice || 0).toFixed(1)}}</b></span>
+          <span class="pill">文风: <b>${{Number(j.by_dimension.style || 0).toFixed(1)}}</b></span>
+          <span class="pill">专名: <b>${{Number(j.by_dimension.terminology || 0).toFixed(1)}}</b></span>
+          <span class="pill">格式: <b>${{Number(j.by_dimension.format || 0).toFixed(1)}}</b></span>
+          <span class="pill">C/M/m: <b>${{j.critical_count || 0}}/${{j.major_count || 0}}/${{j.minor_count || 0}}</b> (${{j.evaluated_units || 0}} 单元)</span>
+          ${{j.pairwise ? `<span class="pill ok">vs 基线 (${{esc(j.pairwise.baseline_tag)}}): <b>${{Number(j.pairwise.effective_win_rate || 0).toFixed(1)}}%</b> (${{j.pairwise.wins || 0}}/${{j.pairwise.ties || 0}}/${{j.pairwise.losses || 0}})</span>` : ""}}
+          ${{j.pairwise_vs_ref ? `<span class="pill ok">vs 人工: <b>${{Number(j.pairwise_vs_ref.effective_win_rate || 0).toFixed(1)}}%</b> (${{j.pairwise_vs_ref.wins || 0}}/${{j.pairwise_vs_ref.ties || 0}}/${{j.pairwise_vs_ref.losses || 0}})</span>` : ""}}
         </div>` : "";
+
+      const punctHits = Math.max(m.unbalanced_punct_hits || 0, m.unbalanced_quote_sections || 0);
+      const copyCnt = m.copy_suspect_sections || 0;
+      const repeatCnt = m.repeat_suspect_sections || 0;
 
       const bodyHtml = !ch
         ? `<div class="panel empty">暂无章节内容</div>`
@@ -483,15 +532,17 @@ fn render_report_html(report: &BenchRunReport) -> Result<String> {
           </div>
           ${{judgePills}}
           <div class="pills">
-            <span class="pill ${{scoreCls(m.hard_score)}}"><b>硬规则分: ${{m.hard_score.toFixed(1)}}</b></span>
-            <span class="pill">Sections: <b>${{m.translated_sections}}/${{m.total_sections}}</b></span>
-            <span class="pill ${{m.failed_sections ? "err" : "ok"}}">Failed: <b>${{m.failed_sections}}</b></span>
-            <span class="pill ${{m.unbalanced_quote_sections ? "err" : "ok"}}">引号未闭合: <b>${{m.unbalanced_quote_sections}}</b></span>
-            <span class="pill ${{m.romaji_honorific_hits ? "err" : "ok"}}">罗马音敬称: <b>${{m.romaji_honorific_hits}}</b></span>
-            <span class="pill ${{m.kana_leak_hits ? "err" : "ok"}}">假名残留: <b>${{m.kana_leak_hits}}</b></span>
-            <span class="pill ${{m.glossary_source_leak_hits ? "err" : "ok"}}">术语原词残留: <b>${{m.glossary_source_leak_hits}}</b></span>
-            <span class="pill ${{m.glossary_target_miss_hits ? "warn" : "ok"}}">Glossary 未命中: <b>${{m.glossary_target_miss_hits}}</b></span>
-            <span class="pill ${{m.colloquial_hint_hits ? "warn" : "ok"}}">偏强口语提示: <b>${{m.colloquial_hint_hits}}</b></span>
+            <span class="pill ${{scoreCls(m.hard_score)}}"><b>硬规则分: ${{Number(m.hard_score || 0).toFixed(1)}}</b></span>
+            <span class="pill">Sections: <b>${{m.translated_sections || 0}}/${{m.total_sections || 0}}</b></span>
+            <span class="pill ${{m.failed_sections ? "err" : "ok"}}">Failed: <b>${{m.failed_sections || 0}}</b></span>
+            <span class="pill ${{punctHits ? "err" : "ok"}}">标点未闭合: <b>${{punctHits}}</b></span>
+            <span class="pill ${{copyCnt ? "err" : "ok"}}">照抄: <b>${{copyCnt}}</b></span>
+            <span class="pill ${{repeatCnt ? "err" : "ok"}}">复读: <b>${{repeatCnt}}</b></span>
+            <span class="pill ${{m.romaji_honorific_hits ? "err" : "ok"}}">罗马音敬称: <b>${{m.romaji_honorific_hits || 0}}</b></span>
+            <span class="pill ${{m.kana_leak_hits ? "err" : "ok"}}">假名残留: <b>${{m.kana_leak_hits || 0}}</b></span>
+            <span class="pill ${{m.glossary_source_leak_hits ? "err" : "ok"}}">术语原词残留: <b>${{m.glossary_source_leak_hits || 0}}</b></span>
+            <span class="pill ${{m.glossary_target_miss_hits ? "warn" : "ok"}}">必考词未命中: <b>${{m.glossary_target_miss_hits || 0}}</b></span>
+            <span class="pill ${{m.colloquial_hint_hits ? "warn" : "ok"}}">偏强口语提示: <b>${{m.colloquial_hint_hits || 0}}</b></span>
           </div>
 
           <details>
@@ -543,8 +594,339 @@ fn render_report_html(report: &BenchRunReport) -> Result<String> {
 </body>
 </html>
 "##,
-        title = report.case_title,
-        tag = report.tag,
+        title = escape_html(&report.case_title),
+        tag = escape_html(&report.tag),
         data_json = data_json,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::AlignedUnit;
+    use crate::judge::{
+        DimensionScores, MqmDimension, MqmError, MqmSeverity, PairwiseSummary, PairwiseUnitOutcome,
+        PairwiseWinner, UnitJudgeResult,
+    };
+    use uuid::Uuid;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{}_{}", prefix, Uuid::now_v7()));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_report() -> BenchRunReport {
+        BenchRunReport {
+            case_name: "shoshimin".into(),
+            case_title: "小市民シリーズ".into(),
+            tag: "v2-test".into(),
+            pipeline: "bootstrap_qa".into(),
+            generated_at: "2026-12-13 12:00:00".into(),
+            mode: "live".into(),
+            model: "mock/model".into(),
+            elapsed_secs: 9.5,
+            source_language: Some("Japanese".into()),
+            metrics: RunMetrics {
+                total_sections: 4,
+                translated_sections: 3,
+                failed_sections: 1,
+                total_source_chars: 1200,
+                missing_source_chars: 120,
+                unbalanced_quote_sections: 1,
+                unbalanced_punct_hits: 2,
+                copy_suspect_sections: 1,
+                repeat_suspect_sections: 1,
+                romaji_honorific_hits: 0,
+                kana_leak_hits: 1,
+                glossary_source_leak_hits: 0,
+                glossary_target_miss_hits: 1,
+                colloquial_hint_hits: 0,
+                avg_length_ratio: 0.95,
+                hard_score: 76.4,
+            },
+            judge: Some(JudgeSummary {
+                judge_version: "mqm_lit_v2".into(),
+                judge_provider: "mock".into(),
+                judge_model: "judge-v2".into(),
+                evaluated_units: 1,
+                total_source_chars: 1000,
+                mqm_total: 94.0,
+                penalty_per_1k: 6.0,
+                by_dimension: DimensionScores {
+                    accuracy: 95.0,
+                    voice: 99.0,
+                    style: 100.0,
+                    terminology: 100.0,
+                    format: 100.0,
+                },
+                critical_count: 0,
+                major_count: 1,
+                minor_count: 1,
+                pairwise: Some(PairwiseSummary {
+                    baseline_tag: "v1-base".into(),
+                    total_units: 2,
+                    wins: 1,
+                    ties: 1,
+                    losses: 0,
+                    effective_win_rate: 75.0,
+                }),
+                pairwise_vs_ref: Some(PairwiseSummary {
+                    baseline_tag: "reference".into(),
+                    total_units: 2,
+                    wins: 1,
+                    ties: 0,
+                    losses: 1,
+                    effective_win_rate: 50.0,
+                }),
+            }),
+            glossary: vec![],
+            chapters: vec![ChapterReport {
+                chapter_idx: 0,
+                title: "第一章".into(),
+                status: "translated".into(),
+                reference_title: Some("第一章".into()),
+                reference_full_text: Some("人工参照".into()),
+                aligned_units: vec![AlignedUnitReport {
+                    unit: AlignedUnit {
+                        unit_idx: 0,
+                        label: "小节 1".into(),
+                        chapter_idx: 0,
+                        source_text: "原文".into(),
+                        reference_text: Some("人工参照".into()),
+                        translation_text: "译文".into(),
+                        baseline_text: Some("基线译文".into()),
+                        align_mode: "subsection".into(),
+                    },
+                    judge: Some(UnitJudgeResult {
+                        source_chars: 1000,
+                        mqm_score: 94.0,
+                        penalty_total: 6.0,
+                        errors: vec![MqmError {
+                            dimension: MqmDimension::Accuracy,
+                            severity: MqmSeverity::Major,
+                            source_quote: "原文".into(),
+                            candidate_quote: "译文".into(),
+                            reason: "语义偏差".into(),
+                            suggestion: "修正".into(),
+                        }],
+                        brief_comment: "整体良好".into(),
+                        pairwise: Some(PairwiseUnitOutcome {
+                            winner: PairwiseWinner::Candidate,
+                            forward_pick: "A".into(),
+                            reverse_pick: "B".into(),
+                            rationale: "比基线更自然".into(),
+                        }),
+                        pairwise_vs_ref: Some(PairwiseUnitOutcome {
+                            winner: PairwiseWinner::Tie,
+                            forward_pick: "A".into(),
+                            reverse_pick: "A".into(),
+                            rationale: "与人工参照不相上下 <script>alert(1)</script>".into(),
+                        }),
+                    }),
+                }],
+                sections: vec![SectionReport {
+                    section_idx: 0,
+                    section_id: "sec_0".into(),
+                    status: "translated".into(),
+                    source_text: "原文".into(),
+                    translation_text: "译文".into(),
+                    reference_slice: Some("人工".into()),
+                    baseline_text: Some("基线".into()),
+                    diagnostics: SectionDiagnostics {
+                        length_ratio: 1.0,
+                        unbalanced_quotes: true,
+                        unbalanced_punctuation: vec!["「」".into(), "（）".into()],
+                        copy_suspect: true,
+                        repeat_suspect: true,
+                        romaji_honorifics: vec![],
+                        kana_leaks: vec![],
+                        glossary_source_leaks: vec![],
+                        glossary_target_misses: vec![],
+                        colloquial_hints: vec![],
+                    },
+                }],
+            }],
+            compare_tag: Some("v1-base".into()),
+        }
+    }
+
+    #[test]
+    fn render_report_html_and_leaderboard_surface_pen_cmm_vs_ref_and_hard_diagnostics() {
+        let report = sample_report();
+        let html = render_report_html(&report).expect("render report html");
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("Pen/1k"), "report.html should surface Pen/1k");
+        assert!(html.contains("C/M/m"), "report.html should surface C/M/m");
+        assert!(html.contains("vs 基线"), "report.html should surface vs 基线");
+        assert!(html.contains("vs 人工"), "report.html should surface vs 人工");
+        assert!(
+            html.contains("pairwise_vs_ref"),
+            "report.html should render pairwise_vs_ref"
+        );
+        assert!(
+            html.contains("unbalanced_punctuation"),
+            "report.html should render unbalanced_punctuation"
+        );
+        assert!(
+            html.contains("copy_suspect") && html.contains("照抄"),
+            "report.html should surface copy_suspect / 照抄"
+        );
+        assert!(
+            html.contains("repeat_suspect") && html.contains("复读"),
+            "report.html should surface repeat_suspect / 复读"
+        );
+        assert!(
+            !html.contains("<script>alert(1)</script>"),
+            "embedded JSON must escape </script>"
+        );
+
+        let tmp = TempDir::new("elab_bench_leaderboard");
+        let row = LeaderboardRow {
+            profile: "profiles/demo.toml".into(),
+            case_name: report.case_name.clone(),
+            pipeline: report.pipeline.clone(),
+            tag: report.tag.clone(),
+            model: report.model.clone(),
+            elapsed_secs: report.elapsed_secs,
+            hard_score: report.metrics.hard_score,
+            metrics: report.metrics.clone(),
+            judge: report.judge.clone(),
+            report_rel_path: "demo/report.html".into(),
+        };
+        let lb_path =
+            write_leaderboard_artifacts(tmp.path(), "20261213-120000", &[row]).expect("write lb");
+        assert!(lb_path.exists());
+        assert!(tmp.path().join("latest-leaderboard.html").exists());
+
+        let lb_html = std::fs::read_to_string(&lb_path).expect("read leaderboard html");
+        assert!(lb_html.starts_with("<!DOCTYPE html>"));
+        assert!(lb_html.contains("Pen/1k"), "leaderboard should include Pen/1k column");
+        assert!(lb_html.contains("C/M/m"), "leaderboard should include C/M/m column");
+        assert!(lb_html.contains("vs 基线"), "leaderboard should include vs 基线 column");
+        assert!(lb_html.contains("vs 人工"), "leaderboard should include vs 人工 column");
+        assert!(lb_html.contains("标点"), "leaderboard should include 标点 diagnostic");
+        assert!(lb_html.contains("照抄"), "leaderboard should include 照抄 diagnostic");
+        assert!(lb_html.contains("复读"), "leaderboard should include 复读 diagnostic");
+    }
+
+    #[test]
+    fn legacy_summary_json_without_new_fields_deserializes_and_renders_cleanly() {
+        let legacy_json = r#"{
+            "case_name": "shoshimin",
+            "case_title": "旧版小市民",
+            "tag": "legacy-v1",
+            "pipeline": "bootstrap_qa",
+            "generated_at": "2026-10-01 00:00:00",
+            "mode": "from_db",
+            "model": "old/model",
+            "elapsed_secs": 3.2,
+            "source_language": "Japanese",
+            "metrics": {
+                "total_sections": 2,
+                "translated_sections": 2,
+                "failed_sections": 0,
+                "unbalanced_quote_sections": 1,
+                "romaji_honorific_hits": 0,
+                "kana_leak_hits": 1,
+                "glossary_source_leak_hits": 0,
+                "glossary_target_miss_hits": 0,
+                "colloquial_hint_hits": 0,
+                "avg_length_ratio": 1.0
+            },
+            "judge": {
+                "judge_version": "mqm_lit_v1",
+                "judge_provider": "old",
+                "judge_model": "old-judge",
+                "evaluated_units": 1,
+                "total_source_chars": 500,
+                "mqm_total": 96.0,
+                "by_dimension": {
+                    "accuracy": 96.0,
+                    "voice": 100.0,
+                    "style": 100.0,
+                    "terminology": 100.0,
+                    "format": 100.0
+                },
+                "critical_count": 0,
+                "major_count": 0,
+                "minor_count": 2
+            },
+            "glossary": [],
+            "chapters": [{
+                "chapter_idx": 0,
+                "title": "Ch0",
+                "status": "translated",
+                "reference_title": null,
+                "reference_full_text": null,
+                "sections": [{
+                    "section_idx": 0,
+                    "section_id": "s0",
+                    "status": "translated",
+                    "source_text": "原文",
+                    "translation_text": "译文",
+                    "reference_slice": null,
+                    "baseline_text": null,
+                    "diagnostics": {
+                        "length_ratio": 1.0,
+                        "unbalanced_quotes": true,
+                        "romaji_honorifics": [],
+                        "kana_leaks": [],
+                        "glossary_source_leaks": [],
+                        "glossary_target_misses": [],
+                        "colloquial_hints": []
+                    }
+                }]
+            }],
+            "compare_tag": null
+        }"#;
+
+        let legacy_report: BenchRunReport =
+            serde_json::from_str(legacy_json).expect("legacy summary.json must deserialize");
+        assert_eq!(legacy_report.metrics.total_source_chars, 0);
+        assert_eq!(legacy_report.metrics.copy_suspect_sections, 0);
+        assert_eq!(legacy_report.metrics.repeat_suspect_sections, 0);
+        assert!(
+            legacy_report
+                .judge
+                .as_ref()
+                .expect("legacy judge")
+                .pairwise_vs_ref
+                .is_none()
+        );
+
+        let html = render_report_html(&legacy_report).expect("render legacy report html");
+        assert!(html.starts_with("<!DOCTYPE html>"));
+
+        let tmp = TempDir::new("elab_bench_legacy_lb");
+        let row = LeaderboardRow {
+            profile: "profiles/legacy.toml".into(),
+            case_name: legacy_report.case_name,
+            pipeline: legacy_report.pipeline,
+            tag: legacy_report.tag,
+            model: legacy_report.model,
+            elapsed_secs: legacy_report.elapsed_secs,
+            hard_score: legacy_report.metrics.hard_score,
+            metrics: legacy_report.metrics,
+            judge: legacy_report.judge,
+            report_rel_path: "legacy/report.html".into(),
+        };
+        let lb_path =
+            write_leaderboard_artifacts(tmp.path(), "20261213-120001", &[row]).expect("write legacy lb");
+        assert!(lb_path.exists());
+    }
 }

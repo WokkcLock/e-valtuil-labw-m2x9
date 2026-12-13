@@ -1,8 +1,49 @@
 name = "shoshimin"
 title = "小市民系列 05：巴黎马卡龙之谜（米泽穗信）"
 description = "日式日常推理文艺轻小说；重点考察人物礼貌口吻与语气区分、法式甜品专名策略、敬称翻译与省略主语还原。"
+source_language = "Japanese"
 source_epub = "datasets/shoshimin-src.epub"
 reference_epub = "datasets/shoshimin-ref.epub"
 reference_chapter_offset = 2
 default_chapters = [0]
 style_tags = ["日系日常推理", "文艺克制", "强人物口吻"]
+
+[[golden_terms]]
+source = "小佐内"
+acceptable_targets = ["小佐内"]
+note = "主角姓氏（小佐内由纪）"
+
+[[golden_terms]]
+source = "小鳩"
+acceptable_targets = ["小鸠", "小鳩"]
+note = "主角姓氏（小鸠常悟朗）"
+
+[[golden_terms]]
+source = "健吾"
+acceptable_targets = ["健吾"]
+note = "主要角色名（堂岛健吾）"
+
+[[golden_terms]]
+source = "オルカ"
+acceptable_targets = ["ORCA", "Orca", "奥尔卡", "奥卡"]
+note = "地方甜品情报迷你杂志名"
+
+[[golden_terms]]
+source = "マカロン"
+acceptable_targets = ["马卡龙", "馬卡龍"]
+note = "全书核心法式甜点名"
+
+[[golden_terms]]
+source = "古城春臣"
+acceptable_targets = ["古城春臣"]
+note = "登场人物（古城）"
+
+[[golden_terms]]
+source = "田坂瑠璃子"
+acceptable_targets = ["田坂琉璃子", "田坂瑠璃子"]
+note = "登场人物（田坂）"
+
+[[golden_terms]]
+source = "木良市"
+acceptable_targets = ["木良市"]
+note = "故事发生地城市名"

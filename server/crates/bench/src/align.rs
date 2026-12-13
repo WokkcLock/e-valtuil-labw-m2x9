@@ -61,7 +61,7 @@ fn parse_subsection_header_line(line: &str) -> Option<usize> {
             _ => return None,
         }
     }
-    normalized.parse::<usize>().ok().filter(|&n| n >= 1 && n <= 99)
+    normalized.parse::<usize>().ok().filter(|n| (1..=99).contains(n))
 }
 
 /// 按小节标题行将整章切分为有序小节列表（要求至少出现 2 个严格递增的小节号，防误切普通数字）。

@@ -1,6 +1,7 @@
 name = "instant-death"
 title = "秒杀外挂 12（藤孝刚志）"
 description = "异世界奇幻轻小说；重点考察多角色出场、技能/设定专名高密度一致性与跨章节长文防漂移。"
+source_language = "Japanese"
 source_epub = "datasets/instant-death-src.epub"
 default_chapters = [0, 1]
 style_tags = ["异世界轻小说", "高密度专名", "多角色群像"]
