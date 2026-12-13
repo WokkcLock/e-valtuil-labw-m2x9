@@ -1,0 +1,1163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinguaGacha 翻译流水线与质量评估全景</title>
+  <style>
+    :root {
+      --background: #f4f6f9;
+      --card: #ffffff;
+      --sidebar: #f8fafc;
+      --foreground: #181b20;
+      --muted-foreground: #5b6370;
+      --code-foreground: #1e293b;
+      --border: #d8dee6;
+      --card-border: #e5e9f0;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #15803d;
+      --warning: #c2410c;
+      --error: #dc2626;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --background: #0f1217;
+        --card: #161b22;
+        --sidebar: #1c222b;
+        --foreground: #e6edf3;
+        --muted-foreground: #93a0b2;
+        --code-foreground: #dce6f2;
+        --border: #303846;
+        --card-border: #252c37;
+        --primary: #58a6ff;
+        --primary-foreground: #0b111a;
+        --success: #4ade80;
+        --warning: #fb923c;
+        --error: #f87171;
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --background: #0f1217;
+      --card: #161b22;
+      --sidebar: #1c222b;
+      --foreground: #e6edf3;
+      --muted-foreground: #93a0b2;
+      --code-foreground: #dce6f2;
+      --border: #303846;
+      --card-border: #252c37;
+      --primary: #58a6ff;
+      --primary-foreground: #0b111a;
+      --success: #4ade80;
+      --warning: #fb923c;
+      --error: #f87171;
+      color-scheme: dark;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      background: var(--background);
+      color: var(--foreground);
+      margin: 0;
+      padding: 1rem;
+      -webkit-font-smoothing: antialiased;
+    }
+    @media (min-width: 640px) { body { padding: 1.5rem; } }
+    button { font: inherit; color: inherit; cursor: pointer; background: none; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    h1, h2, h3, p, ul, ol, pre { margin: 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 0.08rem 0.3rem;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--foreground) 7%, transparent);
+    }
+    pre code { background: none; padding: 0; }
+    .max-w-6xl { max-width: 72rem; }
+    .mx-auto { margin-left: auto; margin-right: auto; }
+    .m-0 { margin: 0; }
+    .w-full { width: 100%; }
+    .min-w-0 { min-width: 0; }
+    .hidden { display: none !important; }
+    .flex { display: flex; }
+    .flex-col { flex-direction: column; }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-center { align-items: center; }
+    .items-start { align-items: flex-start; }
+    .justify-between { justify-content: space-between; }
+    .grid { display: grid; }
+    .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    @media (min-width: 768px) {
+      .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .md\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .md\:grid-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1024px) {
+      .lg\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .gap-1 { gap: 0.25rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-3 { gap: 0.75rem; }
+    .gap-4 { gap: 1rem; }
+    .space-y-1 > :not(:first-child) { margin-top: 0.25rem; }
+    .space-y-1\.5 > :not(:first-child) { margin-top: 0.375rem; }
+    .space-y-2 > :not(:first-child) { margin-top: 0.5rem; }
+    .space-y-2\.5 > :not(:first-child) { margin-top: 0.625rem; }
+    .space-y-3 > :not(:first-child) { margin-top: 0.75rem; }
+    .space-y-4 > :not(:first-child) { margin-top: 1rem; }
+    .space-y-5 > :not(:first-child) { margin-top: 1.25rem; }
+    .p-2\.5 { padding: 0.625rem; }
+    .p-3 { padding: 0.75rem; }
+    .p-3\.5 { padding: 0.875rem; }
+    .p-4 { padding: 1rem; }
+    @media (min-width: 640px) {
+      .sm\:p-5 { padding: 1.25rem; }
+      .sm\:p-6 { padding: 1.5rem; }
+    }
+    .px-1 { padding-left: 0.25rem; padding-right: 0.25rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+    .px-3\.5 { padding-left: 0.875rem; padding-right: 0.875rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .py-2\.5 { padding-top: 0.625rem; padding-bottom: 0.625rem; }
+    .pt-1 { padding-top: 0.25rem; }
+    .pt-2 { padding-top: 0.5rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
+    .pl-4 { padding-left: 1rem; }
+    .pr-2 { padding-right: 0.5rem; }
+    .pr-3 { padding-right: 0.75rem; }
+    .mt-0\.5 { margin-top: 0.125rem; }
+    .mt-1 { margin-top: 0.25rem; }
+    .mt-auto { margin-top: auto; }
+    .rounded { border-radius: 0.25rem; }
+    .rounded-md { border-radius: 0.375rem; }
+    .rounded-lg { border-radius: 0.5rem; }
+    .rounded-xl { border-radius: 0.75rem; }
+    .border { border: 1px solid var(--border); }
+    .border-t { border-top: 1px solid var(--card-border); }
+    .border-b { border-bottom: 1px solid var(--card-border); }
+    .border-\[var\(--border\)\] { border-color: var(--border); }
+    .border-\[var\(--card-border\)\] { border-color: var(--card-border); }
+    .bg-\[var\(--background\)\] { background: var(--background); }
+    .bg-\[var\(--card\)\] { background: var(--card); }
+    .bg-\[var\(--sidebar\)\] { background: var(--sidebar); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); }
+    .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); }
+    .text-\[var\(--code-foreground\)\] { color: var(--code-foreground); }
+    .text-\[var\(--primary\)\] { color: var(--primary); }
+    .text-\[var\(--warning\)\] { color: var(--warning); }
+    .text-\[var\(--error\)\] { color: var(--error); }
+    .text-xs { font-size: 0.75rem; line-height: 1.45; }
+    .text-sm { font-size: 0.875rem; line-height: 1.5; }
+    .text-base { font-size: 1rem; line-height: 1.5; }
+    .text-lg { font-size: 1.125rem; line-height: 1.4; }
+    @media (min-width: 640px) {
+      .sm\:text-sm { font-size: 0.875rem; line-height: 1.5; }
+      .sm\:text-base { font-size: 1rem; line-height: 1.5; }
+      .sm\:text-xl { font-size: 1.25rem; line-height: 1.35; }
+    }
+    .font-medium { font-weight: 500; }
+    .font-semibold { font-weight: 600; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .tracking-tight { letter-spacing: -0.015em; }
+    .leading-relaxed { line-height: 1.625; }
+    .text-left { text-align: left; }
+    .whitespace-nowrap { white-space: nowrap; }
+    .overflow-x-auto { overflow-x: auto; }
+    .list-disc { list-style-type: disc; }
+    .list-decimal { list-style-type: decimal; }
+    .align-top { vertical-align: top; }
+    .border-collapse { border-collapse: collapse; }
+    .divide-y > :not(:first-child) { border-top: 1px solid var(--card-border); }
+    .toolbar-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.3rem 0.65rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+      color: var(--foreground);
+      font-size: 0.75rem;
+      font-weight: 500;
+      text-decoration: none;
+      transition: border-color 0.14s ease;
+    }
+    .toolbar-chip:hover {
+      border-color: var(--primary);
+      text-decoration: none;
+    }
+    .tab-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .node-card {
+      transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .node-card:hover {
+      transform: translateY(-1px);
+    }
+    .node-selected {
+      border-color: var(--primary) !important;
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 28%, transparent);
+    }
+    .node-dashed {
+      border-style: dashed;
+    }
+    .badge-ok {
+      color: var(--success);
+      border: 1px solid color-mix(in srgb, var(--success) 40%, transparent);
+      background: color-mix(in srgb, var(--success) 12%, transparent);
+    }
+    .badge-warn {
+      color: var(--warning);
+      border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+      background: color-mix(in srgb, var(--warning) 12%, transparent);
+    }
+    .badge-err {
+      color: var(--error);
+      border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+      background: color-mix(in srgb, var(--error) 12%, transparent);
+    }
+    .badge-info {
+      color: var(--primary);
+      border: 1px solid color-mix(in srgb, var(--primary) 45%, transparent);
+      background: color-mix(in srgb, var(--primary) 12%, transparent);
+    }
+    .badge-muted {
+      color: var(--muted-foreground);
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+    }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 sm:p-6">
+  <div class="max-w-6xl mx-auto space-y-5">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1 min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-xs font-mono px-2 py-0.5 rounded badge-info">Batch Pipeline + Agent Review 双轨架构</span>
+            <span class="text-xs text-[var(--muted-foreground)] font-mono">LinguaGacha/src/backend/ · builtin/skills/</span>
+          </div>
+          <h1 class="text-lg sm:text-xl font-semibold tracking-tight">LinguaGacha 翻译流水线与质量评估全景</h1>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            以「<strong>AST 细粒度条目抽取 → 精确 Token 切块 + 双向滑窗 → 译前投影/保护 → 并发 JSONL 翻译 + 对半拆块重试 → 译后形态恢复 → 6 维程序警告 + Agent 自启发审校循环</strong>」为核心的本地桌面翻译引擎。点击下方节点或切换标签页可逐层拆解源码细节。
+          </p>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap">
+          <a href="./pipeline-comparison.html" class="toolbar-chip">⇄ 双流水线对比</a>
+          <button id="theme-toggle" type="button" class="toolbar-chip">🌓 切换主题</button>
+        </div>
+      </div>
+
+      <!-- Verified Default Config Pills -->
+      <div class="pt-2 border-t border-[var(--card-border)] flex flex-wrap gap-2 text-xs">
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          默认切块阈值：<strong class="font-mono">768</strong> input tokens / unit
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          上下文滑窗：<strong class="font-mono">precedings + followings</strong>（只读，默认 0 行可配）
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          自适应并发：<strong class="font-mono">4</strong> 初始 → <strong class="font-mono">[1, 16]</strong> + 阶梯冷却 <strong class="font-mono">15/30/60s</strong>
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          失败收敛：对半切 <strong class="font-mono">2</strong> 轮 → 单条重试 <strong class="font-mono">1</strong> 次
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          批量写库窗口：<strong class="font-mono">500ms</strong> 聚合提交
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          质量闭环：<strong class="font-mono">6 维程序警告</strong> + <strong class="font-mono">Agent 种子审校</strong>
+        </span>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="flex gap-2 overflow-x-auto whitespace-nowrap pt-1" role="tablist">
+        <button data-tab="flow" class="tab-btn tab-active px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)]">
+          1. 流水线交互图 (点击节点探查)
+        </button>
+        <button data-tab="prompt" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          2. 上下文与 JSONL Prompt 解剖
+        </button>
+        <button data-tab="quality" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          3. 双层质量评估与审校闭环
+        </button>
+        <button data-tab="runtime" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          4. 并发调度、重试收敛与设计边界
+        </button>
+      </nav>
+    </header>
+
+    <!-- ================= TAB 1: PIPELINE FLOW ================= -->
+    <section id="panel-flow" class="tab-panel space-y-4">
+      <!-- Legend -->
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)] px-1">
+        <span>点击任意阶段节点，在下方查看它的代码入口、输入输出、实现机制与设计约束：</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2 py-0.5 rounded badge-ok">批量流水线核心</span>
+          <span class="px-2 py-0.5 rounded badge-info">Agent 协作增强</span>
+          <span class="px-2 py-0.5 rounded badge-warn">零成本确定性规则</span>
+        </div>
+      </div>
+
+      <!-- 5 Stage Columns -->
+      <div class="grid grid-cols-1 md:grid-cols-5 gap-3">
+
+        <!-- Stage 0 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 0 · 解析与术语</span>
+            <span class="font-mono">入库/前置</span>
+          </div>
+          <button data-node="ast_extract" class="node-card node-selected text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">AST 细粒度条目抽取</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">批处理</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">按段落/对话节点存为 <code>Item</code>（含正文、姓名与回放定位）</p>
+          </button>
+          <button data-node="agent_glossary" class="node-card node-dashed text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">Agent 术语提取 (可选)</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-info">Agent</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">≥3 区域分散采样 + 种子账本全书检索，按适用条件写入 <code>glossary</code></p>
+          </button>
+          <div class="text-xs text-[var(--muted-foreground)] pt-1 mt-auto border-t border-[var(--card-border)]">
+            批量翻译与术语整理<strong>彼此解耦</strong>：未建术语表也可直接开翻，按需随时补录。
+          </div>
+        </div>
+
+        <!-- Stage 1 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 1 · 规划与滑窗</span>
+            <span class="font-mono">Planner</span>
+          </div>
+          <button data-node="planner" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">精确 Token 切块</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">批处理</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">Worker 真实分词计数 + <code>TokenCountCache</code>，按 768 token / 行数 / 文件边界打包</p>
+          </button>
+          <button data-node="sliding_window" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">双向只读前后文</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">批处理</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]"><code>scan_context</code> 在同文件内采集 <code>precedings</code> + <code>followings</code>，遇空行止步</p>
+          </button>
+          <button data-node="glossary_activate" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">按块动态激活术语</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">0 Token</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">仅注入本块原文实际命中的术语条目，降低输入噪声与上下文占用</p>
+          </button>
+        </div>
+
+        <!-- Stage 2 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 2 · 译前与 Prompt</span>
+            <span class="font-mono">Pre-Pipe</span>
+          </div>
+          <button data-node="pre_pipeline" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">译前投影、保护与替换</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">0 Token</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">预过滤纯符号条 + 资源引用扁平编号 + 控制符保护 + 译前正则替换</p>
+          </button>
+          <button data-node="prompt_builder" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">PromptBuilder 极简指令</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">批处理</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">System 放静态 9 条准则 + <code>&lt;why&gt;</code>；User 放前后文 / 命中术语 / JSONL 输入</p>
+          </button>
+        </div>
+
+        <!-- Stage 3 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 3 · 并发执行与恢复</span>
+            <span class="font-mono">WorkUnit</span>
+          </div>
+          <button data-node="request_pool" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">自适应并发配额池</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">批处理</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">按接入点+模型+凭据分桶；429/故障触发阶梯冷却 15/30/60s 与单探针恢复</p>
+          </button>
+          <button data-node="jsonl_decode" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">JSONL 解码 &amp; ID 验真</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">防漏句</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">剥离 <code>&lt;why&gt;</code> → 逐行 <code>jsonrepair</code> → 严查 <code>request_id</code> 缺失与重复</p>
+          </button>
+          <button data-node="halving_retry" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">对半拆块高优重试</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">批处理</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">仅把未成功条目对半拆 2 轮 → 降级单条重试 1 次，插队优先收敛</p>
+          </button>
+          <button data-node="post_pipeline" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">译后确定性形态恢复</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">0 Token</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">修复首尾「」引号/圆圈数字/反斜杠长度/保护段 + 500ms 聚合落库</p>
+          </button>
+        </div>
+
+        <!-- Stage 4 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 4 · 双层质量闭环</span>
+            <span class="font-mono">Quality</span>
+          </div>
+          <button data-node="proofread_eval" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">6 维程序警告扫描</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">0 Token</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">字素外文残留 / 标点序列错配 / 行数 / 降噪相似度 / 术语 / 保护结构</p>
+          </button>
+          <button data-node="seed_review" class="node-card node-dashed text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">Agent 自启发种子审校</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-info">Agent</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">由 <code>warnings</code> 或分散采样起手 → 提炼 <code>seed</code> 写账本 → 全书脚本横扫 ≥2 轮</p>
+          </button>
+          <button data-node="writing_guide" class="node-card node-dashed text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">Writing-Guide 判据库</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-info">5 维标准</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">命题施事/否定作用域 + 人物声纹 + 6 类中文翻译腔重铸表</p>
+          </button>
+        </div>
+
+      </div>
+
+      <!-- Node Detail Inspector -->
+      <div id="node-detail" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <!-- Populated by JS -->
+      </div>
+    </section>
+
+    <!-- ================= TAB 2: PROMPT & CONTEXT ANATOMY ================= -->
+    <section id="panel-prompt" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div>
+          <h2 class="text-base font-semibold">四层 Prompt 组织：静态系统指令 + 全动态 User 载荷</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-1">
+            <code>PromptBuilder</code> 将整本书不变的翻译规则、输出协议全部收敛在 <code>system</code> 消息中，而把所有随 WorkUnit 变化的上下文字段（前后文、命中术语、控制符示例、待译 JSONL）全部放入 <code>user</code> 消息，以最大化前缀 KV Cache 命中率。
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 1 · 极简稳定 System Prompt（跨全书 100% 静态）</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-ok">高缓存命中</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>由 <code>prefix.txt</code> + <code>中文.txt</code>（9 条高密度准则，可由用户自定义覆盖）+ 可选 <code>thinking.txt</code>（<code>&lt;why&gt;</code> 块）+ <code>suffix.txt</code>（JSONLINE 契约）拼装。</li>
+              <li><strong>克制且高信噪比</strong>：不塞全局长设定或无关词条，减少规则冲突与注意力稀释。</li>
+              <li><strong>明确忠实边界</strong>：要求不自行补全残缺句、不擅自添加句末标点、不回避淡化粗俗或强烈描写、原样保留非自然语言控制符。</li>
+            </ul>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 2 · 双向只读滑窗上下文（<code>precedings</code> + <code>followings</code>）</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-ok">无写回依赖</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li><code>TranslationPlanner::scan_context</code> 从当前块首条向前、尾条向后各扫描同文件相邻条目（遇到异文件或空原文立即中止，跳过 <code>EXCLUDED</code> / <code>RULE_SKIPPED</code> / <code>LANGUAGE_SKIPPED</code>）。</li>
+              <li><strong>只传原文并标注「仅供参考」</strong>：既能靠前后文消除省略主语与指代歧义，又不依赖前一块是否已译完，整书各块可全量并发执行。</li>
+            </ul>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 3 · 按块动态激活术语（Activated Glossary）</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-warn">按需注入</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>Worker 在构造本块 Prompt 前，先拿当前块待译原文（含正文与说话人）扫描预编译的术语表，仅筛出<strong>真实命中</strong>且译文非空的词条。</li>
+              <li>格式为 <code>&lt;术语原文&gt; -&gt; &lt;术语译文&gt; #&lt;术语说明&gt;</code>，附带适用语境与对象说明，防止普通义项被误替换。</li>
+            </ul>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 4 · 逐条 ID JSONL 协议 + 可选 <code>&lt;why&gt;</code> 短思考</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-info">条目级对齐</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>每条待译文本独立占一行 JSON（<code>{"id":0,"text":"..."}</code>）；存在说话人时自动切换 <code>actor_text</code> 模式，同步输出 <code>actor</code> 与 <code>text</code>。</li>
+              <li><code>prompt_enhancement_enable = true</code>（默认开启）时，要求模型先在 <code>&lt;why&gt;...&lt;/why&gt;</code> 内写出极简「语境 + 决策」，解码器随后剥离；若 <code>&lt;why&gt;</code> 未闭合则整响应判无效，严防思考碎片混入译文。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- Real Prompt Templates Side by Side -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">真实 System Prompt 模板（中文默认预设）</h3>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">builtin/translation_prompt/</span>
+          </div>
+          <pre class="text-xs font-mono p-3 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] text-[var(--code-foreground)]">任务目标是将内容文本翻译成简体中文：
+- 结合上下文语境，正确理解主谓关系，准确使用人称代词
+- 译文生动自然，对白贴合角色口吻，叙述与说明遵循原文语体
+- 所有细节与风格必须忠实再现，露骨、粗俗或过激的描写也必须原汁原味地翻译，不得回避或淡化
+- 原文并非完整语句时译文也应如此，不得自行补全
+- 原文句末没有句号或逗号时，译文句末也不加
+- 完整翻译所有可读的自然语言内容，原样保留不承载自然语言语义的控制字符
+  - 若一条内容同时包含自然语言与控制字符，则只翻译自然语言部分
+  - 正例：对白、旁白、拟声词、语气词、专有名词、被标点符号包裹的特定词汇（如书名、引语等）
+  - 反例：变量/占位符、转义序列、标签与样式标记、代码/表达式、ID/键名/文件路径/URL
+
+输出结果前，在&lt;why&gt;&lt;/why&gt;块内按格式进行极简的**结构化思考**：
+&lt;why&gt;
+- 语境：影响理解的语境、指代、语气和主谓关系
+- 决策：结合当前指令，明确关键约束、歧义或翻译难点的处理方式
+&lt;/why&gt;
+
+然后使用JSONLINE输出翻译结果，无需额外说明或解释，格式如下：
+```jsonline
+{"id":&lt;ID&gt;,"text":"&lt;译文文本&gt;"}
+```</pre>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">真实 User Prompt 结构示例</h3>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">work-unit-prompt-builder.ts:99-234</span>
+          </div>
+          <pre class="text-xs font-mono p-3 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] text-[var(--code-foreground)]">参考前文（仅供参考）：
+（同文件前 N 条只读原文，由 preceding_lines_threshold 控制）
+
+参考后文（仅供参考）：
+（同文件后 M 条只读原文，由 following_lines_threshold 控制）
+
+术语表（根据语境与术语说明采用）&lt;术语原文&gt; -&gt; &lt;术语译文&gt; #&lt;术语说明&gt;:
+星核 -&gt; 星核 #储存魔力的核心容器，仅作专名时采用
+紅蓮の印 -&gt; 红莲之印 #火系主动技能名
+
+控制字符示例（原样保留）：
+\n, [REF_0]
+
+输入（逐条翻译，保留条内换行）：
+```jsonline
+{"id":0,"text":"「ねえ、先輩」"}
+{"id":1,"text":"「なあに」"}
+{"id":2,"text":"組んだ腕から伸びる指は細く、飾り気はなく……"}
+```</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 3: QUALITY EVALUATION & REVIEW LOOP ================= -->
+    <section id="panel-quality" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div>
+          <h2 class="text-base font-semibold">双层质量评估体系：零成本程序警告 + Agent 自启发审校</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-1">
+            LinguaGacha 面向在线生产交付，不设参考译文打分体系，而是通过「<strong>程序静态扫描产出结构化 Warning</strong> → <strong>Agent 结合上下文与 Writing-Guide 语义取证并滚动全书扫雷</strong>」两层机制实现可追踪、可回放的质量收敛。
+          </p>
+        </div>
+
+        <!-- Tier 1: 6 Warnings Grid -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">第 1 层：6 维确定性程序警告（<code>proofreading-evaluator.ts</code> · 0 Token 实时算）</h3>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">区分「事实型」与「启发型」证据</span>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3" id="warning-grid">
+            <!-- Populated by JS -->
+          </div>
+        </div>
+
+        <!-- Tier 2: Seed Loop + Writing Guide -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+          <div class="p-4 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold">第 2 层：Agent「自启发种子循环」审校流程</h3>
+              <span class="text-xs px-2 py-0.5 rounded badge-info">skills/translation/review.md</span>
+            </div>
+            <ol class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-decimal pl-4">
+              <li><strong>循环入口</strong>：优先拿第 1 层程序扫出来的 <code>warnings</code> 条目做首轮调查集；若无警告，则从至少 <strong>3 个不连续区域</strong>分散采样，避免只盯开头。</li>
+              <li><strong>语义取证</strong>：用 <code>@lg/project</code> 的 <code>queryItemContexts</code> 拉取邻近上下文，按 <code>writing-guide</code> 核对命题、指代、语气与术语条件；证据不足标为「未决」不凭空猜测。</li>
+              <li><strong>提炼种子写账本</strong>：每发现一类问题（如 <code>毎日</code> 漏译、<code>先輩</code> 称呼不统一），立刻提炼可检索特征写入 <code>work/TASKNAME-seeds.json</code>（<code>consumed: false</code>），禁止跨轮补写。</li>
+              <li><strong>全书横扫收敛</strong>：下一轮用 <code>workspace_run</code> 脚本按种子全书检索同类条目集中修正，直到本轮无新种子且账本所有种子消耗完，且强制满足 <code>completedRounds &gt;= 2</code>。</li>
+              <li><strong>翻译后专项核验</strong>：循环结束后固定执行注音检查（<code>&lt;ruby&gt;</code>/<code>\r[正文,注音]</code> 等 10 种语法）与全书 <code>name_src → name_dst</code> 姓名众数统一。</li>
+            </ol>
+          </div>
+
+          <div class="p-4 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold">Writing-Guide 6 类中文翻译腔重铸清单</h3>
+              <span class="text-xs px-2 py-0.5 rounded badge-ok">writing-guide/translation.md</span>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs border-collapse">
+                <thead>
+                  <tr class="border-b border-[var(--border)] text-left text-[var(--muted-foreground)]">
+                    <th class="py-1.5 pr-2 font-medium">问题类型</th>
+                    <th class="py-1.5 pr-2 font-medium">生硬译文</th>
+                    <th class="py-1.5 font-medium">自然重铸</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-[var(--card-border)]">
+                  <tr>
+                    <td class="py-1.5 pr-2 font-medium">领属代词冗余</td>
+                    <td class="py-1.5 pr-2 text-[var(--muted-foreground)]">他把他的手插进了他的口袋</td>
+                    <td class="py-1.5">他把手插进口袋</td>
+                  </tr>
+                  <tr>
+                    <td class="py-1.5 pr-2 font-medium">长定语左置套娃</td>
+                    <td class="py-1.5 pr-2 text-[var(--muted-foreground)]">昨天在车站遇到的戴红帽子的女孩</td>
+                    <td class="py-1.5">拆为流水句分步推进</td>
+                  </tr>
+                  <tr>
+                    <td class="py-1.5 pr-2 font-medium">万能弱动词</td>
+                    <td class="py-1.5 pr-2 text-[var(--muted-foreground)]">对计划进行了修改、作出了决定</td>
+                    <td class="py-1.5">改了计划、决定撤退</td>
+                  </tr>
+                  <tr>
+                    <td class="py-1.5 pr-2 font-medium">机械被动语态</td>
+                    <td class="py-1.5 pr-2 text-[var(--muted-foreground)]">门被他猛地推开了，灯也被打开了</td>
+                    <td class="py-1.5">他猛地推开门，按亮了灯</td>
+                  </tr>
+                  <tr>
+                    <td class="py-1.5 pr-2 font-medium">连词成对硬套</td>
+                    <td class="py-1.5 pr-2 text-[var(--muted-foreground)]">因为雨太大，所以我们取消了出行</td>
+                    <td class="py-1.5">雨太大，我们取消了出行</td>
+                  </tr>
+                  <tr>
+                    <td class="py-1.5 pr-2 font-medium">拟态词干瘪化</td>
+                    <td class="py-1.5 pr-2 text-[var(--muted-foreground)]">湿淋淋地、一抖一抖地倒在地上</td>
+                    <td class="py-1.5">浑身湿透，打着颤瘫倒在地</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Writing-Guide 5-level priority -->
+        <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold">Writing-Guide 冲突裁决优先级（<code>writing-guide/SKILL.md</code>）</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">由高到低依次覆盖</span>
+          </div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+            <strong>1. 事实与机器约束</strong>（控制符/格式语法/提交契约） → <strong>2. 用户当前要求</strong> → <strong>3. 扩展技能判据</strong> → <strong>4. 作品既有约定</strong>（已有声纹与表达习惯，但未经审校的旧残留不构成约定） → <strong>5. 默认质量判据</strong>（命题事实、身份指代、术语一致、书写系统、声纹与读感；明确声明“保护有功能的粗粝/口吃/失控，不以更通顺为由抹平”）。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 4: RUNTIME, RETRY & BOUNDARIES ================= -->
+    <section id="panel-runtime" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div>
+          <h2 class="text-base font-semibold">执行期调度、容错收敛与批处理状态流</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-1">
+            批量翻译引擎将“吞吐与格式收敛”和“高阶语义审校”彻底切分：批量层只追求稳定并发、零浪费落库与有界收敛，语义层全部交给 Agent 闭环。
+          </p>
+        </div>
+
+        <div class="space-y-3">
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 1 层：TranslationPipeline 双队列调度与 500ms 聚合写库</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-ok">translation-pipeline.ts</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              维护普通队列 <code>queue</code> 与高优队列 <code>retry_queue</code>，每次调度优先消费 <code>retry_queue</code> 以确保异常块尽快收敛。每个 WorkUnit 产出的成功条目与 Token 用量进入 <code>commit_queue</code>，按 <code>500ms</code> 固定窗口（每秒最多 2 次）批量事务落库，避免高并发下 SQLite 写放大；上游取消信号触发时立即清空待发队列并等待在途任务自然收束。
+            </p>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 2 层：部分成功即落库 + 对半拆块重试（Halving Retry）</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-ok">translation-retry.ts</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              一个批次里哪怕有部分条目丢 <code>request_id</code>、重复 ID 或译文为空，通过校验的其余条目也会立刻标记 <code>PROCESSED</code> 落库，<strong>绝不整批返工</strong>。仅剩余 <code>NONE</code> 条目进入重试计划：前 2 轮按 <code>Math.ceil(n / 2)</code> 对半拆块，拆到第 3 轮或单条后执行单条重试（上限 1 次），仍失败则计入 <code>exhausted_item_ids</code> 明确结算，防止死循环烧额度。
+            </p>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 3 层：BatchRequestPool 共享配额桶与冷却探针状态机</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-info">batch-request-pool.ts &amp; request-rate.ts</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              按 <code>[base_url, model_id, api_key]</code> 归并同接入点配额桶，多任务共享限流状态。未手配并发/RPM 时从初始并发 <code>4</code> 自动在 <code>[1, 16]</code> 间动态探测，并内置隐藏 RPS 令牌桶平滑启动节奏。遇到 429 或上游连续故障时通道进入 <code>ready → draining → cooling (15s / 30s / 60s) → probing</code> 状态机，冷却结束后只放 1 个探针请求验证恢复，彻底避免并发惊群。
+            </p>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 4 层：译后确定性形态恢复（证据充分才改写）</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-warn">translation-output-restoration.ts</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              仅在输出行数与准备行数严格一致时逐行触发恢复：删除模型多余生成的保护段（仅当期望序列构成实际序列子序列时）→ 恢复反斜杠转义段长度 → 恢复圆圈数字 ①~㊿ → 恢复首尾边界引号与稳定标点形态（CJK 目标自动把 “” 归一为 「」）。每项规则都要求总量或位置证据唯一可解释，宁可保守放过也不误伤正文。
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Design Boundaries / Trade-offs -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div>
+          <h2 class="text-base font-semibold">LinguaGacha 自身的架构取舍与边界</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+            理解这些刻意取舍，有助于明白为什么它的批量流水线如此轻快，以及哪些能力刻意留给了 Agent 或人工校对。
+          </p>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3" id="boundary-list">
+          <!-- Populated by JS -->
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const NODES = {
+      ast_extract: {
+        title: "STAGE 0 · AST 细粒度条目抽取 (epub-ast.ts / FileFormat)",
+        badge: ["批处理基石", "badge-ok"],
+        code: "src/backend/file/epub/epub-format.ts → epub-ast.ts / epub-writer.ts",
+        io: "输入：EPUB / 游戏脚本 / 字幕 / MD 原文件 ｜ 输出：带位置与说话人元数据的细粒度 Item 列表（写入本地 .lg SQLite）",
+        mechanism: [
+          "解析 EPUB DOM AST，按自然段落/标题节点抽取为独立 Item，并保留可回放定位路径；导出时直接回写原 EPUB 骨架，一键生成纯译文版与双语对照版。",
+          "每条 Item 独立维护 status（NONE / PROCESSED / EXCLUDED / RULE_SKIPPED / LANGUAGE_SKIPPED）以及正文 src/dst 与说话人 name_src/name_dst。"
+        ],
+        design_notes: [
+          "按文档自然节点（段落/台词行）建条目而非按固定字数切块，能天然保住对话引号、段落结构与章节标题。",
+          "副作用：单条 Item 往往很短（一句话或一段对话），因此必须配合后续的 Planner 拼块打包与滑窗上下文来补齐语境。"
+        ]
+      },
+      agent_glossary: {
+        title: "STAGE 0 · Agent 术语提取与整理 (可选 · 种子循环)",
+        badge: ["Agent 增强", "badge-info"],
+        code: "builtin/skills/glossary/SKILL.md → references/extract.md & rule.md",
+        io: "输入：全工程 Item 快照 ｜ 输出：带适用条件说明（info）的 glossary 条目，由用户手动或自动审批写入",
+        mechanism: [
+          "从至少 3 个不连续的内容区域分散采样起手，结合 workspace_run 脚本对全书检索候选词的共现语境、角色关系与构词派生。",
+          "每条术语不仅存 src → dst，还强制记录 info（对象身份与适用条件），并由种子账本驱动至少 2 轮查漏补缺。"
+        ],
+        design_notes: [
+          "批量翻译与术语整理彻底解耦：未提取术语时用户也能零等待启动批量翻译；需要精翻时再由 Agent 先补术语表。",
+          "术语提取聚焦实体名称、称谓与适用条件，默认不生成全局叙事文风或角色声纹档案。"
+        ]
+      },
+      planner: {
+        title: "STAGE 1 · 后台精确 Token 切块 (TranslationPlanner)",
+        badge: ["批处理核心", "badge-ok"],
+        code: "src/backend/batch-translation/planning/translation-planner.ts:43-210",
+        io: "输入：待译 Item 列表 + 模型 threshold ｜ 输出：TranslationContext[] 工作单元列表",
+        mechanism: [
+          "通过独立 PlanningWorkerPool 在后台线程精确计算每条原文 token 数，并用 TokenCountCache 按相同原文去重复用，每 1024 条主动让出事件循环防界面卡顿。",
+          "同时受三个上限约束：input_token_limit（默认 768）、line_limit = max(8, limit/16) 以及 file_path 文件边界（绝不跨文件混包）。"
+        ],
+        design_notes: [
+          "小块切分（768 token / 几十行）让模型注意力集中在局部语境，显著降低长输出中途丢条目、乱序与截断概率。",
+          "代价是总请求次数增加，因此需要静态 System Prompt 吃缓存 + 高并发配额池来摊薄耗时。"
+        ]
+      },
+      sliding_window: {
+        title: "STAGE 1 · 双向只读前后文滑窗 (scan_context)",
+        badge: ["解耦并发", "badge-ok"],
+        code: "src/backend/batch-translation/planning/translation-planner.ts:212-238",
+        io: "输入：当前块首尾索引 + preceding/following 阈值 ｜ 输出：只读 precedings[] 与 followings[] 原文上下文",
+        mechanism: [
+          "从当前块第一条向前、最后一条向后在同文件内收集相邻原文作为只读参考；自动跳过 EXCLUDED / RULE_SKIPPED / LANGUAGE_SKIPPED 条目。",
+          "遇到异文件边界或空白原文（场景分隔）立即截断扫描，防止把无关场景塞入参考上下文。"
+        ],
+        design_notes: [
+          "只读原文参考不依赖前一块的译文结果，从架构上消除了块间串行数据依赖，使整书所有工作单元能够全量并发。",
+          "注意：setting.ts 中 preceding_lines_threshold 和 following_lines_threshold 默认值为 0，需要按需配置开启；Sakura 模型专用模式强制关闭滑窗。"
+        ]
+      },
+      glossary_activate: {
+        title: "STAGE 1 · 按块动态激活术语 (resolve_activated_glossary_entries)",
+        badge: ["0 Token 降噪", "badge-warn"],
+        code: "src/backend/batch-translation/work-unit/runners/translation-runner.ts:432-454",
+        io: "输入：全书术语表 + 当前块 items ｜ 输出：仅命中当前块原文的术语子集",
+        mechanism: [
+          "在 Worker 处理当前块前编译术语匹配器，扫描本块所有待译条目（包含正文与说话人姓名），仅提取实际命中的条目。",
+          "过滤掉 dst 为空的未定稿词条，再按原顺序格式化写入 User Prompt。"
+        ],
+        design_notes: [
+          "面对几百上千条大型游戏/长篇术语表时，按块动态激活避免每次请求都被无关词条撑爆上下文并干扰模型注意力。",
+          "因为命中词条随块变化，所以放在 User Prompt 而非 System Prompt，确保 System 前缀始终保持 100% 静态可缓存。"
+        ]
+      },
+      pre_pipeline: {
+        title: "STAGE 2 · 译前投影、保护与替换 (TranslationPrePipeline)",
+        badge: ["0 Token 预处理", "badge-warn"],
+        code: "src/backend/batch-translation/work-unit/pipeline/translation-pre-pipeline.ts",
+        io: "输入：原始 Item + 质量规则快照 ｜ 输出：TranslationPrePipelineContext（含逐行状态与还原映射）",
+        mechanism: [
+          "先经预过滤器筛选待译字段，若整条正文与姓名均无需翻译（纯符号/纯数字/非源语），直接写回原文并标为 PROCESSED 跳过 LLM 请求。",
+          "对需译文本按固定顺序执行：资源引用扁平化编号投影 → 文本保护规则切分 → 译前正则替换；逐行标记 translatable 或 preserved，并将保护段样本传给 PromptBuilder。"
+        ],
+        design_notes: [
+          "单个 WorkUnit 内资源引用按统一递增序号投影（包含只读上下文），保证还原映射无冲突且全程可逆。",
+          "同一份 TextPreserveRule 与逐行准备结果被译前、译后与校对警告三处共享，避免规则口径漂移。"
+        ]
+      },
+      prompt_builder: {
+        title: "STAGE 2 · 极简提示词与 JSONL 协议 (PromptBuilder)",
+        badge: ["高信噪比", "badge-ok"],
+        code: "src/backend/batch-translation/work-unit/work-unit-prompt-builder.ts",
+        io: "输入：本块 items + 滑窗上下文 + 激活术语 + 控制符示例 ｜ 输出：system + user 双消息",
+        mechanism: [
+          "System Prompt 极其凝练（默认中文规则仅 9 条），跨整本书完全静态；支持可选 <why> 结构化短思考块引导语境与翻译决策。",
+          "按条目是否含说话人自动切换 text 或 actor_text 两种 JSONL 协议；遇到 SakuraLLM 时切换为专用轻小说纯文本行对齐协议。"
+        ],
+        design_notes: [
+          "把模型输入说明与 UI 界面语言解耦（仅保留中英两套模板语言），防止同一请求混杂多种提示语种。",
+          "每条文本独立成一行 JSON，单行语法瑕疵不会连累同批其他条目解析。"
+        ]
+      },
+      request_pool: {
+        title: "STAGE 3 · 自适应并发与阶梯冷却池 (BatchRequestPool)",
+        badge: ["高吞吐容错", "badge-ok"],
+        code: "src/backend/batch-task/batch-request-pool.ts & request-rate.ts",
+        io: "输入：多任务共享的模型接入点请求 ｜ 输出：限流派发、故障冷却与单探针恢复",
+        mechanism: [
+          "按 [base_url, model_id, api_key] 归并共享配额桶；未手配并发/RPM 时从初始并发 4 起步，在 [1, 16] 内自动探测并由隐藏 RPS 令牌桶平滑启动。",
+          "遇 429 或连续故障时按 ready → draining → cooling (15s / 30s / 60s) → probing 流转，冷却结束后仅放 1 个探针请求验证恢复。"
+        ],
+        design_notes: [
+          "一波在途并发同时报 429 时只计一次故障升级，防止单次限流瞬间把冷却拉满到 60 秒。",
+          "批量翻译与 Agent 批量请求共用同一套接入点配额桶，避免并行任务互相挤爆同一 API Key。"
+        ]
+      },
+      jsonl_decode: {
+        title: "STAGE 3 · JSONL 容错解码与 ID 验真 (response-decoder.ts)",
+        badge: ["防漏句", "badge-warn"],
+        code: "src/backend/batch-translation/work-unit/response/response-decoder.ts & translation-runner.ts:321-343",
+        io: "输入：模型原始文本 ｜ 输出：通过 ID 唯一性与非空校验的 TranslationDecodedItem[]",
+        mechanism: [
+          "先剥离开头所有 <why>...</why> 思考块；若 <why> 未闭合则直接清空译文判无效，严防思考半成品误入库。",
+          "逐行用 jsonrepair 解析 JSON 对象并忽略杂音行；随后校验 request_id 唯一性（重复 ID 双方作废）以及必填正文/姓名非空，合法条目即刻放行。"
+        ],
+        design_notes: [
+          "每条自然段/对话都有独立整数 request_id，哪怕中间少吐一行或错位，立刻能精确锁定缺失的是哪一条。",
+          "单条解析失败只影响该条自身，同批其余校验通过的条目直接落库不返工。"
+        ]
+      },
+      halving_retry: {
+        title: "STAGE 3 · 失败对半拆块高优重试 (plan_translation_retry)",
+        badge: ["精准收敛", "badge-ok"],
+        code: "src/backend/batch-translation/planning/translation-retry.ts:1-40",
+        io: "输入：原上下文 + 本轮返回 items ｜ 输出：高优 retry_contexts[] 或 exhausted_item_ids[]",
+        mechanism: [
+          "只收集本轮仍为 NONE 的失败条目，按 Math.ceil(n / 2) 对半拆分（最多 2 轮对半），超过后降级为单条独立重试（最多 1 次）。",
+          "生成的重试任务排入优先于主队列的 retry_queue，单条耗尽后记入 exhausted_item_ids 交由上层统计而不死循环。"
+        ],
+        design_notes: [
+          "源码明确注释：「质量控制已转到 AGENT 流程，批量翻译只做有限收敛」——批处理重试只解决结构/解析/漏翻失败，不承担语义润色。",
+          "注意：拆出的 retry_contexts 会清空 precedings 与 followings（置空数组），换取更轻、更易收敛的重试载荷。"
+        ]
+      },
+      post_pipeline: {
+        title: "STAGE 3 · 译后确定性形态恢复 (TranslationPostPipeline)",
+        badge: ["0 Token 精修", "badge-warn"],
+        code: "src/backend/batch-translation/work-unit/pipeline/translation-post-pipeline.ts & translation-output-restoration.ts",
+        io: "输入：逐行译文 + 译前上下文 ｜ 输出：形态恢复后的 dst / name_dst，每 500ms 聚合落库",
+        mechanism: [
+          "仅在输出行数与 prepared_lines 数量一致时执行逐行恢复：删多余保护段 → 恢复反斜杠转义长度 → 恢复圆圈数字 ①~㊿ → 恢复首尾边界引号与稳定标点形态（CJK 目标把 “” 归一为 「」）。",
+          "保留每行原始首尾缩进空白，执行用户译后替换规则并还原资源引用，最终汇入 500ms 批量提交窗口写入 SQLite。"
+        ],
+        design_notes: [
+          "所有标点与数字恢复都严格遵守「总量/位置证据唯一可解释才改写」原则（can_restore_by_total_count），绝不做盲目全局替换。",
+          "若模型改变了行数导致无法逐行对应，则安全跳过逐行恢复，仅执行译后替换与资源引用还原，并留给第 4 阶段的 LINE_COUNT_MISMATCH 警告标记。"
+        ]
+      },
+      proofread_eval: {
+        title: "STAGE 4 · 6 维确定性程序警告引擎 (ProofreadingEvaluator)",
+        badge: ["0 Token 质量雷达", "badge-warn"],
+        code: "src/shared/proofreading/proofreading-evaluator.ts & translation-quality-rules.ts & punctuation-structure.ts",
+        io: "输入：单条 Item + 质量规则快照 ｜ 输出：排序后的 ProofreadingWarning[] + glossary_applications",
+        mechanism: [
+          "对每条已译正文（dst）与姓名（name_dst）实时计算 6 项警告：FOREIGN_CHAR_RESIDUE、TEXT_PRESERVE、PUNCTUATION_MISMATCH、LINE_COUNT_MISMATCH、SIMILARITY、GLOSSARY。",
+          "评估结果由校对表格、统计侧栏与 Agent 审校三方共用，确保人工与 AI 基于同一套字段级事实工作。"
+        ],
+        design_notes: [
+          "明确区分「事实型」（确定书写/结构错）与「启发型」（候选线索，允许合理误报）两类警告，降低审校误杀。",
+          "跳过态条目（NONE / RULE_SKIPPED / LANGUAGE_SKIPPED / EXCLUDED）只入筛选统计，不产生无效警告。"
+        ]
+      },
+      seed_review: {
+        title: "STAGE 4 · Agent 自启发种子审校循环 (review.md)",
+        badge: ["系统性扫雷", "badge-info"],
+        code: "builtin/skills/translation/references/review.md:17-124",
+        io: "输入：程序 warnings / 分散采样 + 种子账本 work/*-seeds.json ｜ 输出：带证据链的批量修订提交",
+        mechanism: [
+          "结合脚本全量检索与对话语义判断：从 warnings 或 ≥3 个不连续区域采样发现线索，每确认一个问题就提炼可检索特征（seed）写入账本，下轮全书检索同类条目集中修正。",
+          "收敛条件三者齐备：① 任务目标完成；② 本轮无新种子且旧种子全部 consumed = true；③ 至少执行 2 轮（completedRounds >= 2）；结束后必做注音检查与全书姓名众数统一。"
+        ],
+        design_notes: [
+          "不靠昂贵的逐条通读全书，而是把单点错误放大为全书模式检索（扩展同类 / 核验差异 / 追查关联），兼顾覆盖度与成本。",
+          "每轮必须实时更新种子账本并核对最新快照回执，证据不足的歧义条目记为「未决」而非强行猜改。"
+        ]
+      },
+      writing_guide: {
+        title: "STAGE 4 · 五维翻译质量判据库 (writing-guide)",
+        badge: ["审校宪章", "badge-info"],
+        code: "builtin/skills/writing-guide/SKILL.md & references/translation.md",
+        io: "定位：独立完备的翻译与审校通用判据，被 translation / glossary / review 技能统一加载引用",
+        mechanism: [
+          "定义 5 项核心审校维度：命题与事实（施动者/承受者/修饰与否定作用域）、身份与指代、术语与一致性、书写系统与注音规则、声纹与去翻译腔。",
+          "内置 6 类中文翻译腔重铸对照表，并确立 5 级冲突优先级，明确「保护有功能的质感」（不以更通顺为由抹平口吃、粗粝或失控）。"
+        ],
+        design_notes: [
+          "明确规定「未经审校的既有译文不构成作品既有约定」，防止审校时把前面批量机翻留下的系统性错误当成先例保留。",
+          "注音规则细分为「纯读音提示（保留原注音）」与「语义/双关注音（译注音或并入正文）」，精准适配日轻与 Galgame 文本。"
+        ]
+      }
+    };
+
+    const WARNINGS = [
+      {
+        code: "FOREIGN_CHAR_RESIDUE",
+        kind: "事实型 / 启发型",
+        badge: "badge-err",
+        where: "translation-quality-rules.ts:16-54",
+        desc: "用 Intl.Segmenter 按字素簇聚合外文片段；豁免孤立拉丁字母与 2~4 位全大写缩写（HP/Lv/BGM），但哪怕 1 个日文假名、促音 っ、长音 ー、浊点 ゛ 均立报。"
+      },
+      {
+        code: "PUNCTUATION_MISMATCH",
+        kind: "启发型",
+        badge: "badge-warn",
+        where: "punctuation-structure.ts:1-39",
+        desc: "把引号（“”「」『』等）和各类开闭括号映射成等价结构组，提取原文与译文的符号序列逐位比对——允许合法引号转换，精准捕获丢半边引号与错配括号。"
+      },
+      {
+        code: "LINE_COUNT_MISMATCH",
+        kind: "事实型",
+        badge: "badge-err",
+        where: "proofreading-evaluator.ts:225-230",
+        desc: "除图片条目外，直接比对 split_text_lines(src).length !== split_text_lines(dst).length，0 成本抓出无故劈段或误合并换行。"
+      },
+      {
+        code: "SIMILARITY",
+        kind: "启发型",
+        badge: "badge-warn",
+        where: "translation-quality-rules.ts:59-98",
+        desc: "包含关系快判 + 字符集 Jaccard > 0.8 检测疑似漏翻；针对日/韩译中特调：因汉字天然重叠，必须同时命中外文残留才触发，大幅消除误报。"
+      },
+      {
+        code: "GLOSSARY",
+        kind: "启发型",
+        badge: "badge-warn",
+        where: "proofreading-evaluator.ts:254-267",
+        desc: "同时检查正文 dst 与姓名 name_dst 是否落实命中术语；审校指南明确强调结合术语适用条件复核，普通义项不强行套译名。"
+      },
+      {
+        code: "TEXT_PRESERVE",
+        kind: "事实型",
+        badge: "badge-err",
+        where: "proofreading-evaluator.ts:111-131",
+        desc: "还原临时资源引用后，逐行比对源文与译文的非空保护片段（控制符/占位符/标签）序列是否完全一致。"
+      }
+    ];
+
+    const BOUNDARIES = [
+      {
+        tag: "职责边界",
+        badge: "badge-info",
+        where: "translation-retry.ts:6",
+        title: "1. 批处理层不做语义 QA，质量修正全交 Agent 层",
+        detail: "批量翻译只负责把条目高速、完整、结构无损地翻出来（仅校验 ID 与非空）；术语语义漂移、翻译腔、口吻跑偏统一留到翻译后的 6 维警告 + Agent 种子审校闭环处理。"
+      },
+      {
+        tag: "默认配置",
+        badge: "badge-warn",
+        where: "src/domain/setting.ts:61-62",
+        title: "2. 双向滑窗默认关闭（preceding / following = 0）",
+        detail: "虽然 Planner 完整实现了双向只读滑窗，但默认配置阈值为 0 行；面对强依赖上下文的长篇小说或省略主语密集的日文对话，需用户主动调大前后文行数才能发挥完整威力。"
+      },
+      {
+        tag: "重试取舍",
+        badge: "badge-warn",
+        where: "translation-retry.ts:34-35",
+        title: "3. 对半拆块重试时会清空前后文滑窗",
+        detail: "进入 retry_contexts 的拆分单元会将 precedings 和 followings 置为空数组，优先保证更小输入体积与更高解析成功率，但极端单条重试时上下文会变薄。"
+      },
+      {
+        tag: "先验信息",
+        badge: "badge-muted",
+        where: "builtin/skills/glossary/",
+        title: "4. 缺乏自动化的全书文风/角色声纹预建模",
+        detail: "前置 Agent 技能侧重提取术语表（实体译名与适用条件），批量 Prompt 也极度精简（9 条通用准则），没有自动为全书提取角色语气档案（voice）或叙事视角并固化进每次翻译。"
+      },
+      {
+        tag: "评估定位",
+        badge: "badge-muted",
+        where: "src/shared/proofreading/",
+        title: "5. 专注在线交付质检，没有离线量化基准评测",
+        detail: "整个质量体系围绕“发现当前工程中哪条有问题 → 修复并交付”构建，不提供对照人工参照译文的自动化量化打分（如 MQM 0~100 或多流水线横向排行榜）。"
+      },
+      {
+        tag: "多格式抽象",
+        badge: "badge-ok",
+        where: "src/backend/file/",
+        title: "6. 为游戏脚本/字幕/EPUB 统一抽象为 Item 模型",
+        detail: "把 RPG Maker、Ren'Py、WolfRPG、Godot、Tyrano、字幕与 EPUB 全部统一为带保护规则和定位路径的 Item 表，换来极强的多格式通用性与一键双语回写能力。"
+      }
+    ];
+
+    function renderNode(key) {
+      const n = NODES[key];
+      if (!n) return;
+      const el = document.getElementById("node-detail");
+      el.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h3 class="text-sm sm:text-base font-semibold">${n.title}</h3>
+            <span class="text-xs px-2 py-0.5 rounded ${n.badge[1]}">${n.badge[0]}</span>
+          </div>
+          <span class="text-xs font-mono text-[var(--muted-foreground)]">${n.code}</span>
+        </div>
+        <div class="text-xs font-mono px-3 py-2 rounded-lg bg-[var(--sidebar)] border border-[var(--border)]">
+          ${n.io}
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          <div class="space-y-1.5">
+            <div class="text-xs font-semibold text-[var(--muted-foreground)]">核心实现机制</div>
+            <ul class="text-xs space-y-1.5 list-disc pl-4">
+              ${n.mechanism.map(m => `<li>${m}</li>`).join("")}
+            </ul>
+          </div>
+          <div class="space-y-1.5">
+            <div class="text-xs font-semibold text-[var(--primary)]">设计动机与边界约束</div>
+            <ul class="text-xs space-y-1.5 list-disc pl-4">
+              ${n.design_notes.map(d => `<li>${d}</li>`).join("")}
+            </ul>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderWarnings() {
+      const wrap = document.getElementById("warning-grid");
+      wrap.innerHTML = WARNINGS.map(w => `
+        <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="text-xs font-mono font-semibold">${w.code}</span>
+            <span class="text-xs px-1.5 py-0.5 rounded ${w.badge}">${w.kind}</span>
+          </div>
+          <div class="text-xs font-mono text-[var(--muted-foreground)]">${w.where}</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${w.desc}</p>
+        </div>
+      `).join("");
+    }
+
+    function renderBoundaries() {
+      const wrap = document.getElementById("boundary-list");
+      wrap.innerHTML = BOUNDARIES.map(b => `
+        <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="text-xs font-mono px-2 py-0.5 rounded ${b.badge}">${b.tag}</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">${b.where}</span>
+          </div>
+          <div class="text-xs sm:text-sm font-semibold">${b.title}</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${b.detail}</p>
+        </div>
+      `).join("");
+    }
+
+    document.querySelectorAll("[data-node]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-node]").forEach(b => b.classList.remove("node-selected"));
+        btn.classList.add("node-selected");
+        renderNode(btn.getAttribute("data-node"));
+      });
+    });
+
+    document.querySelectorAll("[data-tab]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-tab");
+        document.querySelectorAll("[data-tab]").forEach(b => {
+          b.classList.remove("tab-active");
+          b.classList.add("bg-[var(--sidebar)]", "text-[var(--foreground)]");
+        });
+        btn.classList.add("tab-active");
+        btn.classList.remove("bg-[var(--sidebar)]", "text-[var(--foreground)]");
+
+        document.querySelectorAll(".tab-panel").forEach(p => p.classList.add("hidden"));
+        document.getElementById("panel-" + target).classList.remove("hidden");
+      });
+    });
+
+    renderNode("ast_extract");
+    renderWarnings();
+    renderBoundaries();
+
+    (function initTheme() {
+      const btn = document.getElementById("theme-toggle");
+      if (!btn) return;
+      const saved = localStorage.getItem("elab-pipeline-theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+      function currentTheme() {
+        const attr = document.documentElement.getAttribute("data-theme");
+        if (attr) return attr;
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      function syncLabel() {
+        btn.textContent = currentTheme() === "dark" ? "☀️ 切换浅色" : "🌙 切换暗色";
+      }
+      syncLabel();
+      btn.addEventListener("click", () => {
+        const next = currentTheme() === "dark" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", next);
+        localStorage.setItem("elab-pipeline-theme", next);
+        syncLabel();
+      });
+    })();
+  </script>
+</body>
+</html>

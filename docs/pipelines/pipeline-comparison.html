@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>elab-rs vs. LinguaGacha 翻译流水线架构对比</title>
+  <style>
+    :root {
+      --background: #f4f6f9;
+      --card: #ffffff;
+      --sidebar: #f8fafc;
+      --foreground: #181b20;
+      --muted-foreground: #5b6370;
+      --code-foreground: #1e293b;
+      --border: #d8dee6;
+      --card-border: #e5e9f0;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #15803d;
+      --warning: #c2410c;
+      --error: #dc2626;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --background: #0f1217;
+        --card: #161b22;
+        --sidebar: #1c222b;
+        --foreground: #e6edf3;
+        --muted-foreground: #93a0b2;
+        --code-foreground: #dce6f2;
+        --border: #303846;
+        --card-border: #252c37;
+        --primary: #58a6ff;
+        --primary-foreground: #0b111a;
+        --success: #4ade80;
+        --warning: #fb923c;
+        --error: #f87171;
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --background: #0f1217;
+      --card: #161b22;
+      --sidebar: #1c222b;
+      --foreground: #e6edf3;
+      --muted-foreground: #93a0b2;
+      --code-foreground: #dce6f2;
+      --border: #303846;
+      --card-border: #252c37;
+      --primary: #58a6ff;
+      --primary-foreground: #0b111a;
+      --success: #4ade80;
+      --warning: #fb923c;
+      --error: #f87171;
+      color-scheme: dark;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      background: var(--background);
+      color: var(--foreground);
+      margin: 0;
+      padding: 1rem;
+      -webkit-font-smoothing: antialiased;
+    }
+    @media (min-width: 640px) { body { padding: 1.5rem; } }
+    button { font: inherit; color: inherit; cursor: pointer; background: none; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    h1, h2, h3, p, ul, ol, pre { margin: 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 0.08rem 0.3rem;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--foreground) 7%, transparent);
+    }
+    .max-w-6xl { max-width: 72rem; }
+    .mx-auto { margin-left: auto; margin-right: auto; }
+    .m-0 { margin: 0; }
+    .w-full { width: 100%; }
+    .min-w-0 { min-width: 0; }
+    .hidden { display: none !important; }
+    .flex { display: flex; }
+    .flex-col { flex-direction: column; }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-center { align-items: center; }
+    .items-start { align-items: flex-start; }
+    .justify-between { justify-content: space-between; }
+    .grid { display: grid; }
+    .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    @media (min-width: 768px) {
+      .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .md\:grid-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1024px) {
+      .lg\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .gap-1 { gap: 0.25rem; }
+    .gap-1\.5 { gap: 0.375rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-3 { gap: 0.75rem; }
+    .gap-4 { gap: 1rem; }
+    .space-y-1 > :not(:first-child) { margin-top: 0.25rem; }
+    .space-y-1\.5 > :not(:first-child) { margin-top: 0.375rem; }
+    .space-y-2 > :not(:first-child) { margin-top: 0.5rem; }
+    .space-y-2\.5 > :not(:first-child) { margin-top: 0.625rem; }
+    .space-y-3 > :not(:first-child) { margin-top: 0.75rem; }
+    .space-y-4 > :not(:first-child) { margin-top: 1rem; }
+    .space-y-5 > :not(:first-child) { margin-top: 1.25rem; }
+    .p-2 { padding: 0.5rem; }
+    .p-2\.5 { padding: 0.625rem; }
+    .p-3 { padding: 0.75rem; }
+    .p-3\.5 { padding: 0.875rem; }
+    .p-4 { padding: 1rem; }
+    @media (min-width: 640px) {
+      .sm\:p-5 { padding: 1.25rem; }
+      .sm\:p-6 { padding: 1.5rem; }
+    }
+    .px-1 { padding-left: 0.25rem; padding-right: 0.25rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+    .px-3\.5 { padding-left: 0.875rem; padding-right: 0.875rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .py-2\.5 { padding-top: 0.625rem; padding-bottom: 0.625rem; }
+    .pt-1 { padding-top: 0.25rem; }
+    .pt-2 { padding-top: 0.5rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
+    .pl-4 { padding-left: 1rem; }
+    .pr-3 { padding-right: 0.75rem; }
+    .mt-0\.5 { margin-top: 0.125rem; }
+    .mt-1 { margin-top: 0.25rem; }
+    .mt-auto { margin-top: auto; }
+    .rounded { border-radius: 0.25rem; }
+    .rounded-md { border-radius: 0.375rem; }
+    .rounded-lg { border-radius: 0.5rem; }
+    .rounded-xl { border-radius: 0.75rem; }
+    .border { border: 1px solid var(--border); }
+    .border-t { border-top: 1px solid var(--card-border); }
+    .border-b { border-bottom: 1px solid var(--card-border); }
+    .border-\[var\(--border\)\] { border-color: var(--border); }
+    .border-\[var\(--card-border\)\] { border-color: var(--card-border); }
+    .bg-\[var\(--background\)\] { background: var(--background); }
+    .bg-\[var\(--card\)\] { background: var(--card); }
+    .bg-\[var\(--sidebar\)\] { background: var(--sidebar); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); }
+    .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); }
+    .text-\[var\(--primary\)\] { color: var(--primary); }
+    .text-\[var\(--success\)\] { color: var(--success); }
+    .text-\[var\(--warning\)\] { color: var(--warning); }
+    .text-\[var\(--error\)\] { color: var(--error); }
+    .text-xs { font-size: 0.75rem; line-height: 1.45; }
+    .text-sm { font-size: 0.875rem; line-height: 1.5; }
+    .text-base { font-size: 1rem; line-height: 1.5; }
+    .text-lg { font-size: 1.125rem; line-height: 1.4; }
+    @media (min-width: 640px) {
+      .sm\:text-sm { font-size: 0.875rem; line-height: 1.5; }
+      .sm\:text-base { font-size: 1rem; line-height: 1.5; }
+      .sm\:text-xl { font-size: 1.25rem; line-height: 1.35; }
+    }
+    .font-medium { font-weight: 500; }
+    .font-semibold { font-weight: 600; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .tracking-tight { letter-spacing: -0.015em; }
+    .leading-relaxed { line-height: 1.625; }
+    .text-left { text-align: left; }
+    .whitespace-nowrap { white-space: nowrap; }
+    .overflow-x-auto { overflow-x: auto; }
+    .list-disc { list-style-type: disc; }
+    .align-top { vertical-align: top; }
+    .border-collapse { border-collapse: collapse; }
+    .divide-y > :not(:first-child) { border-top: 1px solid var(--card-border); }
+    .toolbar-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.3rem 0.65rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+      color: var(--foreground);
+      font-size: 0.75rem;
+      font-weight: 500;
+      text-decoration: none;
+      transition: border-color 0.14s ease;
+    }
+    .toolbar-chip:hover {
+      border-color: var(--primary);
+      text-decoration: none;
+    }
+    .tab-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .filter-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .stage-card {
+      transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .stage-card:hover {
+      transform: translateY(-1px);
+    }
+    .stage-selected {
+      border-color: var(--primary) !important;
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 28%, transparent);
+    }
+    .badge-ok {
+      color: var(--success);
+      border: 1px solid color-mix(in srgb, var(--success) 40%, transparent);
+      background: color-mix(in srgb, var(--success) 12%, transparent);
+    }
+    .badge-warn {
+      color: var(--warning);
+      border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+      background: color-mix(in srgb, var(--warning) 12%, transparent);
+    }
+    .badge-err {
+      color: var(--error);
+      border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+      background: color-mix(in srgb, var(--error) 12%, transparent);
+    }
+    .badge-info {
+      color: var(--primary);
+      border: 1px solid color-mix(in srgb, var(--primary) 45%, transparent);
+      background: color-mix(in srgb, var(--primary) 12%, transparent);
+    }
+    .badge-muted {
+      color: var(--muted-foreground);
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 sm:p-6">
+  <div class="max-w-6xl mx-auto space-y-5">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1 min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-xs font-mono px-2 py-0.5 rounded badge-info">双流水线横向对比</span>
+            <span class="text-xs text-[var(--muted-foreground)] font-mono">elab-rs (bootstrap_qa) vs. LinguaGacha</span>
+          </div>
+          <h1 class="text-lg sm:text-xl font-semibold tracking-tight">elab-rs 与 LinguaGacha 翻译流水线架构差异全景</h1>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            两者设计重心天然互补：<code>elab-rs</code> 强在<strong>全书文学设定/角色 voice 建模 + 离线参照量化评测（MQM/Pairwise）</strong>；<code>LinguaGacha</code> 强在<strong>细粒度 AST/JSONL 防吞句协议 + 双向滑窗全并发 + 对半重试 + 6 维零成本警告与种子扫雷</strong>。
+          </p>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap">
+          <a href="./translation-pipeline.html" class="toolbar-chip">📄 elab-rs 流水线</a>
+          <a href="./linguagacha-pipeline.html" class="toolbar-chip">📄 LinguaGacha 流水线</a>
+          <button id="theme-toggle" type="button" class="toolbar-chip">🌓 切换主题</button>
+        </div>
+      </div>
+
+      <!-- Contrast Summary Pills -->
+      <div class="pt-2 border-t border-[var(--card-border)] flex flex-wrap gap-2 text-xs">
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          切分粒度：<strong class="font-mono">1k 句切→8k 大段</strong> vs <strong class="font-mono">AST 段落→768 tok 小块</strong>
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          上下文：<strong class="font-mono">左邻 1k 纯译文(串行)</strong> vs <strong class="font-mono">双向只读原文(全并发)</strong>
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          对齐协议：<strong class="font-mono">大 JSON (section)</strong> vs <strong class="font-mono">逐行 JSONL (段落 ID)</strong>
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          重试收敛：<strong class="font-mono">整段盲重译 ≤2 轮</strong> vs <strong class="font-mono">部分落库 + 对半拆块</strong>
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          评估重心：<strong class="font-mono">离线 MQM 量化打分</strong> vs <strong class="font-mono">在线 6 维警告 + 种子审校</strong>
+        </span>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="flex gap-2 overflow-x-auto whitespace-nowrap pt-1" role="tablist">
+        <button data-tab="stages" class="tab-btn tab-active px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)]">
+          1. 阶段对位流程图 (点选逐阶段对比)
+        </button>
+        <button data-tab="matrix" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          2. 十维架构总表 (可筛选)
+        </button>
+        <button data-tab="philosophy" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          3. 质量评估与容错哲学对比
+        </button>
+        <button data-tab="roadmap" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          4. elab-rs 借鉴与融合改造清单
+        </button>
+      </nav>
+    </header>
+
+    <!-- ================= TAB 1: STAGE-BY-STAGE VISUAL COMPARISON ================= -->
+    <section id="panel-stages" class="tab-panel space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)] px-1">
+        <span>点击下方 5 个对位阶段卡片，在底部展开两侧的具体实现、代码位置、核心分歧与融合方向：</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2 py-0.5 rounded badge-ok">LinguaGacha 工程优势</span>
+          <span class="px-2 py-0.5 rounded badge-info">elab-rs 优势 / 互补</span>
+          <span class="px-2 py-0.5 rounded badge-warn">融合潜力最高</span>
+        </div>
+      </div>
+
+      <!-- 5 Parallel Comparison Stage Cards -->
+      <div class="grid grid-cols-1 md:grid-cols-5 gap-3" id="stage-cards">
+        <!-- Populated by JS -->
+      </div>
+
+      <!-- Detailed Split Inspector -->
+      <div id="stage-detail" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <!-- Populated by JS -->
+      </div>
+    </section>
+
+    <!-- ================= TAB 2: 10-DIMENSION MATRIX ================= -->
+    <section id="panel-matrix" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-base font-semibold">十维架构全景对比总表</h2>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+              按切分、先验、上下文、术语、协议、重试、恢复、质检、审校与离线评测十个核心维度逐项对照。
+            </p>
+          </div>
+          <div class="flex flex-wrap gap-1.5 text-xs" id="matrix-filters">
+            <button data-filter="all" class="filter-btn filter-active px-2.5 py-1 rounded-md border border-[var(--border)] font-medium">全部 (10)</button>
+            <button data-filter="lg" class="filter-btn px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--sidebar)] font-medium">LinguaGacha 领先 (7)</button>
+            <button data-filter="elab" class="filter-btn px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--sidebar)] font-medium">elab-rs 领先 (2)</button>
+            <button data-filter="merge" class="filter-btn px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--sidebar)] font-medium">可融合互补 (1)</button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs border-collapse">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-left text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-semibold whitespace-nowrap">对比维度</th>
+                <th class="py-2 pr-3 font-semibold">elab-rs（<code>bootstrap_qa</code>）</th>
+                <th class="py-2 pr-3 font-semibold">LinguaGacha</th>
+                <th class="py-2 font-semibold">结论与融合方向</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--card-border)]" id="compare-tbody">
+              <!-- Populated by JS -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 3: QUALITY & FAULT TOLERANCE PHILOSOPHY ================= -->
+    <section id="panel-philosophy" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <!-- Quality Evaluation Contrast -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-base font-semibold">分歧一：质量评估的目标与范式</h2>
+            <span class="text-xs px-2 py-0.5 rounded badge-info">离线基准 vs 在线交付</span>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">elab-rs：离线参照量化评测（<code>crates/bench</code>）</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-info">研发调优强</span>
+            </div>
+            <ul class="text-xs space-y-1 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>拥有<strong>人工参照译文 1:1 小节对齐</strong>、硬规则分、<strong>Reference-Guided MQM 5 维量化分（0~100）</strong>与位置交换 Pairwise 盲测。</li>
+              <li>核心价值：能让不同流水线、不同 Prompt、不同模型同台跑出可复现的客观排行榜，回答“改完到底变好了还是变差了”。</li>
+              <li>当前短板：生产态在线质检较薄（<code>QaAgent</code> 仅 4 条简单规则，<code>ReviewerAgent</code> 尚未实现）。</li>
+            </ul>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">LinguaGacha：在线双层交付质检闭环</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">生产修复强</span>
+            </div>
+            <ul class="text-xs space-y-1 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>第 1 层：<strong>6 维零成本确定性警告</strong>（字素外文残留、标点结构序列比对、行数错配、降噪相似度、术语、保护段），实时喂给 UI 校对页与 Agent。</li>
+              <li>第 2 层：<strong>Agent 自启发种子循环</strong>（<code>warnings</code>/采样起手 → 提炼 <code>seed</code> 写账本 → 全书脚本横扫 ≥2 轮），专注把当前工程修到可发布。</li>
+              <li>当前短板：没有离线参照评测与量化分数，无法自动化横评不同模型或流水线版本。</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Fault Tolerance & Retry Contrast -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-base font-semibold">分歧二：失败收敛与容错哲学</h2>
+            <span class="text-xs px-2 py-0.5 rounded badge-warn">整段返工 vs 拆块收敛</span>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">elab-rs：段内串行 QA + 整段盲重译</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-err">高 Token 浪费</span>
+            </div>
+            <ul class="text-xs space-y-1 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>单个 8,000 字 Segment 内只要有 1 个 section 触发术语残留，<code>RepairAgent</code> 就会把<strong>整段 8k 字从头盲重翻</strong>（且不附上上一版译文）。</li>
+              <li>最多修 2 轮；超限后仍将带病译文标记为 <code>translated</code> 落库，错误被静默吞掉。</li>
+              <li>底层 <code>LlmClient</code> 具备流式 SSE 跨帧 UTF-8 重组、JSON Schema 降级续写与 0 字符空转截断保护，传输层本身很扎实。</li>
+            </ul>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">LinguaGacha：批内部分落库 + 对半拆块 + 冷却探针</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">低耗快速收敛</span>
+            </div>
+            <ul class="text-xs space-y-1 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>一批 20 条中 18 条合格即立刻 <code>PROCESSED</code> 落库，仅把失败的 2 条放进高优 <code>retry_queue</code> 对半拆分重试（2 轮对半 → 1 轮单条）。</li>
+              <li>彻底把“结构/漏翻收敛”与“语义润色”分离：批量层绝不为语义重翻整块，只确保每条完整落库且耗尽显式上报。</li>
+              <li>共享配额池内置 <code>ready → draining → cooling (15/30/60s) → probing</code> 状态机，并发压测抗 429 能力显著更强。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- Synthesis Box -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-2">
+        <h3 class="text-sm font-semibold">一句话架构总结：为什么“合体方案”最强？</h3>
+        <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+          用 <strong>elab-rs 的全书文学先验（文风 + 角色 voice）</strong> + <strong>LinguaGacha 的执行协议（自然段 JSONL 逐条 ID + 双向只读滑窗 + 对半拆块重试 + 译后确定性引号恢复）</strong> 构成新翻译流水线，再用 <strong>elab-rs 的 <code>crates/bench</code>（吸收 LinguaGacha 6 维硬规则后的 Hard 分 + Reference-Guided MQM + Pairwise 盲测）</strong> 做客观量化验收，就能同时拿到“高文学角色感、零边界吞句、高并发低重试成本、可量化迭代”四重红利。
+        </p>
+      </div>
+    </section>
+
+    <!-- ================= TAB 4: ADOPTION ROADMAP ================= -->
+    <section id="panel-roadmap" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div>
+          <h2 class="text-base font-semibold">最值得吸收到 elab-rs 的 6 项落地改造（按 ROI 排序）</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+            P0 先强化 <code>bench</code> 评测标尺并搭建第 2 条参赛流水线（<code>jsonl_window</code>），P1 补齐容错与形态恢复并融合角色 voice，P2 升级审校与裁判 Rubric。
+          </p>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3" id="adoption-list">
+          <!-- Populated by JS -->
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const STAGES = [
+      {
+        id: "stage0",
+        label: "STAGE 0 · 解析与先验",
+        tag: "互补",
+        badge: "badge-warn",
+        elab_short: "按句号硬切 ≥1k section + 全书抽样 Bootstrap（角色 voice/文风/术语）",
+        lg_short: "AST 按自然段/标题抽 Item + 可选 Agent 种子循环提取带条件术语",
+        elab_detail: [
+          "入口：parser + splitter.rs::split_by_sentences + bootstrap/mod.rs",
+          "入库把整章拼成纯文本，累积 ≥1,000 字遇句末标点即切分，不感知闭合引号「。」且不翻章节标题。",
+          "前置全书抽样（≤15 章、每组 20k 字）滚动提取语种、文风、角色 voice 与专名，但落库时丢弃了 narration / worldbuilding 且角色缺少标准译名。"
+        ],
+        lg_detail: [
+          "入口：file/epub/epub-ast.ts + builtin/skills/glossary/references/extract.md",
+          "直接按 EPUB DOM 自然段落与标题抽取独立 Item，保留回放定位，天然不劈断对话引号且支持译文/双语回写。",
+          "批量翻译与术语整理彻底解耦；术语提取由 Agent 从 ≥3 不连续区域采样 + 全书检索完成，每条必带适用条件（info），但默认不抽全局文风与角色 voice。"
+        ],
+        synthesis: "吸收 LinguaGacha 的自然段落边界（含标题）根治「。」劈断，同时保留 elab-rs 独有的全书角色 voice / 叙事视角预分析并修补其落库字段丢失。"
+      },
+      {
+        id: "stage1",
+        label: "STAGE 1 · 切块与上下文",
+        tag: "LinguaGacha 胜",
+        badge: "badge-ok",
+        elab_short: "8,000 字大段 + 仅左邻 1k 纯译文（章内被迫串行）+ 全量 Glossary 进 System",
+        lg_short: "768 token 精确切块 + 双向只读滑窗（全并发）+ 按块动态激活命中术语",
+        elab_detail: [
+          "入口：bootstrap_qa/segment.rs + context.rs",
+          "把 6~8 个 section 打包为 8,000 字大 Segment；跨段仅传上一段末尾 1k 纯译文（无原文对照、无后文预读），导致章内只能串行。",
+          "全书所有 glossary_entries 全量塞进 System Prompt（利好前缀 Cache，但词条多时噪音大）；chapters.summary 槽位目前恒为空。"
+        ],
+        lg_detail: [
+          "入口：planning/translation-planner.ts + runners/translation-runner.ts",
+          "后台 Worker 精确计算 token 数并缓存，按 768 token / 行数 / 文件边界打包小块。",
+          "同文件双向采集只读原文 precedings + followings（不依赖前块译文，整书可全并发），并按块动态激活本块命中术语放 User，System 100% 静态。"
+        ],
+        synthesis: "把「中等粒度小块 + 双向只读滑窗」引入第 2 条流水线以解除串行瓶颈并解日文省略主语；核心角色 voice 留 System 吃缓存，长尾专名按块激活放 User。"
+      },
+      {
+        id: "stage2",
+        label: "STAGE 2 · 译前与 Prompt",
+        tag: "LinguaGacha 胜",
+        badge: "badge-ok",
+        elab_short: "无译前保护层；角色 voice + 日语敬称规则；大 JSON 对象输出",
+        lg_short: "预过滤 + 资源投影/保护 + 极简 9 条规则 + 可选 <why> + 逐行 JSONL",
+        elab_detail: [
+          "入口：bootstrap_qa/agents.rs:63-121",
+          "没有译前纯符号过滤与控制符保护，原文直接进 Prompt；但针对日语轻小说写了明确的敬称禁罗马音规则和角色 voice 注入。",
+          "要求整段 8k 字吐出一个大 JSON {sections:[{id,translation}]}，单 section 内几十句话无细粒度 ID，中途漏句难察觉。"
+        ],
+        lg_detail: [
+          "入口：work-unit/pipeline/translation-pre-pipeline.ts + work-unit-prompt-builder.ts",
+          "译前自动跳过纯符号条目，对控制符/标签做扁平编号投影与保护，逐行记录还原依据。",
+          "System 仅保留 9 条高信噪比准则 + 可选 <why> 短思考，按自然段逐行输出 JSONL {\"id\":0,\"text\":\"...\"}，单行出错不连累整批。"
+        ],
+        synthesis: "将自然段逐行 JSONL 协议作为新流水线核心，从结构上杜绝《小市民》基线里出现的小节首尾吞句，同时保留 elab-rs 的轻小说敬称与声纹指令。"
+      },
+      {
+        id: "stage3",
+        label: "STAGE 3 · 执行重试与恢复",
+        tag: "LinguaGacha 胜",
+        badge: "badge-ok",
+        elab_short: "单请求指数退避 + 8k 整段盲重译 ≤2 轮（超限仍强落库）+ 无译后标点恢复",
+        lg_short: "共享配额冷却探针 + 部分成功落库 + 对半拆块重试 + 0 Token 引号/标点恢复",
+        elab_detail: [
+          "入口：translate/llm_client.rs + bootstrap_qa/orchestrator.rs",
+          "传输层扎实（SSE 跨帧 UTF-8 拼包 + 0 字符截断保护 + 通用 header 模板），但业务层 QA 失败会把整段 8k 字不带旧译文盲重翻，超 2 轮仍标 translated 落库。",
+          "没有译后确定性标点/引号恢复，全靠模型自律输出「」。"
+        ],
+        lg_detail: [
+          "入口：batch-request-pool.ts + translation-retry.ts + translation-output-restoration.ts",
+          "按接入点归并共享桶，遇 429 进入 draining → cooling (15/30/60s) → probing 状态机；合格条目立即落库，仅失败条目高优对半拆块重试 2 轮 → 单条 1 次。",
+          "0 Token 确定性恢复首尾「」引号、圆圈数字 ①~㊿、反斜杠长度与保护段，500ms 窗口批量写库。"
+        ],
+        synthesis: "直接把「部分落库 + 对半拆块重试 + 0 Token 确定性引号/标点恢复」做到新流水线里，同时修复现有 bootstrap_qa 的盲重译与超限强标 translated 缺陷。"
+      },
+      {
+        id: "stage4",
+        label: "STAGE 4 · 质检审校与评测",
+        tag: "双强互补",
+        badge: "badge-info",
+        elab_short: "在线仅 4 条简单 QA（Reviewer 未做）；离线有完整 bench（对齐/Hard/MQM/Pairwise）",
+        lg_short: "在线有 6 维零成本警告 + Agent 自启发种子扫雷；无离线参照量化打分",
+        elab_detail: [
+          "入口：bootstrap_qa/agents.rs (QaAgent) + crates/bench/{align,metrics,judge,report}.rs",
+          "在线 QA 仅查 ID/整段长度比/术语原文残留/假名角色名（引号检查未实现，ReviewerAgent 为 todo!()）。",
+          "离线 crates/bench 非常领先：1:1 对齐人工参照、Hard Rules、Reference-Guided MQM 5 维量化分与 Pairwise 盲测榜单。"
+        ],
+        lg_detail: [
+          "入口：shared/proofreading/proofreading-evaluator.ts + builtin/skills/translation/references/review.md",
+          "在线提供 6 维精细确定性警告（字素外文残留、标点结构序列比对、行数错配、日译中降噪相似度、术语、保护段）+ Agent 种子账本全书横扫循环（≥2 轮）。",
+          "面向在线人工+Agent 交付，没有对照人工译文的离线量化打分与多流水线基准测试能力。"
+        ],
+        synthesis: "用 elab-rs 的 crates/bench 作为统一度量衡，把 LinguaGacha 的 3 项零成本硬规则吸收进 bench/metrics.rs，并把 6 类翻译腔清单与种子扫雷思路融入未来审校层。"
+      }
+    ];
+
+    const COMPARE_ROWS = [
+      {
+        group: "lg",
+        dim: "切分与数据单元",
+        elab: "整章纯文本按句末标点硬切 ≥1,000 字 <code>section</code>，再打包成 8,000 字大段；不翻章节标题",
+        lg: "AST 按自然段落/标题抽为独立 <code>Item</code>；Worker 真实分词按 768 token 切块",
+        verdict: "LinguaGacha 胜：天然保段落/标题且不劈断「。」"
+      },
+      {
+        group: "elab",
+        dim: "全书文学先验",
+        elab: "内建全书抽样 Bootstrap，自动提取角色 <code>voice</code> 语气、文风与专名表",
+        lg: "批处理默认无 Bootstrap，依赖 Agent 可选执行术语提取（侧重实体与条件，不含全书文风）",
+        verdict: "elab-rs 胜：轻小说人物口吻建模是核心强项"
+      },
+      {
+        group: "lg",
+        dim: "跨块上下文策略",
+        elab: "仅传上一段末尾 1k 纯译文（无原文对照、无后文），章内被迫串行",
+        lg: "同文件双向只读滑窗 <code>precedings + followings</code>（纯原文），整书可全量并发",
+        verdict: "LinguaGacha 胜：前看后看解日文省略主语且可并发"
+      },
+      {
+        group: "merge",
+        dim: "术语注入方式",
+        elab: "全书全部 Glossary 塞进 System Prompt（利好前缀 Cache，但词多噪大）",
+        lg: "按块动态激活命中词条放 User Prompt，System 跨全书 100% 静态",
+        verdict: "可融合：核心角色 voice 放 System，长尾专名按块激活"
+      },
+      {
+        group: "lg",
+        dim: "输出对齐协议",
+        elab: "整段 8k 字大 JSON <code>{sections:[{id,translation}]}</code>；单 section 含几十句，内部漏句难发现",
+        lg: "逐自然段单行 JSONL <code>{\"id\":0,\"text\":\"...\"}</code> + <code>jsonrepair</code> + 可选 <code>&lt;why&gt;</code>",
+        verdict: "LinguaGacha 胜：逐段 ID 协议从根上防吞句"
+      },
+      {
+        group: "lg",
+        dim: "失败重试收敛",
+        elab: "QA 失败把整段 8k 字盲重翻（不传旧译文），超 2 轮仍把带病译文标 <code>translated</code>",
+        lg: "成功条立刻落库；仅失败条对半拆块重试 2 轮 → 单条重试 1 次，耗尽明确结算",
+        verdict: "LinguaGacha 胜：不浪费 Token、不掩盖失败"
+      },
+      {
+        group: "lg",
+        dim: "译后确定性修复",
+        elab: "无（全靠模型自律输出「」与正确格式）",
+        lg: "0 Token 确定性恢复首尾「」引号、圆圈数字、转义符与保护段",
+        verdict: "LinguaGacha 胜：零成本提升格式稳定度"
+      },
+      {
+        group: "lg",
+        dim: "零成本程序质检",
+        elab: "4 项基础规则（ID / 整段长度比 / 术语原文残留 / 假名角色名）；引号检查未实现",
+        lg: "6 项精细警告：字素级外文残留、标点结构序列比对、行数比对、降噪 Jaccard 漏翻、术语、保护段",
+        verdict: "LinguaGacha 胜：可直接吸收进 bench/metrics.rs"
+      },
+      {
+        group: "lg",
+        dim: "语义审校闭环",
+        elab: "<code>ReviewerAgent</code> 仍为 <code>todo!()</code>（暂未实现）",
+        lg: "Agent 自启发种子循环（警告/采样 → 提炼种子写账本 → 全书脚本横扫 ≥2 轮）",
+        verdict: "LinguaGacha 胜：比逐章全量重读省得多"
+      },
+      {
+        group: "elab",
+        dim: "离线量化评测",
+        elab: "独立 <code>crates/bench</code>：1:1 对齐人工参照 + Hard Rules + Reference-Guided MQM 5 维量化分 + Pairwise 盲测 + Leaderboard",
+        lg: "无离线参照评测与量化打分体系（面向在线人工+Agent 交付）",
+        verdict: "elab-rs 胜：量化闭环领先，可直接用来 PK 多条流水线"
+      }
+    ];
+
+    const ADOPTIONS = [
+      {
+        rank: "P0 · 增强 Bench",
+        title: "1. 把 3 项零成本硬规则吸收到 bench/metrics.rs",
+        target: "server/crates/bench/src/metrics.rs",
+        detail: "引入 LinguaGacha 的 ① 标点结构序列比对（PUNCTUATION_MISMATCH）、② 段落/行数比对（LINE_COUNT_MISMATCH）、③ 日译中结合假名残留降噪的相似度漏翻检测（SIMILARITY），0 Token 抓出引号残缺与劈段。"
+      },
+      {
+        rank: "P0 · 新流水线核心",
+        title: "2. 按自然段落 + 逐段 ID JSONL 协议实现第 2 条流水线",
+        target: "server/crates/translate/src/pipelines/jsonl_window/",
+        detail: "按段落切原子单元并逐行 JSONL 对齐 ID，从协议层彻底消灭《小市民》基线中出现的首尾吞句（小节 2 尾句、小节 6 首句漏译）；支持部分成功即落库。"
+      },
+      {
+        rank: "P0 · 新流水线核心",
+        title: "3. 双向只读滑窗上下文（precedings + followings）+ 并发执行",
+        target: "jsonl_window planner & prompt builder",
+        detail: "每块只带 768~2,000 token 待译段落 + 前后各 5~8 段只读原文，既让模型提前看到后文消解日文省略主语/施事反转，又解除章内串行锁、释放并发吞吐。"
+      },
+      {
+        rank: "P1 · 新流水线容错",
+        title: "4. 对半拆块高优重试（Halving Retry）+ 确定性译后标点恢复",
+        target: "jsonl_window runner & post-processor",
+        detail: "失败条目只拆失败部分对半重试 2 轮再单条重试 1 次；落库前跑零成本引号/全半角/圆圈数字恢复，把 Format 扣分压到接近 0。"
+      },
+      {
+        rank: "P1 · 融合双方优势",
+        title: "5. 保留 elab-rs 角色 voice 建模 + 借用按块激活术语",
+        target: "System (核心风格+角色 voice) + User (命中专名)",
+        detail: "发挥 elab-rs 独有的轻小说人物声纹优势：稳定文风和主要角色 voice 留 System 吃满 Prompt Cache，长尾地名/物品术语按块动态激活放 User 降噪。"
+      },
+      {
+        rank: "P2 · 升级 Judge / 审校",
+        title: "6. 将 6 类中文翻译腔清单与自启发种子思路引入审校",
+        target: "bench/src/judge.rs (mqm_lit_v2) & 后续 Reviewer",
+        detail: "把 writing-guide 的施事/否定作用域核查和 6 类翻译腔清单吸收到审校 Prompt；未来做全书自动审校时，用「硬规则警告 → 提炼种子 → 全书同类检索」替代昂贵的逐章重读。"
+      }
+    ];
+
+    function renderStageCards(activeId) {
+      const wrap = document.getElementById("stage-cards");
+      wrap.innerHTML = STAGES.map(s => `
+        <button data-stage="${s.id}" class="stage-card ${s.id === activeId ? 'stage-selected' : ''} text-left bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2 flex flex-col">
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-xs font-semibold text-[var(--muted-foreground)]">${s.label}</span>
+            <span class="text-xs px-1.5 py-0.5 rounded ${s.badge}">${s.tag}</span>
+          </div>
+          <div class="p-2 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="text-xs font-mono font-semibold text-[var(--primary)]">elab-rs</div>
+            <p class="text-xs text-[var(--muted-foreground)]">${s.elab_short}</p>
+          </div>
+          <div class="p-2 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1 mt-auto">
+            <div class="text-xs font-mono font-semibold text-[var(--success)]">LinguaGacha</div>
+            <p class="text-xs text-[var(--muted-foreground)]">${s.lg_short}</p>
+          </div>
+        </button>
+      `).join("");
+
+      wrap.querySelectorAll("[data-stage]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-stage");
+          renderStageCards(id);
+          renderStageDetail(id);
+        });
+      });
+    }
+
+    function renderStageDetail(id) {
+      const s = STAGES.find(x => x.id === id);
+      if (!s) return;
+      const el = document.getElementById("stage-detail");
+      el.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h3 class="text-sm sm:text-base font-semibold">${s.label} · 深度对照</h3>
+            <span class="text-xs px-2 py-0.5 rounded ${s.badge}">${s.tag}</span>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="text-xs font-semibold text-[var(--primary)]">elab-rs (bootstrap_qa) 做法</div>
+            <ul class="text-xs space-y-1.5 list-disc pl-4 text-[var(--muted-foreground)]">
+              ${s.elab_detail.map(i => `<li>${i}</li>`).join("")}
+            </ul>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="text-xs font-semibold text-[var(--success)]">LinguaGacha 做法</div>
+            <ul class="text-xs space-y-1.5 list-disc pl-4 text-[var(--muted-foreground)]">
+              ${s.lg_detail.map(i => `<li>${i}</li>`).join("")}
+            </ul>
+          </div>
+        </div>
+        <div class="p-3 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] text-xs leading-relaxed">
+          <strong class="text-[var(--warning)]">融合建议：</strong>${s.synthesis}
+        </div>
+      `;
+    }
+
+    function renderCompare(filter = "all") {
+      const tbody = document.getElementById("compare-tbody");
+      const rows = filter === "all" ? COMPARE_ROWS : COMPARE_ROWS.filter(r => r.group === filter);
+      tbody.innerHTML = rows.map(r => `
+        <tr class="align-top">
+          <td class="py-2.5 pr-3 font-semibold whitespace-nowrap">${r.dim}</td>
+          <td class="py-2.5 pr-3 text-[var(--muted-foreground)] leading-relaxed">${r.elab}</td>
+          <td class="py-2.5 pr-3 text-[var(--muted-foreground)] leading-relaxed">${r.lg}</td>
+          <td class="py-2.5 font-medium leading-relaxed">${r.verdict}</td>
+        </tr>
+      `).join("");
+    }
+
+    function renderAdoptions() {
+      const wrap = document.getElementById("adoption-list");
+      wrap.innerHTML = ADOPTIONS.map(a => `
+        <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="text-xs font-mono px-2 py-0.5 rounded ${a.rank.startsWith('P0') ? 'badge-ok' : a.rank.startsWith('P1') ? 'badge-info' : 'badge-warn'}">${a.rank}</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">${a.target}</span>
+          </div>
+          <div class="text-xs sm:text-sm font-semibold">${a.title}</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${a.detail}</p>
+        </div>
+      `).join("");
+    }
+
+    document.querySelectorAll("[data-tab]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-tab");
+        document.querySelectorAll("[data-tab]").forEach(b => {
+          b.classList.remove("tab-active");
+          b.classList.add("bg-[var(--sidebar)]", "text-[var(--foreground)]");
+        });
+        btn.classList.add("tab-active");
+        btn.classList.remove("bg-[var(--sidebar)]", "text-[var(--foreground)]");
+
+        document.querySelectorAll(".tab-panel").forEach(p => p.classList.add("hidden"));
+        document.getElementById("panel-" + target).classList.remove("hidden");
+      });
+    });
+
+    document.querySelectorAll("[data-filter]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const f = btn.getAttribute("data-filter");
+        document.querySelectorAll("[data-filter]").forEach(b => {
+          b.classList.remove("filter-active");
+          b.classList.add("bg-[var(--sidebar)]");
+        });
+        btn.classList.add("filter-active");
+        btn.classList.remove("bg-[var(--sidebar)]");
+        renderCompare(f);
+      });
+    });
+
+    renderStageCards("stage0");
+    renderStageDetail("stage0");
+    renderCompare("all");
+    renderAdoptions();
+
+    (function initTheme() {
+      const btn = document.getElementById("theme-toggle");
+      if (!btn) return;
+      const saved = localStorage.getItem("elab-pipeline-theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+      function currentTheme() {
+        const attr = document.documentElement.getAttribute("data-theme");
+        if (attr) return attr;
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      function syncLabel() {
+        btn.textContent = currentTheme() === "dark" ? "☀️ 切换浅色" : "🌙 切换暗色";
+      }
+      syncLabel();
+      btn.addEventListener("click", () => {
+        const next = currentTheme() === "dark" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", next);
+        localStorage.setItem("elab-pipeline-theme", next);
+        syncLabel();
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,977 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>elab-rs 翻译流水线全景解析</title>
+  <style>
+
+    :root {
+      --background: #f4f6f9;
+      --card: #ffffff;
+      --sidebar: #f8fafc;
+      --foreground: #181b20;
+      --muted-foreground: #5b6370;
+      --code-foreground: #1e293b;
+      --border: #d8dee6;
+      --card-border: #e5e9f0;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #15803d;
+      --warning: #c2410c;
+      --error: #dc2626;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --background: #0f1217;
+        --card: #161b22;
+        --sidebar: #1c222b;
+        --foreground: #e6edf3;
+        --muted-foreground: #93a0b2;
+        --code-foreground: #dce6f2;
+        --border: #303846;
+        --card-border: #252c37;
+        --primary: #58a6ff;
+        --primary-foreground: #0b111a;
+        --success: #4ade80;
+        --warning: #fb923c;
+        --error: #f87171;
+        color-scheme: dark;
+      }
+    }
+    :root[data-theme="dark"] {
+      --background: #0f1217;
+      --card: #161b22;
+      --sidebar: #1c222b;
+      --foreground: #e6edf3;
+      --muted-foreground: #93a0b2;
+      --code-foreground: #dce6f2;
+      --border: #303846;
+      --card-border: #252c37;
+      --primary: #58a6ff;
+      --primary-foreground: #0b111a;
+      --success: #4ade80;
+      --warning: #fb923c;
+      --error: #f87171;
+      color-scheme: dark;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      background: var(--background);
+      color: var(--foreground);
+      margin: 0;
+      padding: 1rem;
+      -webkit-font-smoothing: antialiased;
+    }
+    @media (min-width: 640px) { body { padding: 1.5rem; } }
+    button { font: inherit; color: inherit; cursor: pointer; background: none; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    h1, h2, h3, p, ul, ol, pre { margin: 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 0.08rem 0.3rem;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--foreground) 7%, transparent);
+    }
+    pre code { background: none; padding: 0; }
+    .max-w-6xl { max-width: 72rem; }
+    .mx-auto { margin-left: auto; margin-right: auto; }
+    .m-0 { margin: 0; }
+    .w-full { width: 100%; }
+    .min-w-0 { min-width: 0; }
+    .hidden { display: none !important; }
+    .flex { display: flex; }
+    .flex-col { flex-direction: column; }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-center { align-items: center; }
+    .items-start { align-items: flex-start; }
+    .justify-between { justify-content: space-between; }
+    .grid { display: grid; }
+    .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    @media (min-width: 768px) {
+      .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .md\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .md\:grid-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1024px) {
+      .lg\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .gap-1 { gap: 0.25rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-3 { gap: 0.75rem; }
+    .gap-4 { gap: 1rem; }
+    .space-y-1 > :not(:first-child) { margin-top: 0.25rem; }
+    .space-y-1\.5 > :not(:first-child) { margin-top: 0.375rem; }
+    .space-y-2 > :not(:first-child) { margin-top: 0.5rem; }
+    .space-y-2\.5 > :not(:first-child) { margin-top: 0.625rem; }
+    .space-y-3 > :not(:first-child) { margin-top: 0.75rem; }
+    .space-y-4 > :not(:first-child) { margin-top: 1rem; }
+    .space-y-5 > :not(:first-child) { margin-top: 1.25rem; }
+    .p-2\.5 { padding: 0.625rem; }
+    .p-3 { padding: 0.75rem; }
+    .p-3\.5 { padding: 0.875rem; }
+    .p-4 { padding: 1rem; }
+    @media (min-width: 640px) {
+      .sm\:p-5 { padding: 1.25rem; }
+      .sm\:p-6 { padding: 1.5rem; }
+    }
+    .px-1 { padding-left: 0.25rem; padding-right: 0.25rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+    .px-3\.5 { padding-left: 0.875rem; padding-right: 0.875rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .py-2\.5 { padding-top: 0.625rem; padding-bottom: 0.625rem; }
+    .pt-1 { padding-top: 0.25rem; }
+    .pt-2 { padding-top: 0.5rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
+    .pl-4 { padding-left: 1rem; }
+    .pr-2 { padding-right: 0.5rem; }
+    .pr-3 { padding-right: 0.75rem; }
+    .mt-0\.5 { margin-top: 0.125rem; }
+    .mt-1 { margin-top: 0.25rem; }
+    .mt-auto { margin-top: auto; }
+    .rounded { border-radius: 0.25rem; }
+    .rounded-md { border-radius: 0.375rem; }
+    .rounded-lg { border-radius: 0.5rem; }
+    .rounded-xl { border-radius: 0.75rem; }
+    .border { border: 1px solid var(--border); }
+    .border-t { border-top: 1px solid var(--card-border); }
+    .border-b { border-bottom: 1px solid var(--card-border); }
+    .border-\[var\(--border\)\] { border-color: var(--border); }
+    .border-\[var\(--card-border\)\] { border-color: var(--card-border); }
+    .bg-\[var\(--background\)\] { background: var(--background); }
+    .bg-\[var\(--card\)\] { background: var(--card); }
+    .bg-\[var\(--sidebar\)\] { background: var(--sidebar); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); }
+    .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); }
+    .text-\[var\(--code-foreground\)\] { color: var(--code-foreground); }
+    .text-\[var\(--primary\)\] { color: var(--primary); }
+    .text-\[var\(--warning\)\] { color: var(--warning); }
+    .text-\[var\(--error\)\] { color: var(--error); }
+    .text-xs { font-size: 0.75rem; line-height: 1.45; }
+    .text-sm { font-size: 0.875rem; line-height: 1.5; }
+    .text-base { font-size: 1rem; line-height: 1.5; }
+    .text-lg { font-size: 1.125rem; line-height: 1.4; }
+    @media (min-width: 640px) {
+      .sm\:text-sm { font-size: 0.875rem; line-height: 1.5; }
+      .sm\:text-base { font-size: 1rem; line-height: 1.5; }
+      .sm\:text-xl { font-size: 1.25rem; line-height: 1.35; }
+    }
+    .font-medium { font-weight: 500; }
+    .font-semibold { font-weight: 600; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .tracking-tight { letter-spacing: -0.015em; }
+    .leading-relaxed { line-height: 1.625; }
+    .text-left { text-align: left; }
+    .whitespace-nowrap { white-space: nowrap; }
+    .overflow-x-auto { overflow-x: auto; }
+    .list-disc { list-style-type: disc; }
+    .list-decimal { list-style-type: decimal; }
+    .align-top { vertical-align: top; }
+    .border-collapse { border-collapse: collapse; }
+    .divide-y > :not(:first-child) { border-top: 1px solid var(--card-border); }
+    .toolbar-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.3rem 0.65rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+      color: var(--foreground);
+      font-size: 0.75rem;
+      font-weight: 500;
+      text-decoration: none;
+      transition: border-color 0.14s ease;
+    }
+    .toolbar-chip:hover {
+      border-color: var(--primary);
+      text-decoration: none;
+    }
+
+    .tab-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .node-card {
+      transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .node-card:hover {
+      transform: translateY(-1px);
+    }
+    .node-selected {
+      border-color: var(--primary) !important;
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 28%, transparent);
+    }
+    .node-dashed {
+      border-style: dashed;
+    }
+    .badge-ok {
+      color: var(--success);
+      border: 1px solid color-mix(in srgb, var(--success) 40%, transparent);
+      background: color-mix(in srgb, var(--success) 12%, transparent);
+    }
+    .badge-warn {
+      color: var(--warning);
+      border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+      background: color-mix(in srgb, var(--warning) 12%, transparent);
+    }
+    .badge-err {
+      color: var(--error);
+      border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+      background: color-mix(in srgb, var(--error) 12%, transparent);
+    }
+    .badge-muted {
+      color: var(--muted-foreground);
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+    }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 sm:p-6">
+  <div class="max-w-6xl mx-auto space-y-5">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1 min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-xs font-mono px-2 py-0.5 rounded badge-ok">Premium Only 架构</span>
+            <span class="text-xs text-[var(--muted-foreground)] font-mono">server/src/modules/translation/</span>
+          </div>
+          <h1 class="text-lg sm:text-xl font-semibold tracking-tight">elab-rs 精翻流水线现状与质量瓶颈全景</h1>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            当前流水线采用「<strong>入库预切句 → 全书抽样预分析 (Bootstrap) → 逐章分段翻译 → 规则型 QA + 重译修复 → 章末拼接</strong>」五阶段串行架构。点击下方节点或切换视图可查看真实 Prompt、数据流与影响译文质量的代码级盲点。
+          </p>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap">
+          <a href="./pipeline-comparison.html" class="toolbar-chip">⇄ 双流水线对比</a>
+          <a href="./linguagacha-pipeline.html" class="toolbar-chip">📄 LinguaGacha 流水线</a>
+          <button id="theme-toggle" type="button" class="toolbar-chip">🌓 切换主题</button>
+        </div>
+      </div>
+
+      <!-- Current Active Config Pills -->
+      <div class="pt-2 border-t border-[var(--card-border)] flex flex-wrap gap-2 text-xs">
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          最小切句粒度：<strong class="font-mono">1,000</strong> scalars/section
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          Bootstrap 采样：<strong class="font-mono">≤15</strong> 章 · <strong class="font-mono">20,000</strong> 字/组
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          翻译打包粒度：<strong class="font-mono">8,000</strong> 字/segment (默认模型)
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          QA 修复上限：<strong class="font-mono">2</strong> 轮
+        </span>
+        <span class="px-2.5 py-1 rounded-md bg-[var(--sidebar)] border border-[var(--border)]">
+          默认模型：<strong class="font-mono">doubao-seed-2-0-pro-260215</strong> (temp=1.0)
+        </span>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="flex gap-2 overflow-x-auto whitespace-nowrap pt-1" role="tablist">
+        <button data-tab="flow" class="tab-btn tab-active px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)]">
+          1. 流水线交互图 (点击节点探查)
+        </button>
+        <button data-tab="prompt" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          2. 四层上下文与 Prompt 解剖
+        </button>
+        <button data-tab="llm" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          3. LLM 调用、续写与 QA 闭环
+        </button>
+        <button data-tab="bottlenecks" class="tab-btn px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">
+          4. 影响效果的 8 个核心瓶颈
+        </button>
+      </nav>
+    </header>
+
+    <!-- ================= TAB 1: PIPELINE FLOW ================= -->
+    <section id="panel-flow" class="tab-panel space-y-4">
+      <!-- Legend -->
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)] px-1">
+        <span>点击任意阶段节点，在下方查看它的代码入口、输入输出、Prompt 策略与当前缺陷：</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2 py-0.5 rounded badge-ok">已生效</span>
+          <span class="px-2 py-0.5 rounded badge-warn">部分生效 / 有隐患</span>
+          <span class="px-2 py-0.5 rounded badge-muted">todo!() 骨架未实现</span>
+        </div>
+      </div>
+
+      <!-- 5 Stage Columns -->
+      <div class="grid grid-cols-1 md:grid-cols-5 gap-3">
+
+        <!-- Stage 0 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 0 · 预处理切分</span>
+            <span class="font-mono">入库期</span>
+          </div>
+          <button data-node="splitter" class="node-card node-selected text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">归一化 & 按句切 Section</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">已生效</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">按句末标点累积到 ≥1000 字符切为最小原子单元 `chapter_sections`</p>
+          </button>
+          <div class="text-xs text-[var(--muted-foreground)] pt-1 mt-auto border-t border-[var(--card-border)]">
+            注：章节标题 `chapters.title` 仅存原文，全流程<strong>不翻译标题</strong>。
+          </div>
+        </div>
+
+        <!-- Stage 1 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 1 · 全书预分析</span>
+            <span class="font-mono">Bootstrap</span>
+          </div>
+          <button data-node="sampling" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">章节抽样 & 20k 分组</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">已生效</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">前3章 + 中间均匀抽样 + 尾章（最多15章），按 20,000 字合并段</p>
+          </button>
+          <button data-node="bootstrap_agent" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">BootStrapAgent 滚动合并</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">有损耗</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">逐段喂给 LLM 滚动更新 JSON（语种/角色≤20/术语≤30/文风/摘要）</p>
+          </button>
+          <button data-node="bootstrap_persist" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">落库 Glossary & 语种</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">丢弃多字段</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">仅写文风/角色/术语与语种；世界观、体裁、总摘要等未落库</p>
+          </button>
+        </div>
+
+        <!-- Stage 2 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 2 · 章节编排与上下文</span>
+            <span class="font-mono">Orchestrator</span>
+          </div>
+          <button data-node="context_builder" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">ContextBuilder 上下文</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">仅层1有效</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">全量注入本书 Glossary；章摘要恒空，动态上下文未实现</p>
+          </button>
+          <button data-node="segment_pack" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">Pending 过滤 & 8k 打包</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">已生效</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">跳过已译段，按 8,000 字打包多个 `[Section id]` 一起送翻</p>
+          </button>
+          <button data-node="section_ctx_todo" class="node-card node-dashed text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">build_section_context</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-muted">todo!()</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">原规划左右邻多段原文+译文窗口，目前仅传左邻单段纯译文</p>
+          </button>
+        </div>
+
+        <!-- Stage 3 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 3 · 翻译 + QA 闭环</span>
+            <span class="font-mono">Per-Segment</span>
+          </div>
+          <button data-node="translator" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">TranslatorAgent 翻译</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">配置未开 strict</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">语言感知 Prompt（日语敬称/「」/角色 voice）+ JSON per-section 对齐</p>
+          </button>
+          <button data-node="qa_agent" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">QaAgent 机械检查</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-warn">纯规则无语义</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">查 ID 对齐 / 长度比 / 术语原文残留 / 假名人物名残留</p>
+          </button>
+          <button data-node="repair_agent" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">RepairAgent 返工 (≤2轮)</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-err">盲重译整段</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">未附带上一版译文，直接让 LLM 重翻整段 8k 字；超轮仍强制落库</p>
+          </button>
+        </div>
+
+        <!-- Stage 4 -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+          <div class="text-xs font-semibold text-[var(--muted-foreground)] flex items-center justify-between">
+            <span>STAGE 4 · 章末审校与汇总</span>
+            <span class="font-mono">Finalize</span>
+          </div>
+          <button data-node="curator_todo" class="node-card node-dashed text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">GlossaryCuratorAgent</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-muted">todo!()</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">章内新登场人物/专名动态收录（未实现，靠 Bootstrap 一次性定死）</p>
+          </button>
+          <button data-node="reviewer_todo" class="node-card node-dashed text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">ReviewerAgent 审校</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-muted">todo!()</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">LLM 整章人称/口吻/敬称罗马音/文风一致性审校（阶段2未做）</p>
+          </button>
+          <button data-node="finalize" class="node-card text-left w-full p-2.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold">finalize_chapter_status</span>
+              <span class="text-xs px-1.5 py-0.5 rounded badge-ok">已生效</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">按 `section_idx` 用 `\n\n` 拼接非空译文写入 `chapters.translation_text`</p>
+          </button>
+        </div>
+
+      </div>
+
+      <!-- Node Detail Inspector -->
+      <div id="node-detail" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <!-- Populated by JS -->
+      </div>
+    </section>
+
+    <!-- ================= TAB 2: PROMPT & CONTEXT ANATOMY ================= -->
+    <section id="panel-prompt" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div>
+          <h2 class="text-base font-semibold">四层上下文设计 vs 实际送入 TranslatorAgent 的真实载荷</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-1">
+            代码中 `ContextBuilder` 规划了 4 层上下文，但目前真正发挥完整作用的只有<strong>层 1（的一部分）</strong>与<strong>段内相邻 section 自然共现</strong>。
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 1 · 全书稳定前缀 (`build_book_prefix`)</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-warn">生效但信息有损</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>查询 `glossary_entries`（`scope=novel`, `status IN (approved, frozen)`），按 `priority DESC` 稳定排序（利好 KV Cache）。</li>
+              <li><strong>实际写入内容</strong>：① 文风条目 1 条（`原始语言 + style_notes`）；② 角色汇总 1 条（名字/画像/特点/<strong>语气 `voice`</strong>/别名，无中文标准译名字段）；③ 专名条目 `source_term → target_term`（最多 30 条，不含 `description`）。</li>
+              <li><strong class="text-[var(--error)]">被丢弃未落库的 Bootstrap 产物</strong>：`genre`（体裁）、`tone`（基调）、`narration`（叙事视角，如第一人称“我/俺/私”）、`worldbuilding`（世界观设定）、`motifs`（母题）、`terminology.description`（词条释义）。</li>
+            </ul>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 2 · 章节稳定前缀 (`build_chapter_prefix`)</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-err">实际恒为空字符串</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>代码读取 `chapters.summary` 拼到 System Prompt 末尾：`Chapter summary: {chapter_prefix}`。</li>
+              <li><strong class="text-[var(--error)]">现状盲区</strong>：全代码库没有任何地方写 `chapters.summary` 列（Bootstrap 的 `chapter_summary` 是跨抽样章的累积摘要且结束后即丢弃），导致每次调用末尾都是空的 `Chapter summary: `。</li>
+            </ul>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 3 · 段级衔接上下文 (`left_context`)</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-warn">仅单段纯译文</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>`ContextBuilder::build_section_context` 仍为 `todo!()`。</li>
+              <li>`Orchestrator` 实际做法：在每个 `8,000` 字 Segment 内部，约 6~8 个 `Section` 一起发送，段内上下文充足；<strong>跨 Segment 边界时</strong>，仅传入前一个 Segment 最后一个 Section（约 1,000 字）的<strong>纯译文</strong>，没有对应原文，也没有向后预览原文。</li>
+            </ul>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">层 4 · QA 返工反馈 (`qa_feedback`)</span>
+              <span class="text-xs px-2 py-0.5 rounded badge-err">缺少原译文对照</span>
+            </div>
+            <ul class="text-xs space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4">
+              <li>当 QA 检出某一个 Section 残留原文术语或人物名时，`RepairAgent` 调用 `translator.translate(..., Some(&feedback))`。</li>
+              <li><strong class="text-[var(--error)]">关键问题</strong>：User Prompt 里只放了「8,000 字原文 + `Your previous output failed QA: ... Fix and re-output.`」，<strong>没有把上一轮生成的译文放进对话</strong>！模型看不到自己刚才哪里错了，只能把整段 8,000 字从头重翻一遍，既费 Token 又容易引入新漂移。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <!-- Real Prompt Templates Side by Side -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">TranslatorAgent 真实 System Prompt 模板</h3>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">agents.rs:63-83</span>
+          </div>
+          <pre class="text-xs font-mono p-3 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] text-[var(--code-foreground)]">You are a literary translator. Target language: Chinese Simplified.
+Translate each section, keeping the section ids and order.
+
+Rules:
+- 对话统一用「」。
+- 专名策略：英文专有名词可保留原文；非英文专名必译；无明显中文译名时用英文；人物名必须译成中文。
+- Glossary 中的术语必须使用 target_term；角色对话语气参考已知角色信息中的 voice。
+- Output ONLY a JSON object: {"sections":[{"id":...,"translation":...}]} matching input section ids.
+
+Source-specific:
+日语敬称必须译成中文，严禁罗马音保留：さん→同学/小姐、くん→同学、ちゃん→小、先生→老师、様→大人。
+(注：仅 SourceLanguage::Japanese 有此段，English/Other 为空)
+
+Glossary:
+原始语言: Japanese, 文风翻译提示: {style_notes}
+[已知角色信息]
+角色1 名字: 小佐内さん / 角色画像: protagonist / 角色特点: ... / 语气: ...
+タバスコ → 塔巴斯科
+...
+
+Chapter summary: (当前恒为空)</pre>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">TranslatorAgent 真实 User Prompt 模板</h3>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">agents.rs:115-121</span>
+          </div>
+          <pre class="text-xs font-mono p-3 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] text-[var(--code-foreground)]">[Section sec_019xxx_0]
+（第 1 个约 1,000 字的句群原文……）
+
+[Section sec_019xxx_1]
+（第 2 个约 1,000 字的句群原文……最多累积到 ~8,000 字）
+
+Previous section's translation (for continuity):
+（上一个 Segment 最后一个 Section 的中文译文，可选）
+
+Your previous output failed QA:
+- TermMissing: 译文残留原文术语，未用译名（term, section_ids）：[("タバスコ", ["sec_019xxx_1"])]
+Fix and re-output.
+（↑ 仅 Repair 轮出现；注意：并未附带上一轮输出的 JSON 译文！）</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 3: LLM & RETRY STACK ================= -->
+    <section id="panel-llm" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div>
+          <h2 class="text-base font-semibold">单次翻译调用的四层嵌套保护栈（由外向内）</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-1">
+            系统在可靠性（防崩、防乱码、防 JSON 损坏、断点续跑）上已经打磨得很扎实；薄弱环节主要集中在最外层的<strong>语义质量闭环</strong>和<strong>模型配置项</strong>。
+          </p>
+        </div>
+
+        <div class="space-y-3">
+          <!-- Layer 1 Outer -->
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 1 层（最外层）：Orchestrator 段级 QA + Repair 循环</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-warn">最多 2 轮 Repair · 超限仍落库</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">
+              `QaAgent::check` 执行 4 项零成本程序校验：① `IdMismatch`（输出 section ID 集合与输入完全一致）；② `LengthRatio`（总字数比在 `0.3 ~ 3.0`，注意是整段合计而非单 section）；③ `TermMissing`（译文不得含 Glossary 原文，自动跳过 `target.contains(source)` 及单字词）；④ `CharacterNotTranslated`（含假名/拉丁字母的角色原名不得残留，纯汉字名自动跳过防误报）。<br/>
+              <strong>盲区</strong>：`QaIssueKind::UnbalancedQuote`（引号配对检查）在枚举中定义了但<strong>未写实现代码</strong>；且 2 轮 Repair 后若仍未通过，<strong>不会报错或标 `qa_failed`，而是直接把最后一次带病译文落库标为 `translated`</strong>。
+            </p>
+          </div>
+
+          <!-- Layer 2 -->
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 2 层：Agent 级 JSON 解析容错与纠错重试</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-ok">Translator 3 次 / Bootstrap 5 次</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">
+              - <strong>TranslatorAgent</strong>：`parse_translation_output` 先调标准 `serde_json::from_str`；若第三方代理流式吐出多余尾巴（如 `]}`），自动降级为 `Deserializer::into_iter` 只取首个合法 JSON 对象。若内部语法损坏（如未转义双引号），把坏输出 + 常见原因提示拼进 `history` 让 LLM 重吐（每轮 `truncate` 不膨胀历史）。<br/>
+              - <strong>BootStrapAgent</strong>：剥离 Markdown 代码围栏，显式拦截「JSON Schema Echo」（LLM 把 `$schema`/`properties` 原样吐回），且所有顶层字段禁止 `#[serde(default)]` 防止静默空状态。
+            </p>
+          </div>
+
+          <!-- Layer 3 -->
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 3 层：LlmClient 两阶段结构化与截断续写</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-err">注意：当前默认模型未启用 Phase 1</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">
+              - <strong>Phase 1 (Strict JSON Schema)</strong>：仅当模型配置了 `response_format = "json_schema"` 时触发解码层硬约束；若遇 `finish_reason=length` 截断，立即丢弃残片切换到 Phase 2。<br/>
+              - <strong>Phase 2 (无 Schema 续写兜底)</strong>：`response_format = None`，若被截断则把残片作为 `assistant` 消息 + `CONTINUATION_PROMPT` 追加无缝续写（最多 `10` 轮 / 累积 `60,000` 字），成功后恢复 `history`。<br/>
+              - <strong class="text-[var(--error)]">当前配置漏项</strong>：`backend-config.toml` 中 `doubao-seed-2-0-lite` 配了 `response_format = "json_schema"`，但<strong>默认激活的 `doubao-seed-2-0-pro-260215` 漏配了该字段</strong>（默认为 `None`），导致全流程跳过了 Phase 1 Strict！
+            </p>
+          </div>
+
+          <!-- Layer 4 Inner -->
+          <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs sm:text-sm font-semibold">第 4 层（最内层）：限流 + 网络退避 + 流式 UTF-8 帧重组</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded badge-ok">稳定运行</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">
+              `LlmRateLimiter`（信号量并发上限 `2` + 令牌桶 `8 RPM`） → `execute_with_retry`（网络错误 / 429 / 5xx 指数退避最多 4 次，最长 30s） → `OpenAIChatProvider`（开启 SSE `stream=true` 防代理 524 超时，并用字节缓冲处理多字节中文字符跨 TCP chunk 切分，已彻底解决流式乱码）。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 4: QUALITY BOTTLENECKS ================= -->
+    <section id="panel-bottlenecks" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-base font-semibold">直接制约当前翻译效果的 8 个代码级根因（按收益优先级排序）</h2>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+              以下全部基于当前 `server/src/modules/translation/` 源码与 `backend-config.toml` 实测核对，是后续提升译文质量最明确的抓手。
+            </p>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3" id="bottleneck-list">
+          <!-- Populated by JS -->
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const NODES = {
+      splitter: {
+        title: "STAGE 0 · 文本归一化 & 句界切分 (splitter.rs)",
+        badge: ["已生效", "badge-ok"],
+        code: "modules/novel/parser/normalize.rs → modules/translation/splitter.rs::split_by_sentences",
+        io: "输入：EPUB 解析出的单章纯文本 ｜ 输出：写入 chapters + chapter_sections（默认 target = 1,000 Unicode scalars）",
+        mechanism: [
+          "仅在句末标点 ['。', '！', '？', '!', '?', '.'] 且累积字符数 ≥ 1,000 时切分，保证不切断句子。",
+          "章节正文入库后，每个 section 拥有稳定 UUID 与 section_idx，是后续断点续跑与 per-section 对齐的最小原子单位。"
+        ],
+        impact: [
+          "【质量隐患 1】切分不感知段落换行（\\n）与对话闭合引号（如「……。」的右引号 『」』 在句号后面时，会在 『。』 处立刻切断，导致孤立的 『」』 落入下一个 section 开头！）。",
+          "【质量隐患 2】章节标题 chapters.title 完全不进入任何翻译环节，目录和阅读页标题始终是日文/外文原文。"
+        ]
+      },
+      sampling: {
+        title: "STAGE 1 · 章节抽样与分组 (BootStrapNode::sampled_chapter_ids)",
+        badge: ["已生效", "badge-ok"],
+        code: "modules/translation/premium/bootstrap/mod.rs:54-142",
+        io: "输入：全书章节列表 ｜ 输出：最多 15 章的 ChapterSegment 序列（每组 ≤ 20,000 scalars）",
+        mechanism: [
+          "若总章数 ≤ 15 则全取；若 > 15 章，固定取「前 3 章 + 中间均匀采样 11 章 + 最后 1 章」。",
+          "每章内按 group_by_scalar 累积 section 原文，逼近但不超过 bootstrap_segment_size (20,000 字)。"
+        ],
+        impact: [
+          "长篇小说（如 40~100 章）未抽中章节里首次登场的次要人物、核心诡计道具或地名不会进入术语表，且后续没有章级增量收录机制弥补。"
+        ]
+      },
+      bootstrap_agent: {
+        title: "STAGE 1 · 全书增量预分析 (BootStrapAgent::run_segment)",
+        badge: ["有信息上限", "badge-warn"],
+        code: "modules/translation/premium/bootstrap/bootstrap_agent.rs:45-401",
+        io: "输入：上一轮 BootstrapState JSON + 新一段 20k 原文 ｜ 输出：合并更新后的完整 BootstrapState JSON（每段写 checkpoint_json）",
+        mechanism: [
+          "采用滚动状态机：每读一段 20k 原文，要求 LLM 把新发现合并进旧 JSON 并完整重输出，支持任意位置中断恢复。",
+          "强制提取：source_language 枚举、characters（≤20 人，含 role/traits/aliases/voice 语气）、terminology（≤30 条，含标准译名 target_term）、genre/tone/narration/worldbuilding/style_notes/chapter_summary。"
+        ],
+        impact: [
+          "【核心缺陷】CharacterEntry 只有原文 name（如『小佐内さん』或片假名『アリス』），没有 target_name（中文标准译名）字段！人名译法没被锁死。",
+          "【容量硬顶】characters ≤ 20、terminology ≤ 30 对整本书偏小，群像或设定密集的轻小说后半程容易挤掉早期词条。"
+        ]
+      },
+      bootstrap_persist: {
+        title: "STAGE 1 · 预分析落库转换 (persist_bootstrap_result)",
+        badge: ["丢弃多字段", "badge-warn"],
+        code: "modules/translation/premium/bootstrap/mod.rs:365-488",
+        io: "输入：最终 BootstrapState ｜ 输出：更新 novels.source_language + 重建 glossary_entries（幂等先删后插）",
+        mechanism: [
+          "先删该书所有 origin='bootstrap_agent' 旧记录保证重跑幂等，再写入：1 条 STYLE（原始语言+style_notes）、1 条 PERSON（拼接所有角色画像与 voice）、N 条 TERM/PLACE（source_term → target_term）。"
+        ],
+        impact: [
+          "【严重损耗】Bootstrap 辛辛苦苦分析出的 genre（题材）、tone（基调）、narration（第一/三人称叙事视角！极影响日译中主语补全）、worldbuilding（世界观）、terminology.description（词条解释）在这里全部没写进 prompt_hint，直接被丢弃了！"
+        ]
+      },
+      context_builder: {
+        title: "STAGE 2 · 上下文构建器 (ContextBuilder)",
+        badge: ["仅层1有效", "badge-warn"],
+        code: "modules/translation/premium/context.rs:14-89",
+        io: "输入：novel_id, chapter_id ｜ 输出：book_prefix (Glossary 文本) + chapter_prefix (空串)",
+        mechanism: [
+          "层 1 build_book_prefix：查本书全部 approved/frozen 的 glossary_entries，一股脑全量拼进 System Prompt。",
+          "层 2 build_chapter_prefix：读 chapters.summary（因无人写入，永远返回空串 \"\"）。"
+        ],
+        impact: [
+          "缺少章节级摘要（当前章发生了什么、谁在场、情绪如何），模型在句群开头遇到省略主语的日文对话时容易猜错说话人。"
+        ]
+      },
+      segment_pack: {
+        title: "STAGE 2 · 待译过滤与 Segment 打包 (split_into_segments)",
+        badge: ["已生效", "badge-ok"],
+        code: "modules/translation/premium/orchestrator.rs:274-294 & segment.rs:34-44",
+        io: "输入：章内 status ∈ {no_translate, translating} 的 sections ｜ 输出：每个约 ≤8,000 字的 Segment 列表",
+        mechanism: [
+          "按 8,000 字符上限把连续多个 1,000 字 section 打包成一个 Segment，用 [Section <id>] 标记拼接。",
+          "段内多个 section 在同一次 LLM 调用里一起翻译，段内上下文连贯且节省前缀 Token。"
+        ],
+        impact: [
+          "当之前某次运行有 section 标为 failed 时，worker 默认 retry_failed=false，load_pending_sections 只取 no_translate/translating，会导致 failed 段被永久跳过出现漏段。"
+        ]
+      },
+      section_ctx_todo: {
+        title: "STAGE 2 · 动态段级上下文 (build_section_context — 未实现)",
+        badge: ["todo!()", "badge-muted"],
+        code: "modules/translation/premium/context.rs:76-83",
+        io: "规划输入：section_ids + 左邻已译段数 + 右邻原文段数 ｜ 现状：todo!() 未调用",
+        mechanism: [
+          "目前 Orchestrator 仅用上一段最后一个 section 的纯译文作为 left_context 兜底。"
+        ],
+        impact: [
+          "跨 8,000 字 Segment 边界时，模型看不到前文对应的日文原文（无法对齐前文刚出现的临时称呼/双关），也看不到后半章即将揭晓的语境。"
+        ]
+      },
+      translator: {
+        title: "STAGE 3 · 语言感知翻译器 (TranslatorAgent::translate)",
+        badge: ["配置隐患", "badge-warn"],
+        code: "modules/translation/premium/agents.rs:63-213",
+        io: "输入：Segment + System Prompt + left_context + 可选 qa_feedback ｜ 输出：TranslationOutput { sections: [{id, translation}] }",
+        mechanism: [
+          "System Prompt 由通用规则（对话用「」、专名策略、强制 Glossary、参考角色 voice）+ 源语言规则（日语敬称禁罗马音）+ Glossary 组成。",
+          "当前默认模型参数 temperature = 1.0（偏高，文学灵动但专名/格式遵从度波动更大）。"
+        ],
+        impact: [
+          "【配置漏项】backend-config.toml 中默认模型 doubao-seed-2-0-pro-260215 未声明 response_format = \"json_schema\"，导致解码层 Schema 约束未开启！",
+          "【文风规则较薄】日文源规则目前只有 1 句敬称映射，缺少轻小说常见第一人称（僕/俺/私/あたし）、句尾语气词、被动转主动、长定语拆句等文学翻译准则。"
+        ]
+      },
+      qa_agent: {
+        title: "STAGE 3 · 程序化质量检查 (QaAgent::check)",
+        badge: ["纯机械规则", "badge-warn"],
+        code: "modules/translation/premium/agents.rs:217-323",
+        io: "输入：Segment 原文 + TranslationOutput + Glossary 原词表 + 角色原名表 ｜ 输出：QaReport (passed / issues)",
+        mechanism: [
+          "1. IdMismatch：输出 section ID 集合必须与输入严格相等（防漏段、串段）。",
+          "2. LengthRatio：整段译文/原文字数比需在 [0.3, 3.0] 内。",
+          "3. TermMissing：译文不得包含 Glossary 中的外文原词（自动排除 target 含 source 及单字词）。",
+          "4. CharacterNotTranslated：译文不得残留含假名/拉丁字母的角色原名（纯汉字名跳过防误报）。"
+        ],
+        impact: [
+          "1) UnbalancedQuote（对话「」配对检查）虽在枚举定义但未实现；2) LengthRatio 按整段 8k 字汇总计算，单个 1k section 被漏译为空串时仍可能被同段其他 section 平均掩盖；3) 抓不住『小佐内-san』半罗马音、人称错乱、机翻腔等语义问题。"
+        ]
+      },
+      repair_agent: {
+        title: "STAGE 3 · QA 失败返工 (RepairAgent::repair)",
+        badge: ["盲重译缺陷", "badge-err"],
+        code: "modules/translation/premium/agents.rs:326-350 & orchestrator.rs:322-345",
+        io: "输入：原 Segment + QaReport 错误描述 ｜ 输出：重新生成的整段 TranslationOutput",
+        mechanism: [
+          "最多循环 MAX_REPAIR_ROUNDS = 2 次；每次把 QaReport 拼在 User Prompt 末尾重调 TranslatorAgent。"
+        ],
+        impact: [
+          "【高优修复点 1】返工 Prompt 没有附上刚才失败的那版译文！只告诉模型『你上次输出在 sec_3 漏译了术语 X，请修正重输出』，模型只能把整个 8,000 字 Segment 盲重翻一遍，而不能只定点修 sec_3。",
+          "【高优修复点 2】2 轮返工后若 QA 依然失败，orchestrator 跳出循环后仍无条件调用 persist_segment 把未过检译文标为 translated 落库！"
+        ]
+      },
+      curator_todo: {
+        title: "STAGE 4 · 章内动态术语裁决 (GlossaryCuratorAgent — 未实现)",
+        badge: ["todo!()", "badge-muted"],
+        code: "modules/translation/premium/agents.rs:364-372",
+        io: "状态：仅定义了 trait 骨架，正文为 todo!()",
+        mechanism: [
+          "原设计用于在逐章翻译过程中收集新出现的专名/人名译法并写入 Glossary，保证后续章节一致。"
+        ],
+        impact: [
+          "未实现导致术语表完全静态依赖 Bootstrap 的 15 章抽样与 30 条上限，中后期新登场人物/地点在跨章之间容易出现同人不同名。"
+        ]
+      },
+      reviewer_todo: {
+        title: "STAGE 4 · LLM 整章文学审校 (ReviewerAgent — 未实现)",
+        badge: ["todo!()", "badge-muted"],
+        code: "modules/translation/premium/agents.rs:353-361（翻译规范设计阶段 2 预留）",
+        io: "状态：仅定义了 trait 骨架，正文为 todo!()",
+        mechanism: [
+          "规划在 finalize_chapter_status 前，结合角色 voice、文风与整章原文+译文，由 LLM 审校角色口吻、称谓统一性、轻小说文风与隐性漏译。"
+        ],
+        impact: [
+          "这是解决『女生说话像老爷们』『译文有翻译腔』『主语指代错位』等高阶文学质量问题的核心缺失环。"
+        ]
+      },
+      finalize: {
+        title: "STAGE 4 · 章末状态汇总与整章拼接 (finalize_chapter_status)",
+        badge: ["已生效", "badge-ok"],
+        code: "modules/translation/premium/orchestrator.rs:89-128",
+        io: "输入：chapter_id 下全部 chapter_sections ｜ 输出：更新 chapters.translation_text 与 translation_status",
+        mechanism: [
+          "按 section_idx 升序取出所有非空 translation_text，以 \"\\n\\n\" 拼接写入 chapters.translation_text 供阅读器直接读取。",
+          "全部 translated → 标 translated；含 failed → 标 qa_failed；否则标 translating。"
+        ],
+        impact: [
+          "若章内某个段落在 Stage 0 因引号后切分被拆开，这里固定插入 \"\\n\\n\" 会在一句话或一对引号中间硬生生劈出分段。"
+        ]
+      }
+    };
+
+    const BOTTLENECKS = [
+      {
+        rank: "P0 · 立竿见影",
+        title: "1. Bootstrap 提取的大量关键设定在落库时被丢弃",
+        where: "bootstrap/mod.rs:404-485",
+        detail: "Bootstrap 已经花 Token 抽出了 genre（题材）、tone（基调）、narration（第一/三人称视角）、worldbuilding（世界观）和 terminology.description（词条背景解释），但 persist_bootstrap_result 只存了 style_notes、角色和裸词对，导致 Translator 看不到叙事视角与世界观。"
+      },
+      {
+        rank: "P0 · 立竿见影",
+        title: "2. 角色表缺少中文标准译名字段 (target_name)",
+        where: "bootstrap_agent.rs:168-181",
+        detail: "CharacterEntry 仅保存原文 name（如片假名外文名或罕见汉字名），未像 TerminologyEntry 一样强制生成 target_name。Prompt 虽要求『人物名必译中文』，但跨章节/跨 Segment 没有唯一标准译名锚点。"
+      },
+      {
+        rank: "P0 · 立竿见影",
+        title: "3. RepairAgent 返工时不传旧译文，触发 8,000 字整段盲重译",
+        where: "agents.rs:115-121, 336-349",
+        detail: "某一个 section 漏翻了一个专名时，Repair 只传原文 + 错误提示，不传刚生成的译文，也不只重译出错的 section。模型被迫盲重翻整个 8k 字 Segment；且 2 轮修不好仍照常标为 translated 落库。"
+      },
+      {
+        rank: "P0 · 配置即修",
+        title: "4. 默认模型 doubao-pro 漏配 response_format = \"json_schema\"",
+        where: "server/backend-config.toml:61-64",
+        detail: "lite 模型配了 json_schema，而当前默认激活的 doubao-seed-2-0-pro-260215 未配，导致 LlmClient 跳过 Phase 1 解码层 Schema 硬约束；同时 temperature = 1.0 对长篇术语一致性偏高。"
+      },
+      {
+        rank: "P1 · 上下文增强",
+        title: "5. 章节摘要 chapters.summary 恒为空 + 跨段左邻无原文对照",
+        where: "context.rs:65-83",
+        detail: "Prompt 里留了 `Chapter summary:` 槽位但全库从未写入；跨 8k Segment 时只给上一段最后 1k 字纯译文，缺少『前文原文+译文』双语对齐窗口及单章场景摘要。"
+      },
+      {
+        rank: "P1 · 切分边界",
+        title: "6. Stage 0 按句号机械切分，可能劈开闭合引号『。」』",
+        where: "splitter.rs:55-80",
+        detail: "split_by_sentences 遇到 『。』 达 1000 字即立刻切分，未向后吞并紧跟的右引号 『」/』/”』 或段末换行；章末再用 \"\\n\\n\" 拼接时，孤立右引号会变成下一段开头。"
+      },
+      {
+        rank: "P1 · 审校闭环",
+        title: "7. 缺 LLM 文学审校 (ReviewerAgent) 与细粒度 QA",
+        where: "agents.rs:217-361",
+        detail: "QaAgent 目前只能查字串包含和总长度比（UnbalancedQuote 未实现，单 section 空译文会被整段平均掩盖），无法审校人物语气反串、主语误判、翻译腔与半罗马音敬称。"
+      },
+      {
+        rank: "P2 · 长篇覆盖",
+        title: "8. 静态术语上限（20人/30词）且无章级动态增量收录",
+        where: "bootstrap_agent.rs:73 & agents.rs:364",
+        detail: "GlossaryCuratorAgent 未实现，超过 15 章的长篇小说在非抽样章新登场的角色与专名无法自动沉淀到后续章节的 Glossary 中；此外章节标题也尚未纳入翻译。"
+      }
+    ];
+
+    function renderNode(key) {
+      const n = NODES[key];
+      if (!n) return;
+      const el = document.getElementById("node-detail");
+      el.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h3 class="text-sm sm:text-base font-semibold">${n.title}</h3>
+            <span class="text-xs px-2 py-0.5 rounded ${n.badge[1]}">${n.badge[0]}</span>
+          </div>
+          <span class="text-xs font-mono text-[var(--muted-foreground)]">${n.code}</span>
+        </div>
+        <div class="text-xs font-mono px-3 py-2 rounded-lg bg-[var(--sidebar)] border border-[var(--border)]">
+          ${n.io}
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          <div class="space-y-1.5">
+            <div class="text-xs font-semibold text-[var(--muted-foreground)]">当前实现机制</div>
+            <ul class="text-xs space-y-1.5 list-disc pl-4">
+              ${n.mechanism.map(m => `<li>${m}</li>`).join("")}
+            </ul>
+          </div>
+          <div class="space-y-1.5">
+            <div class="text-xs font-semibold text-[var(--warning)]">对翻译效果的影响 / 现存盲点</div>
+            <ul class="text-xs space-y-1.5 list-disc pl-4">
+              ${n.impact.map(i => `<li>${i}</li>`).join("")}
+            </ul>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderBottlenecks() {
+      const wrap = document.getElementById("bottleneck-list");
+      wrap.innerHTML = BOTTLENECKS.map(b => `
+        <div class="p-3.5 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-mono px-2 py-0.5 rounded ${b.rank.startsWith('P0') ? 'badge-err' : b.rank.startsWith('P1') ? 'badge-warn' : 'badge-muted'}">${b.rank}</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">${b.where}</span>
+          </div>
+          <div class="text-xs sm:text-sm font-semibold">${b.title}</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${b.detail}</p>
+        </div>
+      `).join("");
+    }
+
+    document.querySelectorAll("[data-node]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-node]").forEach(b => b.classList.remove("node-selected"));
+        btn.classList.add("node-selected");
+        renderNode(btn.getAttribute("data-node"));
+      });
+    });
+
+    document.querySelectorAll("[data-tab]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-tab");
+        document.querySelectorAll("[data-tab]").forEach(b => {
+          b.classList.remove("tab-active");
+          b.classList.add("bg-[var(--sidebar)]", "text-[var(--foreground)]");
+        });
+        btn.classList.add("tab-active");
+        btn.classList.remove("bg-[var(--sidebar)]", "text-[var(--foreground)]");
+
+        document.querySelectorAll(".tab-panel").forEach(p => p.classList.add("hidden"));
+        document.getElementById("panel-" + target).classList.remove("hidden");
+      });
+    });
+
+    renderNode("splitter");
+    renderBottlenecks();
+
+    (function initTheme() {
+      const btn = document.getElementById("theme-toggle");
+      if (!btn) return;
+      const saved = localStorage.getItem("elab-pipeline-theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+      function currentTheme() {
+        const attr = document.documentElement.getAttribute("data-theme");
+        if (attr) return attr;
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      function syncLabel() {
+        btn.textContent = currentTheme() === "dark" ? "☀️ 切换浅色" : "🌙 切换暗色";
+      }
+      syncLabel();
+      btn.addEventListener("click", () => {
+        const next = currentTheme() === "dark" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", next);
+        localStorage.setItem("elab-pipeline-theme", next);
+        syncLabel();
+      });
+    })();
+  </script>
+</body>
+</html>
