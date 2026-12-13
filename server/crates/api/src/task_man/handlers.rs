@@ -72,6 +72,10 @@ pub async fn start(
         // 逐字段构造（translation_jobs ActiveModel 不支持 ..Default::default()）
         let id = common::utils::uuid::new_translation_job_id();
         let now = chrono::Utc::now().timestamp();
+        let pipeline_name = match state.config.active_pipeline.trim() {
+            "" => "bootstrap_qa".to_string(),
+            name => name.to_string(),
+        };
         J::ActiveModel {
             id: Set(id.clone()),
             user_id: Set(auth_user.user.id.clone()),
@@ -81,6 +85,10 @@ pub async fn start(
             updated_at: Set(now),
             job_kind: Set("premium".into()),
             checkpoint_json: Set(String::new()),
+            pipeline_name: Set(pipeline_name),
+            progress_total: Set(0),
+            progress_done: Set(0),
+            progress_unit: Set("block".into()),
         }
         .insert(&state.db)
         .await?
@@ -121,25 +129,33 @@ pub async fn detail(
         return Err(AppError::Forbidden("job_not_owned".into()));
     }
 
-    let total: u64 = S::Entity::find()
-        .filter(S::Column::NovelId.eq(&job.novel_id))
-        .count(&state.db)
-        .await
-        .unwrap_or(0);
-    let translated: u64 = S::Entity::find()
-        .filter(S::Column::NovelId.eq(&job.novel_id))
-        .filter(
-            S::Column::TranslationStatus.eq(chapter_section_status::TRANSLATED),
+    let (total, translated) = if job.progress_total > 0 {
+        (
+            job.progress_total as u64,
+            job.progress_done.clamp(0, job.progress_total) as u64,
         )
-        .count(&state.db)
-        .await
-        .unwrap_or(0);
+    } else {
+        let total: u64 = S::Entity::find()
+            .filter(S::Column::NovelId.eq(&job.novel_id))
+            .count(&state.db)
+            .await
+            .unwrap_or(0);
+        let translated: u64 = S::Entity::find()
+            .filter(S::Column::NovelId.eq(&job.novel_id))
+            .filter(S::Column::TranslationStatus.eq(chapter_section_status::TRANSLATED))
+            .count(&state.db)
+            .await
+            .unwrap_or(0);
+        (total, translated)
+    };
 
     Ok(ApiResponse::success_with(serde_json::json!({
         "job_id": job.id,
         "status": job.status,
         "novel_id": job.novel_id,
+        "pipeline_name": job.pipeline_name,
         "progress": {
+            "unit": job.progress_unit,
             "sections": {
                 "total": total,
                 "translated": translated,

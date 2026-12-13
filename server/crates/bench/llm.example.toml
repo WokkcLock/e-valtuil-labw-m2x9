@@ -5,15 +5,100 @@
 #   - `llm.toml` 已加入 .gitignore，绝不会提交密钥，也不会污染生产 `server/backend-config.toml`。
 #   - 你也可以在 `bench.toml` 里把 `llm_config = "../../backend-config.toml"` 直接复用后端配置。
 #   - 翻译模型与裁判模型建议分属不同家族（异构），避免裁判偏爱自己生成的句式。
+#
+# 通用请求头与路径配置能力（无需改代码即可适配任意 OpenAI 兼容网关）：
+#   - `headers = { ... }`：可在 provider 级和 model 级配置（model 级按大小写不敏感合并覆盖）。
+#     内置模板变量：
+#       `{{session_id}}` -> 每个 LlmClient（单次翻译任务/裁判运行）生成 1 个稳定 UUID
+#       `{{request_id}}` -> 每次 HTTP 请求生成 1 个新 UUID
+#       `{{model}}`      -> 当前实际模型 ID
+#       `{{api_key}}`    -> 当前 provider 的 api_key（配合 `"Authorization" = ""` 可适配 Azure 等非 Bearer 认证）
+#     把某个头的值设为 `""` 可显式抑制默认头（如 `Authorization`）或取消继承。
+#   - `chat_path`：可选，默认 `"/chat/completions"`，支持 `{{model}}` 占位符。
 # ==============================================================================
 
 translation_target_language = "Chinese Simplified"
 section_split_target_scalar_count = 1000
 
 [llm]
-active_provider = "ark"
+active_provider = "ark_agent_plan"
 
-# 示例 Provider 1：主力翻译模型（如豆包）
+# Provider 0：火山方舟 Agent Plan（支持豆包 / DeepSeek / GLM / Kimi 多家族异构组合）
+# 注意：必须使用控制台 Agent Plan 套餐专属 Key；模型 ID 以控制台套餐白名单为准。
+[providers.ark_agent_plan]
+type = "openai_chat"
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+api_key = "REPLACE_WITH_YOUR_ARK_AGENT_PLAN_KEY"
+timeout_seconds = 300
+stream = true
+default_model = "deepseek-v4.1-flash-economy"
+default_temperature = 0.7
+bootstrap_segment_size = 20000
+translation_segment_size = 8000
+rate_limit_per_min = 30
+max_concurrency = 4
+
+[providers.ark_agent_plan.models."deepseek-v4.1-flash-economy"]
+bootstrap_segment_size = 20000
+translation_segment_size = 8000
+response_format = "none"
+extra_params = { temperature = 0.7, max_tokens = 16384 }
+
+[providers.ark_agent_plan.models."glm-5.3-flash"]
+response_format = "none"
+extra_params = { temperature = 0.0, max_tokens = 32768, reasoning_effort = "high" }
+
+[providers.ark_agent_plan.models."doubao-seed-2.1-lite"]
+response_format = "none"
+extra_params = { temperature = 0.0, max_tokens = 16384, thinking = { type = "disabled" } }
+
+[providers.ark_agent_plan.models."doubao-seed-2.1-pro"]
+bootstrap_segment_size = 20000
+translation_segment_size = 8000
+response_format = "none"
+extra_params = { temperature = 0.7, max_tokens = 16384, reasoning_effort = "low" }
+
+# Provider 1：DeepSeek 官方 API（备选直连）
+[providers.deepseek]
+type = "openai_chat"
+base_url = "https://api.deepseek.com/v1"
+api_key = "REPLACE_WITH_YOUR_DEEPSEEK_API_KEY"
+timeout_seconds = 180
+stream = true
+default_model = "deepseek-chat"
+default_temperature = 0.7
+bootstrap_segment_size = 20000
+translation_segment_size = 8000
+rate_limit_per_min = 30
+max_concurrency = 4
+
+[providers.deepseek.models."deepseek-chat"]
+bootstrap_segment_size = 20000
+translation_segment_size = 8000
+# DeepSeek 官方不支持 strict json_schema，用 "none" 走内置续写兜底 + JSON 容错重试
+response_format = "none"
+extra_params = { temperature = 0.7, max_tokens = 8192 }
+
+# Provider 2：OpenCode Go 订阅（异构裁判；通过通用 headers 注入会话 ID 与客户端标识）
+[providers.opencode_go]
+type = "openai_chat"
+base_url = "https://opencode.ai/zen/go/v1"
+api_key = "REPLACE_WITH_YOUR_OPENCODE_GO_KEY"
+headers = { "User-Agent" = "elab-rs/0.1", "x-opencode-session" = "{{session_id}}" }
+timeout_seconds = 180
+stream = true
+default_model = "glm-5.3"
+default_temperature = 0.0
+bootstrap_segment_size = 20000
+translation_segment_size = 8000
+rate_limit_per_min = 20
+max_concurrency = 4
+
+[providers.opencode_go.models."glm-5.3"]
+response_format = "none"
+extra_params = { temperature = 0.0, max_tokens = 16384, reasoning_effort = "low" }
+
+# Provider 3：豆包 / 中转站（可选对照）
 [providers.ark]
 type = "openai_chat"
 base_url = "https://windhub.cc/v1"
@@ -31,22 +116,4 @@ max_concurrency = 2
 bootstrap_segment_size = 20000
 translation_segment_size = 8000
 response_format = "json_schema"
-extra_params = { temperature = 0.7, max_tokens = 30000, stream = true }
-
-# 示例 Provider 2：OpenCode Go 订阅（可放 DeepSeek 作为低成本异构裁判，也可放其他高端模型做终局盲测）
-[providers.opencode_go]
-type = "openai_chat"
-base_url = "https://your-opencode-go-endpoint/v1"
-api_key = "REPLACE_WITH_YOUR_OPENCODE_GO_KEY"
-timeout_seconds = 180
-stream = true
-default_model = "deepseek-chat"
-default_temperature = 0.0
-bootstrap_segment_size = 20000
-translation_segment_size = 8000
-rate_limit_per_min = 20
-max_concurrency = 4
-
-[providers.opencode_go.models."deepseek-chat"]
-response_format = "json_schema"
-extra_params = { temperature = 0.0, max_tokens = 8192, stream = true }
+extra_params = { temperature = 0.7, max_tokens = 30000 }

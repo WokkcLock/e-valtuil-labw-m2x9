@@ -20,10 +20,10 @@ profiles = [
 # ── 三层量化裁判配置（建议与翻译模型异构，温度锁 0.0）──────────────────────
 [judge]
 # 设为 true 开启 Reference-Guided MQM 5 维量化打分（0~100）；false 则仅跑零成本硬规则分
-enabled = false
-# 裁判 provider / model（从模型池中按名取用；例如 opencode_go + deepseek）
-provider = "opencode_go"
-model = "deepseek-chat"
+enabled = true
+# 裁判 provider / model（从模型池中按名取用；例如 ark_agent_plan + glm-5.3-flash）
+provider = "ark_agent_plan"
+model = "glm-5.3-flash"
 temperature = 0.0
 judge_version = "mqm_lit_v1"
 # 每个 profile 最多送评的对齐小节数（0 = 全部；日常快速迭代可设为 6）

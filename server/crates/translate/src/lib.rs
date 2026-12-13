@@ -1,3 +1,4 @@
+pub mod contract;
 pub mod llm_client;
 pub mod pipeline;
 pub mod pipelines;

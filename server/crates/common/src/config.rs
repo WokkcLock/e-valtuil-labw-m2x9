@@ -83,6 +83,11 @@ pub struct LlmProviderConfig {
     pub kind: ProviderKind,
     pub api_key: String,
     pub base_url: String,
+    /// Chat Completions 接口相对路径（默认 `"/chat/completions"`，支持 `{{model}}` 占位符）
+    pub chat_path: String,
+    /// 自定义 HTTP 请求头模板（支持 `{{session_id}}` / `{{request_id}}` / `{{model}}` / `{{api_key}}`；
+    /// 设为 `""` 可显式抑制默认头如 `Authorization`）
+    pub headers: HashMap<String, String>,
     pub timeout_seconds: u64,
     /// 是否启用流式（SSE）响应，规避代理层 524 超时。
     pub stream: bool,
@@ -109,6 +114,8 @@ impl AsRef<LlmProviderConfig> for LlmProviderConfig {
 #[derive(Debug, Clone)]
 pub struct LlmModelConfig {
     pub extra_params: serde_json::Value,
+    /// model 级自定义 HTTP 请求头模板（大小写不敏感合并覆盖 provider 级 `headers`；设为 `""` 可取消继承）
+    pub headers: HashMap<String, String>,
     pub bootstrap_segment_size: Option<usize>,
     /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级
     pub translation_segment_size: Option<usize>,
@@ -382,6 +389,7 @@ fn parse_providers(
                 model_name,
                 LlmModelConfig {
                     extra_params,
+                    headers: m.headers,
                     bootstrap_segment_size: m.bootstrap_segment_size,
                     translation_segment_size: m.translation_segment_size,
                     response_format: m.response_format,
@@ -394,6 +402,8 @@ fn parse_providers(
                 kind,
                 api_key: p.api_key,
                 base_url: p.base_url,
+                chat_path: p.chat_path,
+                headers: p.headers,
                 timeout_seconds: p.timeout_seconds,
                 stream: p.stream,
                 default_model: p.default_model,
@@ -507,6 +517,10 @@ struct RawProviderConfig {
     provider_type: String,
     api_key: String,
     base_url: String,
+    #[serde(default = "default_chat_path")]
+    chat_path: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
     #[serde(default = "default_openai_timeout_seconds")]
     timeout_seconds: u64,
     /// 是否对流式响应（stream=true）以规避代理层 524 超时（如 windhub.cc 的 125s 阈值）。
@@ -533,6 +547,8 @@ struct RawProviderConfig {
 #[derive(Debug, Clone, Deserialize)]
 struct RawModelConfig {
     extra_params: Option<toml::Value>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
     bootstrap_segment_size: Option<usize>,
     /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级 translation_segment_size
     translation_segment_size: Option<usize>,
@@ -616,6 +632,9 @@ fn default_llm_active_provider() -> String {
 fn default_openai_timeout_seconds() -> u64 {
     20
 }
+fn default_chat_path() -> String {
+    "/chat/completions".into()
+}
 fn default_temperature() -> f32 {
     0.3
 }
@@ -661,5 +680,46 @@ mod response_format_tests {
     fn tier_unknown_rejected() {
         // 锁定：不接受 OpenAI 的 "auto" 档等未知值，防用户误填后静默降级为 None
         assert!(serde_json::from_str::<ResponseFormatTier>("\"auto\"").is_err());
+    }
+
+    #[test]
+    fn parses_provider_and_model_headers_and_chat_path() {
+        let toml_str = r#"
+[llm]
+active_provider = "gw"
+
+[providers.gw]
+type = "openai_chat"
+base_url = "https://example.com"
+chat_path = "/openai/deployments/{{model}}/chat/completions?api-version=2024-10-21"
+api_key = "k"
+default_model = "m1"
+headers = { "User-Agent" = "elab-rs/0.1", "x-session" = "{{session_id}}" }
+
+[providers.gw.models."m1"]
+headers = { "X-Model-Tag" = "custom" }
+
+[providers.plain]
+type = "openai_chat"
+base_url = "https://api.deepseek.com/v1"
+api_key = "k2"
+default_model = "deepseek-chat"
+"#;
+        let raw: RawLlmOnlyConfig = toml::from_str(toml_str).expect("parse toml");
+        let providers = parse_providers(raw.providers).expect("parse providers");
+
+        let gw = providers.get("gw").unwrap();
+        assert_eq!(
+            gw.chat_path,
+            "/openai/deployments/{{model}}/chat/completions?api-version=2024-10-21"
+        );
+        assert_eq!(gw.headers.get("User-Agent").map(String::as_str), Some("elab-rs/0.1"));
+        assert_eq!(gw.headers.get("x-session").map(String::as_str), Some("{{session_id}}"));
+        let m1 = gw.models.get("m1").unwrap();
+        assert_eq!(m1.headers.get("X-Model-Tag").map(String::as_str), Some("custom"));
+
+        let plain = providers.get("plain").unwrap();
+        assert_eq!(plain.chat_path, "/chat/completions");
+        assert!(plain.headers.is_empty());
     }
 }

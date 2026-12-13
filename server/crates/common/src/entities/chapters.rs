@@ -9,16 +9,19 @@ pub struct Model {
     #[sea_orm(column_name = "idx")]
     pub chapter_idx: i64,
     pub title: Option<String>,
+    pub translated_title: Option<String>,
+    pub chapter_kind: String,
     pub source_text: String,
     pub normalized_text: String,
+    pub source_doc_json: String,
     pub source_text_scalar_count: i64,
     /// 章节摘要，由 BootstrapAgent 一次性产出
     pub summary: Option<String>,
     /// 整章译文（章节级持久化）
     pub translation_text: String,
-    /// 章节级翻译状态，取值见 `contants::chapter_status`：
-    /// no_translate / premium_translate_running / premium_translate_done
-    /// / flex_translate_running / flex_translate_done
+    pub translation_doc_json: String,
+    /// 章节级翻译状态，取值见 `constants::chapter_status`：
+    /// no_translate / translating / translated / qa_failed / skipped
     pub translation_status: String,
 }
 

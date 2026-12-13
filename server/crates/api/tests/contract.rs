@@ -21,6 +21,8 @@ fn test_config() -> Config {
             kind: ProviderKind::OpenaiChat,
             api_key: "test-key".into(),
             base_url: "http://127.0.0.1:9/v1".into(),
+            chat_path: "/chat/completions".into(),
+            headers: HashMap::new(),
             timeout_seconds: 10,
             stream: false,
             default_model: "test-model".into(),
@@ -106,6 +108,7 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         ("/api/v1/novels/upload", &["post"]),
         ("/api/v1/novels/{novel_id}", &["get", "delete"]),
         ("/api/v1/novels/{novel_id}/cover", &["get"]),
+        ("/api/v1/novels/{novel_id}/assets/{asset_name}", &["get"]),
         ("/api/v1/novels/{novel_id}/download", &["get"]),
         ("/api/v1/novels/{novel_id}/folder", &["patch"]),
         ("/api/v1/folders", &["get", "post"]),
@@ -193,4 +196,572 @@ async fn http_contract_health_openapi_and_auth_guards() {
         assert_eq!(j["code"], 40100, "path {protected} should return code 40100");
         assert!(j["data"].is_null());
     }
+}
+
+struct TestAppHarness {
+    server: Option<TestServer>,
+    db: Option<sea_orm::DatabaseConnection>,
+    root: std::path::PathBuf,
+    upload_dir: std::path::PathBuf,
+}
+
+impl TestAppHarness {
+    fn server(&self) -> &TestServer {
+        self.server.as_ref().expect("test server active")
+    }
+
+    fn db(&self) -> &sea_orm::DatabaseConnection {
+        self.db.as_ref().expect("test db active")
+    }
+}
+
+impl Drop for TestAppHarness {
+    fn drop(&mut self) {
+        drop(self.server.take());
+        drop(self.db.take());
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn spawn_isolated_harness(active_pipeline: &str) -> TestAppHarness {
+    let id = uuid::Uuid::now_v7();
+    let root = std::env::temp_dir().join(format!("elab_api_e2e_{id}"));
+    let upload_dir = root.join("uploads");
+    let cover_dir = root.join("covers");
+    let db_path = root.join("test.db");
+    std::fs::create_dir_all(&upload_dir).expect("create upload_dir");
+    std::fs::create_dir_all(&cover_dir).expect("create cover_dir");
+
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.display());
+    let db = common::db::init_db(&db_url)
+        .await
+        .expect("init isolated test db");
+
+    let mut cfg = test_config();
+    cfg.upload_dir = upload_dir.to_string_lossy().into();
+    cfg.cover_dir = cover_dir.to_string_lossy().into();
+    cfg.active_pipeline = active_pipeline.to_string();
+
+    let queue = Arc::new(JobQueue::spawn(1, |_id| async {}));
+    let cancel_registry: CancelRegistry = Arc::new(tokio::sync::RwLock::new(Default::default()));
+    let state = AppState::new(db.clone(), Arc::new(cfg), queue, cancel_registry);
+    let router = build_api_router(state);
+    TestAppHarness {
+        server: Some(TestServer::new(router)),
+        db: Some(db),
+        root,
+        upload_dir,
+    }
+}
+
+async fn create_authenticated_user(
+    db: &sea_orm::DatabaseConnection,
+    email: &str,
+) -> (String, String) {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+    let user_id = common::utils::uuid::new_user_id();
+    let session_id = common::utils::uuid::new_session_id();
+    let now = chrono::Utc::now().timestamp();
+
+    common::entities::users::ActiveModel {
+        id: Set(user_id.clone()),
+        email: Set(email.to_string()),
+        password_hash: Set("test-hash".to_string()),
+        email_verified_at: Set(Some(now)),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .expect("insert test user");
+
+    common::entities::sessions::ActiveModel {
+        id: Set(session_id.clone()),
+        user_id: Set(user_id.clone()),
+        created_at: Set(now),
+        expires_at: Set(now + 3600),
+    }
+    .insert(db)
+    .await
+    .expect("insert test session");
+
+    (user_id, format!("elab_session={session_id}"))
+}
+
+fn make_test_png(width: u32, height: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(24);
+    buf.extend_from_slice(b"\x89PNG\r\n\x1A\n");
+    buf.extend_from_slice(&13u32.to_be_bytes());
+    buf.extend_from_slice(b"IHDR");
+    buf.extend_from_slice(&width.to_be_bytes());
+    buf.extend_from_slice(&height.to_be_bytes());
+    buf
+}
+
+fn build_synthetic_epub_bytes(kuchie_png: &[u8], extra_svg: &[u8]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let container_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>テスト小説</dc:title>
+    <dc:creator>著者太郎</dc:creator>
+    <dc:language>ja</dc:language>
+    <dc:identifier id="uid">urn:uuid:11111111-1111-1111-1111-111111111111</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="kuchie" href="text/kuchie.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="colophon" href="text/colophon.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img_k01" href="image/k01.png" media-type="image/png"/>
+    <item id="img_svg" href="image/ornament.svg" media-type="image/svg+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="kuchie"/>
+    <itemref idref="ch1"/>
+    <itemref idref="colophon"/>
+  </spine>
+  <guide>
+    <reference type="text" title="本文" href="text/ch1.xhtml#start"/>
+  </guide>
+</package>"#;
+
+    let ncx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:11111111-1111-1111-1111-111111111111"/></head>
+  <docTitle><text>テスト小説</text></docTitle>
+  <navMap>
+    <navPoint id="p1" playOrder="1"><navLabel><text>口絵</text></navLabel><content src="text/kuchie.xhtml"/></navPoint>
+    <navPoint id="p2" playOrder="2"><navLabel><text>第一章</text></navLabel><content src="text/ch1.xhtml#start"/></navPoint>
+    <navPoint id="p3" playOrder="3"><navLabel><text>奥付</text></navLabel><content src="text/colophon.xhtml"/></navPoint>
+  </navMap>
+</ncx>"#;
+
+    let kuchie = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200">
+      <image width="800" height="1200" xlink:href="../image/k01.png"/>
+    </svg>
+  </body>
+</html>"#;
+
+    let ch1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h1 id="start">第一章</h1>
+    <p>　<ruby>小鳩<rt>こばと</rt></ruby>は放課後の帰り道に小佐内さんと一緒に洋菓子店へ立ち寄り、四つのマカロンを一つずつ味わって食べた。</p>
+    <p><img src="../image/ornament.svg" alt="飾り"/></p>
+  </body>
+</html>"#;
+
+    let colophon = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <p>テスト小説</p>
+    <p>発行所　株式会社サンプル出版</p>
+    <p>ISBN 978-4-00-000000-0</p>
+  </body>
+</html>"#;
+
+    let files: &[(&str, &[u8])] = &[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", container_xml.as_bytes()),
+        ("OEBPS/content.opf", opf.as_bytes()),
+        ("OEBPS/toc.ncx", ncx.as_bytes()),
+        ("OEBPS/text/kuchie.xhtml", kuchie.as_bytes()),
+        ("OEBPS/text/ch1.xhtml", ch1.as_bytes()),
+        ("OEBPS/text/colophon.xhtml", colophon.as_bytes()),
+        ("OEBPS/image/k01.png", kuchie_png),
+        ("OEBPS/image/ornament.svg", extra_svg),
+    ];
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, bytes) in files {
+            writer.start_file(*name, opts).expect("start zip entry");
+            writer.write_all(bytes).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+    cursor.into_inner()
+}
+
+fn build_multipart_upload(filename: &str, data: &[u8]) -> (String, Vec<u8>) {
+    let boundary = "----ElabContractTestBoundary7MA4YWxkTrZu0gW";
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+             Content-Type: application/epub+zip\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+#[tokio::test]
+async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete() {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE};
+    use common::constants::{chapter_kind, chapter_section_status, chapter_status};
+    use common::doc_ir::ChapterDocument;
+    use common::entities::{chapter_sections, chapters, novels, translation_jobs};
+    use common::pipeline_state::PipelineStateStore;
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+        QueryOrder,
+    };
+
+    let harness = spawn_isolated_harness("custom_pipe_v2").await;
+    let (owner_id, owner_cookie) =
+        create_authenticated_user(harness.db(), "owner@example.com").await;
+    let (_other_id, other_cookie) =
+        create_authenticated_user(harness.db(), "other@example.com").await;
+
+    // 0. Corrupt EPUB upload fails cleanly and cleans up the written raw upload file
+    let (bad_ct, bad_body) = build_multipart_upload("corrupt.epub", b"not a valid zip epub");
+    let bad_upload = harness
+        .server()
+        .post("/api/v1/novels/upload")
+        .add_header(COOKIE, owner_cookie.as_str())
+        .content_type(&bad_ct)
+        .bytes(bad_body.into())
+        .await;
+    assert_ne!(bad_upload.status_code(), 200);
+    let user_upload_dir = harness.upload_dir.join(&owner_id);
+    if user_upload_dir.is_dir() {
+        let leftover: Vec<_> = std::fs::read_dir(&user_upload_dir)
+            .expect("read user upload dir")
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "failed upload must clean up raw storage_path, found {leftover:?}"
+        );
+    }
+
+    let kuchie_png = make_test_png(800, 1200);
+    let ornament_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>"#;
+    let epub_bytes = build_synthetic_epub_bytes(&kuchie_png, ornament_svg);
+    let (content_type, body) = build_multipart_upload("小市民.epub", &epub_bytes);
+
+    // 1. Upload synthetic EPUB with Unicode filename
+    let upload_resp = harness
+        .server()
+        .post("/api/v1/novels/upload")
+        .add_header(COOKIE, owner_cookie.as_str())
+        .content_type(&content_type)
+        .bytes(body.into())
+        .await;
+    upload_resp.assert_status_ok();
+    let upload_json: Value = upload_resp.json();
+    assert_eq!(upload_json["code"], 0);
+    let novel_id = upload_json["data"]["novel_id"]
+        .as_str()
+        .expect("novel_id in upload response")
+        .to_string();
+
+    // Verify Unicode filename download succeeds cleanly with RFC 5987 Content-Disposition
+    let dl_resp = harness
+        .server()
+        .get(&format!("/api/v1/novels/{novel_id}/download"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    dl_resp.assert_status_ok();
+    let dl_ct_header = dl_resp.header(CONTENT_TYPE);
+    assert_eq!(
+        dl_ct_header.to_str().expect("download content-type"),
+        "application/epub+zip"
+    );
+    let dl_disp_header = dl_resp.header(CONTENT_DISPOSITION);
+    let dl_disp = dl_disp_header
+        .to_str()
+        .expect("download content-disposition");
+    assert!(
+        dl_disp.contains("attachment;")
+            && dl_disp.contains("filename=\"___.epub\"")
+            && dl_disp.contains("filename*=UTF-8''%E5%B0%8F%E5%B8%82%E6%B0%91.epub"),
+        "unexpected Content-Disposition for Unicode filename: {dl_disp}"
+    );
+    assert_eq!(dl_resp.as_bytes().as_ref(), epub_bytes.as_slice());
+
+    // Verify novels.source_language populated
+    let novel_row = novels::Entity::find_by_id(&novel_id)
+        .one(harness.db())
+        .await
+        .expect("query novel")
+        .expect("novel exists");
+    assert_eq!(novel_row.source_language.as_deref(), Some("Japanese"));
+
+    // Verify chapters persisted with exact chapter_kind, non-empty valid source_doc_json, and skipped vs no_translate
+    let ch_rows = chapters::Entity::find()
+        .filter(chapters::Column::NovelId.eq(&novel_id))
+        .order_by_asc(chapters::Column::ChapterIdx)
+        .all(harness.db())
+        .await
+        .expect("query chapters");
+    assert_eq!(ch_rows.len(), 3, "expected kuchie + ch1 + colophon");
+
+    assert_eq!(ch_rows[0].chapter_kind, chapter_kind::ILLUSTRATION);
+    assert_eq!(ch_rows[0].translation_status, chapter_status::SKIPPED);
+    assert_eq!(ch_rows[1].chapter_kind, chapter_kind::STORY);
+    assert_eq!(ch_rows[1].translation_status, chapter_status::NO_TRANSLATE);
+    assert_eq!(ch_rows[2].chapter_kind, chapter_kind::META);
+    assert_eq!(ch_rows[2].translation_status, chapter_status::SKIPPED);
+
+    for ch in &ch_rows {
+        assert!(!ch.source_doc_json.trim().is_empty());
+        assert_eq!(ch.translated_title, None);
+        assert_eq!(ch.translation_doc_json, "");
+        let doc: ChapterDocument =
+            serde_json::from_str(&ch.source_doc_json).expect("valid source_doc_json");
+        doc.validate_invariants().expect("doc invariants valid");
+        assert_eq!(doc.kind.as_str(), ch.chapter_kind);
+    }
+
+    // Verify chapter_sections count == 0 (upload decoupled from bootstrap_qa)
+    let sec_count = chapter_sections::Entity::find()
+        .filter(chapter_sections::Column::NovelId.eq(&novel_id))
+        .count(harness.db())
+        .await
+        .expect("count chapter_sections");
+    assert_eq!(sec_count, 0, "upload must not eagerly create chapter_sections");
+
+    // 2. Verify extracted asset serving (PNG)
+    let asset_resp = harness
+        .server()
+        .get(&format!("/api/v1/novels/{novel_id}/assets/asset_0001.png"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    asset_resp.assert_status_ok();
+    assert_eq!(
+        asset_resp
+            .header(CONTENT_TYPE)
+            .to_str()
+            .expect("content-type header"),
+        "image/png"
+    );
+    let cache_ctrl_header = asset_resp.header(CACHE_CONTROL);
+    let cache_ctrl = cache_ctrl_header
+        .to_str()
+        .expect("cache-control header");
+    assert!(
+        cache_ctrl.contains("private") && cache_ctrl.contains("immutable"),
+        "unexpected Cache-Control: {cache_ctrl}"
+    );
+    assert_eq!(
+        asset_resp
+            .header("x-content-type-options")
+            .to_str()
+            .expect("nosniff header"),
+        "nosniff"
+    );
+    assert_eq!(asset_resp.as_bytes().as_ref(), kuchie_png.as_slice());
+
+    // Verify SVG asset receives Content-Security-Policy: sandbox
+    let svg_resp = harness
+        .server()
+        .get(&format!("/api/v1/novels/{novel_id}/assets/asset_0002.svg"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    svg_resp.assert_status_ok();
+    assert_eq!(
+        svg_resp
+            .header(CONTENT_TYPE)
+            .to_str()
+            .expect("svg content-type"),
+        "image/svg+xml"
+    );
+    assert_eq!(
+        svg_resp
+            .header("content-security-policy")
+            .to_str()
+            .expect("csp sandbox header"),
+        "sandbox"
+    );
+    assert_eq!(svg_resp.as_bytes().as_ref(), ornament_svg.as_slice());
+
+    // Verify ownership, auth guard & invalid asset paths rejected
+    let unauth_resp = harness
+        .server()
+        .get(&format!("/api/v1/novels/{novel_id}/assets/asset_0001.png"))
+        .await;
+    unauth_resp.assert_status_unauthorized();
+
+    let other_resp = harness
+        .server()
+        .get(&format!("/api/v1/novels/{novel_id}/assets/asset_0001.png"))
+        .add_header(COOKIE, other_cookie.as_str())
+        .await;
+    assert_eq!(other_resp.status_code(), 404);
+
+    let missing_resp = harness
+        .server()
+        .get(&format!("/api/v1/novels/{novel_id}/assets/asset_9999.png"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    assert_eq!(missing_resp.status_code(), 404);
+
+    // Single-segment invalid asset names must specifically return 400 Bad Request
+    for bad_single_seg in [
+        format!("/api/v1/novels/{novel_id}/assets/..%2Fsecret"),
+        format!("/api/v1/novels/{novel_id}/assets/.hidden"),
+        format!("/api/v1/novels/{novel_id}/assets/bad%5Cname.png"),
+    ] {
+        let bad_resp = harness
+            .server()
+            .get(&bad_single_seg)
+            .add_header(COOKIE, owner_cookie.as_str())
+            .await;
+        assert_eq!(
+            bad_resp.status_code().as_u16(),
+            400,
+            "single-segment bad asset path {bad_single_seg} must return 400"
+        );
+    }
+
+    // Multi-segment asset path doesn't match route and must return 404
+    let multi_seg_resp = harness
+        .server()
+        .get(&format!("/api/v1/novels/{novel_id}/assets/bad/name"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    assert_eq!(multi_seg_resp.status_code().as_u16(), 404);
+
+    // 3. Task creation uses configured active_pipeline; task detail prefers progress_total/done and falls back to chapter_sections
+    let start_resp = harness
+        .server()
+        .post("/api/v1/tasks")
+        .add_header(COOKIE, owner_cookie.as_str())
+        .json(&serde_json::json!({ "novel_id": novel_id }))
+        .await;
+    start_resp.assert_status_ok();
+    let start_json: Value = start_resp.json();
+    let job_id = start_json["data"]["job_id"]
+        .as_str()
+        .expect("job_id in start response")
+        .to_string();
+
+    // Seed 2 chapter_sections (1 translated, 1 untranslated) to verify fallback when progress_total == 0
+    let now = chrono::Utc::now().timestamp();
+    for (s_idx, st) in [
+        (0i64, chapter_section_status::TRANSLATED),
+        (1i64, chapter_section_status::NO_TRANSLATE),
+    ] {
+        chapter_sections::ActiveModel {
+            id: Set(common::utils::uuid::new_section_id()),
+            chapter_id: Set(ch_rows[1].id.clone()),
+            novel_id: Set(novel_id.clone()),
+            section_idx: Set(s_idx),
+            source_text_scalar_start: Set(0),
+            source_text_scalar_end: Set(5),
+            source_text: Set("hello".into()),
+            source_text_scalar_count: Set(5),
+            status: Set("active".into()),
+            translation_text: Set(String::new()),
+            translation_status: Set(st.into()),
+            created_at: Set(now),
+        }
+        .insert(harness.db())
+        .await
+        .expect("insert test section");
+    }
+
+    // progress_total == 0 -> falls back to chapter_sections (total=2, translated=1)
+    let detail_fallback = harness
+        .server()
+        .get(&format!("/api/v1/tasks/{job_id}"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    detail_fallback.assert_status_ok();
+    let df_json: Value = detail_fallback.json();
+    assert_eq!(df_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(df_json["data"]["progress"]["unit"], "block");
+    assert_eq!(df_json["data"]["progress"]["sections"]["total"], 2);
+    assert_eq!(df_json["data"]["progress"]["sections"]["translated"], 1);
+
+    // Update job progress_total > 0 -> detail prefers progress_total/progress_done over chapter_sections
+    let job_model = translation_jobs::Entity::find_by_id(&job_id)
+        .one(harness.db())
+        .await
+        .expect("query job")
+        .expect("job exists");
+    let mut job_active: translation_jobs::ActiveModel = job_model.into();
+    job_active.progress_total = Set(10);
+    job_active.progress_done = Set(7);
+    job_active.progress_unit = Set("chapter".into());
+    job_active
+        .update(harness.db())
+        .await
+        .expect("update job progress");
+
+    let detail_direct = harness
+        .server()
+        .get(&format!("/api/v1/tasks/{job_id}"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    detail_direct.assert_status_ok();
+    let dd_json: Value = detail_direct.json();
+    assert_eq!(dd_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(dd_json["data"]["progress"]["unit"], "chapter");
+    assert_eq!(dd_json["data"]["progress"]["sections"]["total"], 10);
+    assert_eq!(dd_json["data"]["progress"]["sections"]["translated"], 7);
+
+    // 4. Seed pipeline_states and verify DELETE /api/v1/novels/{id} removes pipeline_states and assets dir
+    PipelineStateStore::put_json(
+        harness.db(),
+        &novel_id,
+        "custom_pipe_v2",
+        "novel",
+        &novel_id,
+        "glossary_draft",
+        &serde_json::json!({ "ok": true }),
+    )
+    .await
+    .expect("put pipeline_state");
+
+    let assets_dir =
+        common::storage::novel_assets_dir(&harness.upload_dir.to_string_lossy(), &novel_id);
+    assert!(assets_dir.is_dir(), "assets dir should exist before delete");
+
+    let del_resp = harness
+        .server()
+        .delete(&format!("/api/v1/novels/{novel_id}"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    del_resp.assert_status_ok();
+
+    let remaining_state: Option<Value> = PipelineStateStore::get_json(
+        harness.db(),
+        &novel_id,
+        "custom_pipe_v2",
+        "novel",
+        &novel_id,
+        "glossary_draft",
+    )
+    .await
+    .expect("query pipeline_state after delete");
+    assert_eq!(
+        remaining_state, None,
+        "delete_novel must remove pipeline_states rows"
+    );
+    assert!(
+        !assets_dir.exists(),
+        "delete_novel must remove <upload_dir>/assets/<novel_id> from disk"
+    );
 }

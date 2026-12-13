@@ -2,7 +2,9 @@ use reqwest::Client;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::time::Duration;
+use uuid::Uuid;
 
 use super::{AbnormalFinishReason, ProviderExecConfig, ResponseFormatSpec, LlmProviderError, Usage};
 use crate::llm_client::{LlmClientRequestConfig, LlmMessage};
@@ -58,6 +60,11 @@ struct StreamChoice {
 struct StreamDelta {
     #[serde(default)]
     content: Option<String>,
+    /// 思考模型（GLM-5.x / DeepSeek-R / Doubao Thinking 等）的思维链增量，仅用于观测计数，不拼入正文
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -107,26 +114,120 @@ struct ChatRequestBody<'a> {
 
 impl<'a> Serialize for ChatRequestBody<'a> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let extra_obj = self.extra_params.as_object();
+        let has_extra_stream_options = extra_obj.is_some_and(|o| o.contains_key("stream_options"));
+
         let mut map = s.serialize_map(None)?;
         map.serialize_entry("model", self.model)?;
         map.serialize_entry("messages", &self.messages)?;
         if self.stream {
             // 在自定义请求中添加流式
             map.serialize_entry("stream", &true)?;
-            // 请求在末尾 chunk 回传 usage，便于 token 统计与限流
-            map.serialize_entry("stream_options", &json!({ "include_usage": true }))?;
+            // 请求在末尾 chunk 回传 usage，便于 token 统计与限流；
+            // 若 extra_params 显式覆盖了 stream_options，则以 extra_params 为准且不重复写入
+            if !has_extra_stream_options {
+                map.serialize_entry("stream_options", &json!({ "include_usage": true }))?;
+            }
         }
         if let Some(rf) = self.response_format {
             map.serialize_entry("response_format", rf)?;
         }
-        // extra_params 字段级 merge（后于 response_format 写入，agent overlay 可覆盖）
-        if let Some(obj) = self.extra_params.as_object() {
+        // extra_params 字段级 merge：跳过顶层受控字段，避免序列化出重复 JSON 键
+        if let Some(obj) = extra_obj {
             for (k, v) in obj {
+                if matches!(k.as_str(), "model" | "messages" | "stream" | "response_format") {
+                    continue;
+                }
+                if k == "stream_options" && v.is_null() {
+                    continue;
+                }
                 map.serialize_entry(k, v)?;
             }
         }
         map.end()
     }
+}
+
+/// 展开配置模板中的内置占位符：`{{session_id}}`、`{{request_id}}`、`{{model}}`、`{{api_key}}`。
+fn render_header_template(
+    template: &str,
+    session_id: &str,
+    request_id: &str,
+    model: &str,
+    api_key: &str,
+) -> String {
+    if !template.contains("{{") {
+        return template.to_string();
+    }
+    template
+        .replace("{{session_id}}", session_id)
+        .replace("{{request_id}}", request_id)
+        .replace("{{model}}", model)
+        .replace("{{api_key}}", api_key)
+}
+
+/// 根据 `base_url` 与可选 `chat_path`（默认 `"/chat/completions"`，支持 `{{model}}`）拼装完整接口 URL。
+fn build_endpoint_url(base_url: &str, chat_path: &str, model: &str) -> String {
+    let rendered_path = if chat_path.contains("{{model}}") {
+        chat_path.replace("{{model}}", model)
+    } else {
+        chat_path.to_string()
+    };
+    let trimmed_path = rendered_path.trim();
+    if trimmed_path.starts_with("http://") || trimmed_path.starts_with("https://") {
+        return trimmed_path.to_string();
+    }
+    let base = base_url.trim_end_matches('/');
+    if trimmed_path.is_empty() {
+        return base.to_string();
+    }
+    if trimmed_path.starts_with('?') {
+        return format!("{base}{trimmed_path}");
+    }
+    format!("{base}/{}", trimmed_path.trim_start_matches('/'))
+}
+
+/// 构造单次请求的全部 HTTP 请求头（自定义模板展开 + 默认 `Authorization`/`Content-Type` 兜底）。
+///
+/// 规则：
+/// - 配置的头支持 `{{session_id}}` / `{{request_id}}` / `{{model}}` / `{{api_key}}`；
+/// - 展开后为空字符串 `""` 时省略该头（可用于显式关闭默认 `Authorization`，或模型级取消继承）；
+/// - 未显式配置 `Authorization`（大小写不敏感）且 `api_key` 非空时，自动补 `Authorization: Bearer <api_key>`；
+/// - 未显式配置 `Content-Type`（大小写不敏感）时，自动补 `Content-Type: application/json`。
+fn build_request_headers(
+    configured: &HashMap<String, String>,
+    session_id: &str,
+    request_id: &str,
+    model: &str,
+    api_key: &str,
+) -> Vec<(String, String)> {
+    let mut keys: Vec<&String> = configured.keys().collect();
+    keys.sort();
+
+    let mut out = Vec::with_capacity(keys.len() + 2);
+    let mut has_authorization = false;
+    let mut has_content_type = false;
+
+    for key in keys {
+        if key.eq_ignore_ascii_case("authorization") {
+            has_authorization = true;
+        }
+        if key.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        let rendered = render_header_template(&configured[key], session_id, request_id, model, api_key);
+        if !rendered.is_empty() {
+            out.push((key.clone(), rendered));
+        }
+    }
+
+    if !has_authorization && !api_key.is_empty() {
+        out.push(("Authorization".to_string(), format!("Bearer {api_key}")));
+    }
+    if !has_content_type {
+        out.push(("Content-Type".to_string(), "application/json".to_string()));
+    }
+    out
 }
 
 impl OpenAIChatProvider {
@@ -153,7 +254,19 @@ impl OpenAIChatProvider {
         history: &Vec<LlmMessage>,
         cfg: &ProviderExecConfig<'_>,
     ) -> Result<String, LlmProviderError> {
-        let url = format!("{}/chat/completions", self.req_config.base_url.trim_end_matches('/'));
+        let url = build_endpoint_url(
+            &self.req_config.base_url,
+            &self.req_config.chat_path,
+            &self.req_config.model_id,
+        );
+        let request_id = Uuid::now_v7().to_string();
+        let headers = build_request_headers(
+            &self.req_config.headers,
+            &self.req_config.session_id,
+            &request_id,
+            &self.req_config.model_id,
+            &self.req_config.api_key,
+        );
 
         let req_body_str = {
             // response_format 预构造为 Value（schema clone 一次；序列化时借用，不重复 clone）
@@ -198,11 +311,12 @@ impl OpenAIChatProvider {
             "LLM chat request sending"
         );
 
-        let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", &self.req_config.api_key))
-            .header("Content-Type", "application/json")
+        let mut req_builder = self.client.post(&url);
+        for (name, value) in &headers {
+            req_builder = req_builder.header(name, value);
+        }
+
+        let resp = req_builder
             .body(req_body_str)
             .send()
             .await
@@ -293,6 +407,7 @@ impl OpenAIChatProvider {
         // 这是流式规避中转代理 524 超时的核心证据。
         let mut raw_chunk_count = 0u64;        // 收到的 HTTP chunk 数
         let mut content_chunk_count = 0u64;    // 含非空 delta.content 的 SSE 事件数
+        let mut reasoning_chars = 0usize;      // 思考模型 reasoning_content / reasoning 累积字符数（仅观测）
         let mut first_token_ms: Option<u64> = None; // 首个有内容的 chunk 距发送的耗时（TTFB）
 
         tracing::debug!(model = %self.req_config.model_id, "LLM chat response streaming started");
@@ -333,6 +448,12 @@ impl OpenAIChatProvider {
                                 }
                                 text.push_str(content);
                             }
+                            if let Some(rc) = choice.delta.reasoning_content.as_deref() {
+                                reasoning_chars += rc.chars().count();
+                            }
+                            if let Some(r) = choice.delta.reasoning.as_deref() {
+                                reasoning_chars += r.chars().count();
+                            }
                             if let Some(fr) = choice.finish_reason.as_deref() {
                                 finish = Some(fr.to_string());
                             }
@@ -362,10 +483,19 @@ impl OpenAIChatProvider {
             raw_chunk_count = raw_chunk_count,
             content_chunk_count = content_chunk_count,
             final_chars = text.chars().count(),
+            reasoning_chars = reasoning_chars,
             finish_reason = finish.as_deref().unwrap_or("none"),
             done_sentinel = done_received,
             "LLM stream completed"
         );
+        if text.is_empty() && finish.as_deref() == Some("length") && reasoning_chars > 0 {
+            tracing::warn!(
+                model = %self.req_config.model_id,
+                reasoning_chars = reasoning_chars,
+                duration_ms = duration_ms,
+                "LLM stream exhausted max_tokens during reasoning before emitting any visible content"
+            );
+        }
         if !done_received {
             tracing::warn!(
                 model = %self.req_config.model_id,
@@ -488,5 +618,99 @@ mod tests {
             "LF 与 CRLF 应被统一切分，无残留 `\\r`"
         );
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn build_request_headers_renders_templates_and_defaults() {
+        let mut cfg = HashMap::new();
+        cfg.insert("User-Agent".into(), "elab-rs/0.1".into());
+        cfg.insert("x-opencode-session".into(), "{{session_id}}".into());
+        cfg.insert("X-Request-Id".into(), "req-{{request_id}}".into());
+        cfg.insert("X-Model".into(), "{{model}}".into());
+
+        let headers = build_request_headers(&cfg, "sess-1", "req-2", "glm-5.3", "sk-secret");
+        let map: HashMap<String, String> = headers.into_iter().collect();
+
+        assert_eq!(map.get("User-Agent").map(String::as_str), Some("elab-rs/0.1"));
+        assert_eq!(map.get("x-opencode-session").map(String::as_str), Some("sess-1"));
+        assert_eq!(map.get("X-Request-Id").map(String::as_str), Some("req-req-2"));
+        assert_eq!(map.get("X-Model").map(String::as_str), Some("glm-5.3"));
+        assert_eq!(map.get("Authorization").map(String::as_str), Some("Bearer sk-secret"));
+        assert_eq!(map.get("Content-Type").map(String::as_str), Some("application/json"));
+    }
+
+    #[test]
+    fn build_request_headers_allows_overriding_or_suppressing_authorization() {
+        // Azure 风格：关闭默认 Authorization，改用 api-key
+        let mut azure = HashMap::new();
+        azure.insert("authorization".into(), "".into());
+        azure.insert("api-key".into(), "{{api_key}}".into());
+        let headers = build_request_headers(&azure, "s", "r", "gpt-4o", "az-key");
+        assert!(
+            !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "Authorization 设为 empty 时应被省略"
+        );
+        assert!(headers.iter().any(|(k, v)| k == "api-key" && v == "az-key"));
+
+        // 自定义 Authorization 方案
+        let mut custom = HashMap::new();
+        custom.insert("Authorization".into(), "CustomToken {{api_key}}".into());
+        let headers2 = build_request_headers(&custom, "s", "r", "m", "tok-1");
+        let auth_entries: Vec<&String> = headers2
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(auth_entries, vec!["CustomToken tok-1"]);
+    }
+
+    #[test]
+    fn build_endpoint_url_handles_default_and_azure_paths() {
+        assert_eq!(
+            build_endpoint_url("https://api.deepseek.com/v1/", "/chat/completions", "deepseek-chat"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_endpoint_url(
+                "https://my.openai.azure.com",
+                "/openai/deployments/{{model}}/chat/completions?api-version=2024-10-21",
+                "gpt-4o"
+            ),
+            "https://my.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21"
+        );
+    }
+
+    #[test]
+    fn chat_request_body_deduplicates_reserved_keys_from_extra_params() {
+        let history = vec![LlmMessage::user("hi")];
+        let extra = json!({
+            "temperature": 0.5,
+            "stream": true,
+            "model": "should-be-ignored",
+            "max_tokens": 1024
+        });
+        let body = ChatRequestBody {
+            model: "deepseek-chat",
+            messages: MessagesRef { system: "sys", history: &history },
+            response_format: None,
+            extra_params: &extra,
+            stream: true,
+        };
+        let serialized = serde_json::to_string(&body).expect("serialize body");
+        assert_eq!(
+            serialized.matches("\"stream\":").count(),
+            1,
+            "stream 不应重复出现：{serialized}"
+        );
+        assert_eq!(
+            serialized.matches("\"model\":").count(),
+            1,
+            "model 不应重复出现：{serialized}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed["model"], "deepseek-chat");
+        assert_eq!(parsed["temperature"], 0.5);
+        assert_eq!(parsed["max_tokens"], 1024);
+        assert_eq!(parsed["stream_options"]["include_usage"], true);
     }
 }

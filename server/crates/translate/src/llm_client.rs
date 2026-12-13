@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::providers::{
     AbnormalFinishReason, LlmProvider, LlmProviderError, ProviderExecConfig, ResponseFormatSpec,
@@ -60,7 +63,13 @@ impl LlmMessage {
 pub struct LlmClientRequestConfig {
     pub req_type: ProviderKind,
     pub api_key: String,
-    pub base_url: String, 
+    pub base_url: String,
+    /// Chat Completions 接口相对路径（默认 `"/chat/completions"`，支持 `{{model}}` 占位符）
+    pub chat_path: String,
+    /// 合并后的自定义 HTTP 请求头模板（model 级已大小写不敏感覆盖 provider 级）
+    pub headers: HashMap<String, String>,
+    /// 当前客户端实例生命周期内稳定的会话 ID（供 `{{session_id}}` 模板展开）
+    pub session_id: String,
     pub model_id: String,
     pub timeout_secs: u64,
     /// 是否启用流式（SSE）响应，规避代理层 524 超时。
@@ -68,19 +77,43 @@ pub struct LlmClientRequestConfig {
     pub extra_param: Option<serde_json::Value>,
 }
 
+/// 合并 provider 级与 model 级自定义 HTTP 请求头模板（键名大小写不敏感，后写入覆盖先写入）。
+fn merge_headers(
+    base: &HashMap<String, String>,
+    overlay: Option<&HashMap<String, String>>,
+) -> HashMap<String, String> {
+    let mut merged: HashMap<String, String> = HashMap::new();
+    for (k, v) in base {
+        merged.retain(|ek, _| !ek.eq_ignore_ascii_case(k));
+        merged.insert(k.clone(), v.clone());
+    }
+    if let Some(ov) = overlay {
+        for (k, v) in ov {
+            merged.retain(|ek, _| !ek.eq_ignore_ascii_case(k));
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
 impl LlmClientRequestConfig {
     pub fn with_provider_config(model_id: &str, provider_config: impl AsRef<LlmProviderConfig>) -> Self {
+        let pcfg = provider_config.as_ref();
+        let model_config = pcfg.models.get(model_id);
+        let headers = merge_headers(&pcfg.headers, model_config.map(|m| &m.headers));
+
         let mut instance = LlmClientRequestConfig {
-            req_type: provider_config.as_ref().kind,
-            api_key: provider_config.as_ref().api_key.clone(),
-            base_url: provider_config.as_ref().base_url.clone(),
+            req_type: pcfg.kind,
+            api_key: pcfg.api_key.clone(),
+            base_url: pcfg.base_url.clone(),
+            chat_path: pcfg.chat_path.clone(),
+            headers,
+            session_id: Uuid::now_v7().to_string(),
             model_id: model_id.to_string(),
-            timeout_secs: provider_config.as_ref().timeout_seconds,
-            stream: provider_config.as_ref().stream,
+            timeout_secs: pcfg.timeout_seconds,
+            stream: pcfg.stream,
             extra_param: None,
         };
-
-        let model_config = provider_config.as_ref().models.get(model_id);
 
         if let Some(config) = model_config {
             instance.extra_param = Some(config.extra_params.clone());
@@ -249,8 +282,17 @@ impl LlmClient {
                     // Phase 1 不修改 history（strict 一次性请求，不 push 续写消息），直接返回
                     return Ok(text);
                 }
-                // strict 截断 = 残缺 JSON，丢弃残片，进 Phase 2（绝不在 strict 内续写）
-                Err(LlmProviderError::AbnormalFinish(AbnormalFinishReason::Length(_))) => {
+                // strict 截断 = 残缺 JSON，丢弃残片，进 Phase 2（绝不在 strict 内续写）；
+                // 但若可见正文为 0 字（通常是思考模型 reasoning token 耗尽 max_tokens），直接快速失败避免空转。
+                Err(LlmProviderError::AbnormalFinish(AbnormalFinishReason::Length(part))) => {
+                    if part.is_empty() {
+                        tracing::warn!(
+                            "strict json_schema truncated with 0 visible chars (likely reasoning tokens exhausted max_tokens); aborting — increase max_tokens or lower reasoning_effort"
+                        );
+                        return Err(LlmProviderError::AbnormalFinish(
+                            AbnormalFinishReason::Length(part),
+                        ));
+                    }
                     tracing::warn!(
                         "strict json_schema response truncated, falling back to continuation mode"
                     );
@@ -291,6 +333,18 @@ impl LlmClient {
                 }
                 // 截断 → 续写（push 到 history，不 clone；独立于重试计数）
                 Err(LlmProviderError::AbnormalFinish(AbnormalFinishReason::Length(part))) => {
+                    // 0 推进保护：若本轮未产出任何可见字符就触发 length（常见于思考模型 reasoning_content 吃光 max_tokens），
+                    // 继续续写只会无限空转烧 token，立即中止并给出明确提示。
+                    if part.is_empty() {
+                        tracing::warn!(
+                            accumulated_chars = accumulated.chars().count(),
+                            continuation_rounds,
+                            "LLM response truncated with 0 visible chars (likely reasoning tokens exhausted max_tokens); aborting continuation — increase max_tokens or lower reasoning_effort"
+                        );
+                        return Err(LlmProviderError::AbnormalFinish(
+                            AbnormalFinishReason::Length(accumulated),
+                        ));
+                    }
                     accumulated.push_str(&part);
                     continuation_rounds += 1;
                     // 轮次上限（优先检查，快速失败防无限续写）
@@ -335,5 +389,70 @@ impl LlmClient {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::config::{LlmModelConfig, ResponseFormatTier};
+
+    #[test]
+    fn merge_headers_overrides_case_insensitively() {
+        let mut base = HashMap::new();
+        base.insert("User-Agent".into(), "base/0.1".into());
+        base.insert("X-Keep".into(), "yes".into());
+
+        let mut overlay = HashMap::new();
+        overlay.insert("user-agent".into(), "model/0.2".into());
+        overlay.insert("X-Extra".into(), "added".into());
+
+        let merged = merge_headers(&base, Some(&overlay));
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged.get("user-agent").map(String::as_str), Some("model/0.2"));
+        assert!(!merged.contains_key("User-Agent"));
+        assert_eq!(merged.get("X-Keep").map(String::as_str), Some("yes"));
+        assert_eq!(merged.get("X-Extra").map(String::as_str), Some("added"));
+    }
+
+    #[test]
+    fn request_config_assigns_unique_session_id_per_client() {
+        let mut models = HashMap::new();
+        models.insert(
+            "m1".into(),
+            LlmModelConfig {
+                extra_params: serde_json::json!({}),
+                headers: HashMap::from([("X-Model".into(), "override".into())]),
+                bootstrap_segment_size: None,
+                translation_segment_size: None,
+                response_format: ResponseFormatTier::None,
+            },
+        );
+        let pcfg = LlmProviderConfig {
+            kind: ProviderKind::OpenaiChat,
+            api_key: "k".into(),
+            base_url: "https://example.com/v1".into(),
+            chat_path: "/chat/completions".into(),
+            headers: HashMap::from([("x-opencode-session".into(), "{{session_id}}".into())]),
+            timeout_seconds: 30,
+            stream: true,
+            default_model: "m1".into(),
+            default_temperature: 0.0,
+            models,
+            bootstrap_segment_size: 20_000,
+            translation_segment_size: 8_000,
+            rate_limit_per_min: None,
+            max_concurrency: None,
+        };
+
+        let c1 = LlmClientRequestConfig::with_provider_config("m1", &pcfg);
+        let c2 = LlmClientRequestConfig::with_provider_config("m1", &pcfg);
+        assert!(!c1.session_id.is_empty());
+        assert_ne!(c1.session_id, c2.session_id);
+        assert_eq!(c1.headers.get("X-Model").map(String::as_str), Some("override"));
+        assert_eq!(
+            c1.headers.get("x-opencode-session").map(String::as_str),
+            Some("{{session_id}}")
+        );
     }
 }

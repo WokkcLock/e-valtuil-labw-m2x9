@@ -12,8 +12,9 @@ anyhow.workspace = true
 axum = { workspace = true, optional = true }
 chrono.workspace = true
 epub.workspace = true
-html2text.workspace = true
+quick-xml.workspace = true
 rand.workspace = true
+scraper.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true

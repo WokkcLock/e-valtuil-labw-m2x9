@@ -16,6 +16,10 @@ pub fn novel_routes() -> Router<AppState> {
         .route("/novels/{novel_id}", delete(handlers::delete_novel))
         .route("/novels/{novel_id}/download", get(handlers::download_novel))
         .route("/novels/{novel_id}/cover", get(handlers::get_cover))
+        .route(
+            "/novels/{novel_id}/assets/{asset_name}",
+            get(handlers::get_novel_asset),
+        )
         .route("/novels/{novel_id}/folder", patch(handlers::move_to_folder))
         .route("/folders", post(handlers::create_folder))
         .route("/folders", get(handlers::list_folders))

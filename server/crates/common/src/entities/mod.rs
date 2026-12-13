@@ -5,6 +5,7 @@ pub mod email_verification_codes;
 pub mod folders;
 pub mod glossary_entries;
 pub mod novels;
+pub mod pipeline_states;
 pub mod prelude;
 pub mod reading_progress;
 pub mod series;

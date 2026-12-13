@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::pipelines::bootstrap_qa::segment::group_by_scalar;
 use common::config::Config;
+use common::constants::chapter_kind;
 use common::constants::chapter_status;
 use common::constants::glossary_default_priority;
 use common::constants::glossary_origin;
@@ -58,6 +59,8 @@ impl BootStrapNode {
     ) -> Result<impl Iterator<Item = String>> {
         let all_ids: Vec<String> = OrmChapter::Entity::find()
             .filter(OrmChapter::Column::NovelId.eq(novel_id))
+            .filter(OrmChapter::Column::ChapterKind.eq(chapter_kind::STORY))
+            .filter(OrmChapter::Column::TranslationStatus.ne(chapter_status::SKIPPED))
             .select_only()
             .column(OrmChapter::Column::Id)
             .order_by_asc(OrmChapter::Column::ChapterIdx)
@@ -154,27 +157,25 @@ impl BootStrapNode {
         let bootstrap_segment_size = self.llm_client.bootstrap_segment_size;
         tracing::debug!(novel_id, bootstrap_segment_size, "bootstrap: start");
 
-        // 更新chapter状态 为 premuim_running
-
-        OrmChapter::Entity::update_many()
-            .col_expr(
-                OrmChapter::Column::TranslationStatus,
-                chapter_status::PREMIUM_TRANSLATE_RUNNING.into(),
-            )
-            .filter(OrmChapter::Column::NovelId.eq(novel_id))
-            .exec(&self.db)
-            .await?;
-
         // job 已由调用方确定，这里只反序列化 checkpoint
         let job_id = job.id.clone();
         let mut checkpoint = parse_checkpoint_json_str(&job.checkpoint_json)?;
 
-        // 幂等：bootstrap 已完成则直接跳过（避免重跑 LLM 分析）。
+        // 幂等：bootstrap 已完成则直接跳过（避免重跑 LLM 分析或覆盖章节状态）。
         // bootstrap_completed 由本函数末尾在 finish 前置 true 并 save；recover 不重置 checkpoint。
         if checkpoint.bootstrap_completed {
             tracing::debug!(novel_id, "bootstrap already completed, skip");
             return Ok(());
         }
+
+        // 取消前不修改任何章节状态（保证 pre-cancelled token 零 DB 写入）
+        if cancel.is_cancelled() {
+            tracing::info!(novel_id, "bootstrap cancelled before start, exit");
+            return Ok(());
+        }
+
+        // 仅将待翻译的 story 章节标为 premium_translate_running（不触碰 illustration/meta/skipped/已翻译/qa_failed 章）
+        mark_story_chapters_bootstrap_running(&self.db, novel_id).await?;
 
         let mut agent = BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
 
@@ -184,6 +185,10 @@ impl BootStrapNode {
             total_chapters = chapter_ids.len(),
             "bootstrap: sampled chapter IDs"
         );
+        if cancel.is_cancelled() {
+            tracing::info!(novel_id, "bootstrap cancelled before sampling loop, exit");
+            return Ok(());
+        }
         let mut skip_to = checkpoint.current_chapter_id.clone();
 
         for (chapter_idx, chapter_id) in chapter_ids.into_iter().enumerate() {
@@ -291,6 +296,10 @@ impl BootStrapNode {
             updated_at: Set(now),
             job_kind: Set("premium".to_string()),
             checkpoint_json: Set(String::new()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            progress_total: Set(0),
+            progress_done: Set(0),
+            progress_unit: Set("block".into()),
         };
         let inserted = new_job.insert(&self.db).await?;
         tracing::info!(novel_id, job_id, "bootstrap: created new job for fresh run");
@@ -330,6 +339,29 @@ impl BootStrapNode {
             .await?;
         Ok(())
     }
+}
+
+/// 将指定 novel 下待翻译的 `story` 章节状态更新为 `premium_translate_running`，
+/// 不触碰 `illustration` / `meta` 等非 story 章节，以及 `skipped` / `translated` / `qa_failed` 章节。
+pub(crate) async fn mark_story_chapters_bootstrap_running(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> Result<()> {
+    OrmChapter::Entity::update_many()
+        .col_expr(
+            OrmChapter::Column::TranslationStatus,
+            chapter_status::PREMIUM_TRANSLATE_RUNNING.into(),
+        )
+        .filter(OrmChapter::Column::NovelId.eq(novel_id))
+        .filter(OrmChapter::Column::ChapterKind.eq(chapter_kind::STORY))
+        .filter(OrmChapter::Column::TranslationStatus.is_not_in([
+            chapter_status::SKIPPED,
+            chapter_status::TRANSLATED,
+            chapter_status::QA_FAILED,
+        ]))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// 从 translation_jobs.checkpoint_json 反序列化 CheckpointState
@@ -541,6 +573,10 @@ mod tests {
             updated_at: Set(now),
             job_kind: Set("premium".into()),
             checkpoint_json: Set(String::new()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            progress_total: Set(0),
+            progress_done: Set(0),
+            progress_unit: Set("block".into()),
         };
         am.insert(db).await.expect("insert job");
     }
@@ -779,5 +815,193 @@ mod tests {
             .filter(OrmGlossaryEntry::Column::TermType.eq("person"))
             .one(&db).await.unwrap().unwrap();
         assert!(char_entry.prompt_hint.unwrap().contains("语气: 语气活泼带撒娇"));
+    }
+
+    #[tokio::test]
+    async fn do_bootstrap_leaves_illustration_and_meta_chapters_skipped_and_excludes_from_sampling() {
+        use super::{BootStrapNode, mark_story_chapters_bootstrap_running};
+        use crate::pipelines::bootstrap_qa::test_support::dummy_llm_and_config;
+        use common::constants::{chapter_kind, chapter_status};
+        use common::entities::chapters as OrmChapter;
+        use tokio_util::sync::CancellationToken;
+
+        let db = setup_test_db().await;
+        let novel_id = "n_boot_skip";
+        let job_id = "j_boot_skip";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+
+        let cases = [
+            ("ch_illus", 0, chapter_kind::ILLUSTRATION, chapter_status::SKIPPED),
+            ("ch_meta", 1, chapter_kind::META, chapter_status::SKIPPED),
+            ("ch_illus_unmarked", 2, chapter_kind::ILLUSTRATION, chapter_status::NO_TRANSLATE),
+            ("ch_story_pending", 3, chapter_kind::STORY, chapter_status::NO_TRANSLATE),
+            ("ch_story_done", 4, chapter_kind::STORY, chapter_status::TRANSLATED),
+            ("ch_story_skipped", 5, chapter_kind::STORY, chapter_status::SKIPPED),
+            ("ch_story_qa_failed", 6, chapter_kind::STORY, chapter_status::QA_FAILED),
+        ];
+        for (cid, idx, kind, status) in cases {
+            OrmChapter::ActiveModel {
+                id: Set(cid.into()),
+                novel_id: Set(novel_id.into()),
+                chapter_idx: Set(idx),
+                title: Set(Some(cid.into())),
+                translated_title: Set(None),
+                chapter_kind: Set(kind.into()),
+                source_text: Set(String::new()),
+                normalized_text: Set(String::new()),
+                source_doc_json: Set(String::new()),
+                source_text_scalar_count: Set(0),
+                summary: Set(None),
+                translation_text: Set(String::new()),
+                translation_doc_json: Set(String::new()),
+                translation_status: Set(status.into()),
+            }
+            .insert(&db)
+            .await
+            .expect("insert chapter");
+        }
+
+        let (llm, cfg) = dummy_llm_and_config();
+        let node = BootStrapNode::new(db.clone(), llm, cfg);
+
+        // Sampling must only include story chapters that are not skipped
+        let sampled: Vec<String> = node
+            .sampled_chapter_ids(novel_id, 15)
+            .await
+            .expect("sampled_chapter_ids")
+            .collect();
+        assert_eq!(
+            sampled,
+            vec!["ch_story_pending", "ch_story_done", "ch_story_qa_failed"]
+        );
+
+        let status_of = |cid: &'static str| {
+            let db = db.clone();
+            async move {
+                OrmChapter::Entity::find_by_id(cid)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .translation_status
+            }
+        };
+
+        // Pre-cancelled do_bootstrap must make ZERO DB status mutations
+        let job = OrmTranslationJob::Entity::find_by_id(job_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        node.do_bootstrap(&job, novel_id, cancel)
+            .await
+            .expect("do_bootstrap with pre-cancelled token");
+        for (cid, _, _, initial_status) in cases {
+            assert_eq!(
+                status_of(cid).await,
+                initial_status,
+                "pre-cancelled do_bootstrap must not mutate {cid}"
+            );
+        }
+
+        // Direct test of mark_story_chapters_bootstrap_running:
+        // only unsettled story chapters transition to premium_translate_running
+        mark_story_chapters_bootstrap_running(&db, novel_id)
+            .await
+            .expect("mark_story_chapters_bootstrap_running");
+
+        assert_eq!(status_of("ch_illus").await, chapter_status::SKIPPED);
+        assert_eq!(status_of("ch_meta").await, chapter_status::SKIPPED);
+        assert_eq!(
+            status_of("ch_illus_unmarked").await,
+            chapter_status::NO_TRANSLATE
+        );
+        assert_eq!(status_of("ch_story_skipped").await, chapter_status::SKIPPED);
+        assert_eq!(status_of("ch_story_done").await, chapter_status::TRANSLATED);
+        assert_eq!(
+            status_of("ch_story_qa_failed").await,
+            chapter_status::QA_FAILED
+        );
+        assert_eq!(
+            status_of("ch_story_pending").await,
+            chapter_status::PREMIUM_TRANSLATE_RUNNING
+        );
+    }
+
+    #[tokio::test]
+    async fn do_bootstrap_on_illustration_only_novel_finishes_without_llm_and_keeps_skipped() {
+        use super::{BootStrapNode, parse_checkpoint_json_str};
+        use crate::pipelines::bootstrap_qa::test_support::dummy_llm_and_config;
+        use common::constants::{chapter_kind, chapter_status};
+        use common::entities::chapters as OrmChapter;
+        use tokio_util::sync::CancellationToken;
+
+        let db = setup_test_db().await;
+        let novel_id = "n_illus_only";
+        let job_id = "j_illus_only";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+
+        for (cid, idx, kind) in [
+            ("ch_i0", 0, chapter_kind::ILLUSTRATION),
+            ("ch_m1", 1, chapter_kind::META),
+        ] {
+            OrmChapter::ActiveModel {
+                id: Set(cid.into()),
+                novel_id: Set(novel_id.into()),
+                chapter_idx: Set(idx),
+                title: Set(Some(cid.into())),
+                translated_title: Set(None),
+                chapter_kind: Set(kind.into()),
+                source_text: Set(String::new()),
+                normalized_text: Set(String::new()),
+                source_doc_json: Set(String::new()),
+                source_text_scalar_count: Set(0),
+                summary: Set(None),
+                translation_text: Set(String::new()),
+                translation_doc_json: Set(String::new()),
+                translation_status: Set(chapter_status::SKIPPED.into()),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        let (llm, cfg) = dummy_llm_and_config();
+        let node = BootStrapNode::new(db.clone(), llm, cfg);
+        let job = OrmTranslationJob::Entity::find_by_id(job_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        node.do_bootstrap(&job, novel_id, CancellationToken::new())
+            .await
+            .expect("illustration-only bootstrap should succeed without LLM calls");
+
+        for cid in ["ch_i0", "ch_m1"] {
+            let ch = OrmChapter::Entity::find_by_id(cid)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ch.translation_status, chapter_status::SKIPPED);
+        }
+
+        let updated_job = OrmTranslationJob::Entity::find_by_id(job_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_job.status, premium_job_status::TRANSLATING);
+        let ck = parse_checkpoint_json_str(&updated_job.checkpoint_json)
+            .expect("parse updated checkpoint");
+        assert!(
+            ck.bootstrap_completed,
+            "illustration-only bootstrap should mark checkpoint.bootstrap_completed = true"
+        );
     }
 }

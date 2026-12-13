@@ -12,6 +12,10 @@ pub struct Model {
     pub updated_at: i64,
     pub job_kind: String,
     pub checkpoint_json: String,
+    pub pipeline_name: String,
+    pub progress_total: i64,
+    pub progress_done: i64,
+    pub progress_unit: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

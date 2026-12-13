@@ -43,6 +43,22 @@ pub fn ensure_user_dir(upload_dir: &str, user_id: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
+pub fn novel_assets_dir(upload_dir: &str, novel_id: &str) -> PathBuf {
+    Path::new(upload_dir).join("assets").join(novel_id)
+}
+
+pub fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +85,40 @@ mod tests {
     fn test_get_extension() {
         assert_eq!(get_extension("test.epub"), "epub");
         assert_eq!(get_extension("test.EPUB"), "epub");
+    }
+
+    #[test]
+    fn test_novel_assets_dir() {
+        assert_eq!(
+            novel_assets_dir("./data/uploads", "n_12345"),
+            PathBuf::from("./data/uploads/assets/n_12345")
+        );
+        assert_eq!(
+            novel_assets_dir("/var/lib/elab/uploads", "novel-abc"),
+            PathBuf::from("/var/lib/elab/uploads/assets/novel-abc")
+        );
+    }
+
+    #[test]
+    fn test_is_safe_asset_name() {
+        // Valid names
+        assert!(is_safe_asset_name("asset_0001.png"));
+        assert!(is_safe_asset_name("fig-01_a.JPG"));
+        assert!(is_safe_asset_name("a.b.c"));
+        assert!(is_safe_asset_name(&"a".repeat(128)));
+
+        // Invalid names: empty, >128, leading dot, double dot, slashes, non-ASCII, whitespace
+        assert!(!is_safe_asset_name(""));
+        assert!(!is_safe_asset_name(&"a".repeat(129)));
+        assert!(!is_safe_asset_name(".hidden"));
+        assert!(!is_safe_asset_name(".png"));
+        assert!(!is_safe_asset_name(".."));
+        assert!(!is_safe_asset_name("a..b.png"));
+        assert!(!is_safe_asset_name("../secret.png"));
+        assert!(!is_safe_asset_name("dir/asset_0001.png"));
+        assert!(!is_safe_asset_name("dir\\asset_0001.png"));
+        assert!(!is_safe_asset_name("插图.png"));
+        assert!(!is_safe_asset_name("asset 01.png"));
+        assert!(!is_safe_asset_name("asset%2F01.png"));
     }
 }

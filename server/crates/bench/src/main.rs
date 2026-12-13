@@ -5,18 +5,20 @@ mod judge;
 mod metrics;
 mod report;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use common::config::LlmConfig;
-use common::constants::{chapter_section_status, chapter_status};
+use common::constants::{chapter_kind, chapter_section_status, chapter_status};
 use common::db;
-use common::entities::{chapter_sections, chapters, glossary_entries, novels};
+use common::doc_ir::{ChapterDocument, ChapterKind, strip_micro_markup};
+use common::entities::{chapter_sections, chapters, glossary_entries, novels, pipeline_states};
 use common::parser;
-use common::splitter::{slice_by_scalar_range, split_by_sentences};
+use common::splitter::slice_by_scalar_range;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
@@ -24,6 +26,7 @@ use sea_orm::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+use translate::contract::ChapterTranslationOutput;
 use translate::llm_client::LlmClient;
 use translate::pipeline::{
     PipelineRunContext, PipelineRunOptions, build_pipeline, default_registry,
@@ -253,7 +256,7 @@ async fn run_profile(
             let resolved = resolve_path(root, raw_db);
             let abs = std::fs::canonicalize(&resolved)
                 .with_context(|| format!("from_db not found: {}", resolved.display()))?;
-            let conn = db::init_db(&format!("sqlite:{}?mode=ro", abs.display())).await?;
+            let conn = open_from_db_snapshot(&abs, &out_dir).await?;
             let novel = novels::Entity::find()
                 .order_by_desc(novels::Column::CreatedAt)
                 .one(&conn)
@@ -294,9 +297,7 @@ async fn run_profile(
             let (conn, novel_id) = if let Some(ref reuse_raw) = profile.reuse_db {
                 let reuse_src = resolve_path(root, reuse_raw);
                 let target_db = out_dir.join("bench.db");
-                std::fs::copy(&reuse_src, &target_db).with_context(|| {
-                    format!("failed to copy reuse_db: {}", reuse_src.display())
-                })?;
+                copy_sqlite_snapshot(&reuse_src, &target_db)?;
                 let conn = db::init_db(&format!("sqlite:{}?mode=rwc", target_db.display())).await?;
                 let novel = novels::Entity::find()
                     .order_by_desc(novels::Column::CreatedAt)
@@ -311,12 +312,7 @@ async fn run_profile(
                 if !src_path.exists() {
                     bail!("source EPUB missing: {}", src_path.display());
                 }
-                let novel_id = import_epub(
-                    &conn,
-                    &src_path,
-                    cfg.section_split_target_scalar_count as usize,
-                )
-                .await?;
+                let novel_id = import_epub(&conn, &src_path).await?;
                 (conn, novel_id)
             };
 
@@ -327,17 +323,7 @@ async fn run_profile(
             };
 
             if profile.reset_target_chapters && profile.mode == BenchMode::Live {
-                let all_ch = chapters::Entity::find()
-                    .filter(chapters::Column::NovelId.eq(&novel_id))
-                    .order_by_asc(chapters::Column::ChapterIdx)
-                    .all(&conn)
-                    .await?;
-                for ch in all_ch {
-                    let idx = ch.chapter_idx as usize;
-                    if selected.is_empty() || selected.contains(&idx) {
-                        reset_chapter_translations(&conn, &ch.id).await?;
-                    }
-                }
+                reset_selected_story_chapters(&conn, &novel_id, &selected).await?;
             }
 
             let target_chapters = if selected.is_empty() {
@@ -420,6 +406,29 @@ async fn run_profile(
     Ok((row, report_abs))
 }
 
+async fn reset_selected_story_chapters(
+    db: &DatabaseConnection,
+    novel_id: &str,
+    selected: &[usize],
+) -> Result<()> {
+    let all_ch = chapters::Entity::find()
+        .filter(chapters::Column::NovelId.eq(novel_id))
+        .order_by_asc(chapters::Column::ChapterIdx)
+        .all(db)
+        .await?;
+    for ch in all_ch {
+        if ch.chapter_kind != chapter_kind::STORY || ch.translation_status == chapter_status::SKIPPED
+        {
+            continue;
+        }
+        let idx = ch.chapter_idx as usize;
+        if selected.is_empty() || selected.contains(&idx) {
+            reset_chapter_translations(db, &ch.id).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn reset_chapter_translations(db: &DatabaseConnection, chapter_id: &str) -> Result<()> {
     chapter_sections::Entity::update_many()
         .col_expr(
@@ -440,10 +449,59 @@ async fn reset_chapter_translations(db: &DatabaseConnection, chapter_id: &str) -
             Expr::value(chapter_status::NO_TRANSLATE),
         )
         .col_expr(chapters::Column::TranslationText, Expr::value(String::new()))
+        .col_expr(
+            chapters::Column::TranslationDocJson,
+            Expr::value(String::new()),
+        )
+        .col_expr(chapters::Column::TranslatedTitle, Expr::value(None::<String>))
         .filter(chapters::Column::Id.eq(chapter_id))
         .exec(db)
         .await?;
+
+    pipeline_states::Entity::delete_many()
+        .filter(pipeline_states::Column::ScopeType.eq("chapter"))
+        .filter(pipeline_states::Column::ScopeId.eq(chapter_id))
+        .exec(db)
+        .await?;
     Ok(())
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn copy_sqlite_snapshot(src: &Path, dst: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm"] {
+        let stale = append_os_suffix(dst, suffix);
+        if stale.exists() {
+            std::fs::remove_file(&stale).with_context(|| {
+                format!("failed to remove stale sqlite sidecar: {}", stale.display())
+            })?;
+        }
+    }
+    std::fs::copy(src, dst)
+        .with_context(|| format!("failed to copy sqlite snapshot: {}", src.display()))?;
+    // Copy only `-wal` if present; never copy `-shm` (SQLite replays `-wal` and rebuilds `-shm`).
+    let wal_src = append_os_suffix(src, "-wal");
+    if wal_src.is_file() {
+        let wal_dst = append_os_suffix(dst, "-wal");
+        std::fs::copy(&wal_src, &wal_dst).with_context(|| {
+            format!(
+                "failed to copy sqlite -wal sidecar: {}",
+                wal_src.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+async fn open_from_db_snapshot(src_db: &Path, out_dir: &Path) -> Result<DatabaseConnection> {
+    let snapshot_copy = out_dir.join("from_db_snapshot.db");
+    copy_sqlite_snapshot(src_db, &snapshot_copy)?;
+    let conn = db::init_db(&format!("sqlite:{}?mode=rwc", snapshot_copy.display())).await?;
+    Ok(conn)
 }
 
 fn sanitize_tag(tag: &str) -> String {
@@ -473,6 +531,7 @@ async fn load_reference_chapters(
     Ok(parsed
         .chapters
         .into_iter()
+        .filter(|c| c.doc.kind == ChapterKind::Story)
         .skip(case.reference_chapter_offset)
         .map(|c| (c.title, c.source_text))
         .collect())
@@ -501,11 +560,7 @@ fn load_baseline_map(
     Ok(Some((prev.tag, map)))
 }
 
-async fn import_epub(
-    db: &DatabaseConnection,
-    epub_path: &Path,
-    target_scalar_count: usize,
-) -> Result<String> {
+async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String> {
     let parsed = parser::parse_novel(epub_path, "epub").await?;
     let novel_id = format!("n_bench_{}", Uuid::now_v7());
     let now = chrono::Utc::now().timestamp();
@@ -525,7 +580,7 @@ async fn import_epub(
         storage_path: Set(epub_path.to_string_lossy().to_string()),
         cover_path: Set(None),
         filesize_bytes: Set(std::fs::metadata(epub_path)?.len() as i64),
-        source_language: Set(None),
+        source_language: Set(parsed.detected_language),
         created_at: Set(now),
         updated_at: Set(now),
         series_id: Set(None),
@@ -533,47 +588,180 @@ async fn import_epub(
     .insert(db)
     .await?;
 
-    for (idx, ch) in parsed.chapters.into_iter().enumerate() {
+    let story_chapters = parsed
+        .chapters
+        .into_iter()
+        .filter(|c| c.doc.kind == ChapterKind::Story);
+
+    for (idx, ch) in story_chapters.enumerate() {
         let ch_id = format!("ch_bench_{}", Uuid::now_v7());
         let scalar_count = ch.source_text.chars().count() as i64;
+        let source_doc_json = serde_json::to_string(&ch.doc)?;
         chapters::ActiveModel {
-            id: Set(ch_id.clone()),
+            id: Set(ch_id),
             novel_id: Set(novel_id.clone()),
             chapter_idx: Set(idx as i64),
             title: Set(ch.title),
-            source_text: Set(ch.source_text.clone()),
+            translated_title: Set(None),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set(ch.source_text),
             normalized_text: Set(ch.normalized_text),
+            source_doc_json: Set(source_doc_json),
             source_text_scalar_count: Set(scalar_count),
             summary: Set(None),
             translation_text: Set(String::new()),
+            translation_doc_json: Set(String::new()),
             translation_status: Set(chapter_status::NO_TRANSLATE.into()),
         }
         .insert(db)
         .await?;
-
-        let split = split_by_sentences(&ch.source_text, target_scalar_count);
-        for (s_idx, s) in split.into_iter().enumerate() {
-            let sc = s.source_text.chars().count() as i64;
-            chapter_sections::ActiveModel {
-                id: Set(format!("sec_bench_{}", Uuid::now_v7())),
-                chapter_id: Set(ch_id.clone()),
-                novel_id: Set(novel_id.clone()),
-                section_idx: Set(s_idx as i64),
-                source_text_scalar_start: Set(s.source_text_scalar_start as i64),
-                source_text_scalar_end: Set(s.source_text_scalar_end as i64),
-                source_text: Set(s.source_text),
-                source_text_scalar_count: Set(sc),
-                status: Set("active".into()),
-                translation_text: Set(String::new()),
-                translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),
-                created_at: Set(now),
-            }
-            .insert(db)
-            .await?;
-        }
     }
 
     Ok(novel_id)
+}
+
+struct DocIrSlicesAnalysis {
+    slices: Vec<RawSectionSlice>,
+    missing_translatable_blocks: usize,
+}
+
+fn analyze_doc_ir_slices_with_doc(
+    ch: &chapters::Model,
+    source_doc: &ChapterDocument,
+    baseline_map: Option<&HashMap<(i64, i64), String>>,
+) -> Option<DocIrSlicesAnalysis> {
+    if ch.translation_doc_json.trim().is_empty() {
+        return None;
+    }
+    let output = match serde_json::from_str::<ChapterTranslationOutput>(&ch.translation_doc_json) {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!(
+                chapter_id = %ch.id,
+                error = %e,
+                "failed to deserialize translation_doc_json in bench"
+            );
+            return None;
+        }
+    };
+
+    let offsets = source_doc.block_plain_offsets();
+    let mut covered_blocks: BTreeSet<u32> = BTreeSet::new();
+
+    struct ValidSpan<'a> {
+        start_block: u32,
+        end_block: u32,
+        scalar_start: usize,
+        scalar_end: usize,
+        source_text: String,
+        outputs: &'a [String],
+    }
+
+    let mut valid_spans: Vec<ValidSpan<'_>> = Vec::with_capacity(output.spans.len());
+    for span in &output.spans {
+        if span.start_block > span.end_block {
+            tracing::warn!(
+                chapter_id = %ch.id,
+                start_block = span.start_block,
+                end_block = span.end_block,
+                "skipping inverted translation span in bench"
+            );
+            continue;
+        }
+        let (Some(&(scalar_start, _, _)), Some(&(_, scalar_end, _))) = (
+            offsets.get(&span.start_block),
+            offsets.get(&span.end_block),
+        ) else {
+            tracing::warn!(
+                chapter_id = %ch.id,
+                start_block = span.start_block,
+                end_block = span.end_block,
+                "skipping translation span referencing out-of-range or non-translatable block in bench"
+            );
+            continue;
+        };
+        if scalar_end < scalar_start {
+            tracing::warn!(
+                chapter_id = %ch.id,
+                start_block = span.start_block,
+                end_block = span.end_block,
+                "skipping translation span with invalid scalar range in bench"
+            );
+            continue;
+        }
+
+        let mut source_pieces: Vec<&str> = Vec::new();
+        for (&block_idx, (_, _, piece)) in offsets.range(span.start_block..=span.end_block) {
+            source_pieces.push(piece.as_str());
+            covered_blocks.insert(block_idx);
+        }
+        let source_text = source_pieces.join("\n");
+
+        valid_spans.push(ValidSpan {
+            start_block: span.start_block,
+            end_block: span.end_block,
+            scalar_start,
+            scalar_end,
+            source_text,
+            outputs: &span.outputs,
+        });
+    }
+
+    valid_spans.sort_by_key(|s| (s.start_block, s.end_block));
+
+    let slices = valid_spans
+        .into_iter()
+        .enumerate()
+        .map(|(idx, span)| {
+            let section_idx = idx as i64;
+            let translation_text = span
+                .outputs
+                .iter()
+                .map(|s| strip_micro_markup(s))
+                .collect::<Vec<_>>()
+                .join("\n");
+            RawSectionSlice {
+                section_idx,
+                scalar_start: span.scalar_start,
+                scalar_end: span.scalar_end,
+                source_text: span.source_text,
+                translation_text,
+                baseline_text: baseline_map
+                    .and_then(|m| m.get(&(ch.chapter_idx, section_idx)))
+                    .cloned(),
+            }
+        })
+        .collect();
+
+    let missing_translatable_blocks = offsets.len().saturating_sub(covered_blocks.len());
+    Some(DocIrSlicesAnalysis {
+        slices,
+        missing_translatable_blocks,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn build_raw_slices_from_doc_ir(
+    ch: &chapters::Model,
+    baseline_map: Option<&HashMap<(i64, i64), String>>,
+) -> Vec<RawSectionSlice> {
+    if ch.source_doc_json.trim().is_empty() || ch.translation_doc_json.trim().is_empty() {
+        return Vec::new();
+    }
+    let source_doc = match serde_json::from_str::<ChapterDocument>(&ch.source_doc_json) {
+        Ok(doc) => doc,
+        Err(e) => {
+            tracing::warn!(
+                chapter_id = %ch.id,
+                error = %e,
+                "failed to deserialize source_doc_json in bench"
+            );
+            return Vec::new();
+        }
+    };
+    analyze_doc_ir_slices_with_doc(ch, &source_doc, baseline_map)
+        .map(|a| a.slices)
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,29 +827,93 @@ async fn build_report(
             .all(db)
             .await?;
 
+        let parsed_source_doc: Option<ChapterDocument> = if !ch.source_doc_json.trim().is_empty() {
+            match serde_json::from_str::<ChapterDocument>(&ch.source_doc_json) {
+                Ok(doc) => Some(doc),
+                Err(e) => {
+                    tracing::warn!(
+                        chapter_id = %ch.id,
+                        error = %e,
+                        "failed to deserialize source_doc_json in bench"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let chapter_source_text: Cow<'_, str> = if ch.source_text.trim().is_empty() {
+            if let Some(ref doc) = parsed_source_doc {
+                Cow::Owned(doc.to_plain_text())
+            } else {
+                Cow::Borrowed(ch.source_text.as_str())
+            }
+        } else {
+            Cow::Borrowed(ch.source_text.as_str())
+        };
+
         let ref_pair = ref_chapters.get(idx);
         let ref_full = ref_pair.map(|(_, t)| t.clone());
         let ref_total_chars = ref_full.as_ref().map(|t| t.chars().count()).unwrap_or(0);
-        let src_total_chars = ch.source_text_scalar_count.max(1) as usize;
+        let src_total_chars = (if ch.source_text_scalar_count > 0 {
+            ch.source_text_scalar_count as usize
+        } else {
+            chapter_source_text.chars().count()
+        })
+        .max(1);
 
-        let raw_slices: Vec<RawSectionSlice> = sec_rows
+        let any_section_translated = sec_rows
             .iter()
-            .map(|s| RawSectionSlice {
-                section_idx: s.section_idx,
-                scalar_start: s.source_text_scalar_start.max(0) as usize,
-                scalar_end: s.source_text_scalar_end.max(0) as usize,
-                source_text: s.source_text.clone(),
-                translation_text: s.translation_text.clone(),
-                baseline_text: baseline_map
-                    .and_then(|m| m.get(&(ch.chapter_idx, s.section_idx)))
-                    .cloned(),
-            })
-            .collect();
+            .any(|s| !s.translation_text.trim().is_empty());
+
+        let ir_analysis = if !any_section_translated && !ch.translation_doc_json.trim().is_empty()
+        {
+            parsed_source_doc
+                .as_ref()
+                .and_then(|doc| analyze_doc_ir_slices_with_doc(&ch, doc, baseline_map))
+        } else {
+            None
+        };
+        let synthesized_from_ir = ir_analysis.is_some();
+        let missing_ir_blocks = ir_analysis
+            .as_ref()
+            .map(|a| a.missing_translatable_blocks)
+            .unwrap_or(0);
+
+        let is_ir_chapter = parsed_source_doc.is_some();
+        let raw_slices: Vec<RawSectionSlice> = if let Some(analysis) = ir_analysis {
+            analysis.slices
+        } else {
+            sec_rows
+                .iter()
+                .map(|s| {
+                    let (source_text, translation_text) = if is_ir_chapter {
+                        (
+                            strip_micro_markup(&s.source_text),
+                            strip_micro_markup(&s.translation_text),
+                        )
+                    } else {
+                        (s.source_text.clone(), s.translation_text.clone())
+                    };
+                    RawSectionSlice {
+                        section_idx: s.section_idx,
+                        scalar_start: s.source_text_scalar_start.max(0) as usize,
+                        scalar_end: s.source_text_scalar_end.max(0) as usize,
+                        source_text,
+                        translation_text,
+                        baseline_text: baseline_map
+                            .and_then(|m| m.get(&(ch.chapter_idx, s.section_idx)))
+                            .cloned(),
+                    }
+                })
+                .collect()
+        };
 
         // 1. 精确对齐单元（优先按小节号 1:1 对齐，供裁判与精读使用）
         let aligned = align_chapter(
             ch.chapter_idx,
-            &ch.source_text,
+            &chapter_source_text,
             &ch.translation_text,
             ref_full.as_deref(),
             &raw_slices,
@@ -703,20 +955,58 @@ async fn build_report(
             });
         }
 
-        // 2. 底层 section 细粒度硬规则诊断（兼顾整章直翻流水线）
-        let any_section_translated = sec_rows
-            .iter()
-            .any(|s| !s.translation_text.trim().is_empty());
+        // 2. 底层 section / Doc IR span 细粒度硬规则诊断（兼顾整章直翻流水线与失败章统计）
         let mut sec_reports = Vec::new();
 
-        if !any_section_translated && !ch.translation_text.trim().is_empty() {
+        if synthesized_from_ir && (!raw_slices.is_empty() || missing_ir_blocks > 0) {
+            for slice in &raw_slices {
+                metrics.total_sections += 1;
+                let status = if ch.translation_status == chapter_status::QA_FAILED
+                    || slice.translation_text.trim().is_empty()
+                {
+                    metrics.failed_sections += 1;
+                    chapter_section_status::FAILED.to_string()
+                } else {
+                    metrics.translated_sections += 1;
+                    chapter_section_status::TRANSLATED.to_string()
+                };
+
+                let diag = analyze_section(&slice.source_text, &slice.translation_text, &glossary);
+                accumulate_diag(&mut metrics, &diag, &mut ratio_sum, &mut ratio_cnt);
+
+                let reference_slice = ref_full.as_ref().map(|full| {
+                    let start_f = (slice.scalar_start as f64) / (src_total_chars as f64);
+                    let end_f = (slice.scalar_end as f64) / (src_total_chars as f64);
+                    let rs =
+                        ((start_f * ref_total_chars as f64).floor() as usize).min(ref_total_chars);
+                    let re =
+                        ((end_f * ref_total_chars as f64).ceil() as usize).min(ref_total_chars);
+                    slice_by_scalar_range(full, rs, re)
+                });
+
+                sec_reports.push(SectionReport {
+                    section_idx: slice.section_idx,
+                    section_id: format!("span:{}:{}", ch.id, slice.section_idx),
+                    status,
+                    source_text: slice.source_text.clone(),
+                    translation_text: slice.translation_text.clone(),
+                    reference_slice,
+                    baseline_text: slice.baseline_text.clone(),
+                    diagnostics: diag,
+                });
+            }
+            if missing_ir_blocks > 0 {
+                metrics.total_sections += missing_ir_blocks;
+                metrics.failed_sections += missing_ir_blocks;
+            }
+        } else if !any_section_translated && !ch.translation_text.trim().is_empty() {
             metrics.total_sections += 1;
             if ch.translation_status == chapter_status::TRANSLATED {
                 metrics.translated_sections += 1;
             } else if ch.translation_status == chapter_status::QA_FAILED {
                 metrics.failed_sections += 1;
             }
-            let diag = analyze_section(&ch.source_text, &ch.translation_text, &glossary);
+            let diag = analyze_section(&chapter_source_text, &ch.translation_text, &glossary);
             accumulate_diag(&mut metrics, &diag, &mut ratio_sum, &mut ratio_cnt);
             let baseline_text = baseline_map
                 .and_then(|m| m.get(&(ch.chapter_idx, 0)))
@@ -725,12 +1015,33 @@ async fn build_report(
                 section_idx: 0,
                 section_id: format!("chapter:{}", ch.id),
                 status: ch.translation_status.clone(),
-                source_text: ch.source_text.clone(),
+                source_text: chapter_source_text.into_owned(),
                 translation_text: ch.translation_text.clone(),
                 reference_slice: ref_full.clone(),
                 baseline_text,
                 diagnostics: diag,
             });
+        } else if !any_section_translated
+            && ch.translation_text.trim().is_empty()
+            && sec_rows.is_empty()
+        {
+            if ch.translation_status != chapter_status::SKIPPED {
+                metrics.total_sections += 1;
+                metrics.failed_sections += 1;
+                let diag = analyze_section(&chapter_source_text, "", &glossary);
+                sec_reports.push(SectionReport {
+                    section_idx: 0,
+                    section_id: format!("chapter:{}", ch.id),
+                    status: ch.translation_status.clone(),
+                    source_text: chapter_source_text.into_owned(),
+                    translation_text: String::new(),
+                    reference_slice: ref_full.clone(),
+                    baseline_text: baseline_map
+                        .and_then(|m| m.get(&(ch.chapter_idx, 0)))
+                        .cloned(),
+                    diagnostics: diag,
+                });
+            }
         } else {
             for s in sec_rows {
                 metrics.total_sections += 1;
@@ -740,7 +1051,16 @@ async fn build_report(
                     metrics.failed_sections += 1;
                 }
 
-                let diag = analyze_section(&s.source_text, &s.translation_text, &glossary);
+                let (source_text, translation_text) = if is_ir_chapter {
+                    (
+                        strip_micro_markup(&s.source_text),
+                        strip_micro_markup(&s.translation_text),
+                    )
+                } else {
+                    (s.source_text, s.translation_text)
+                };
+
+                let diag = analyze_section(&source_text, &translation_text, &glossary);
                 accumulate_diag(&mut metrics, &diag, &mut ratio_sum, &mut ratio_cnt);
 
                 let reference_slice = ref_full.as_ref().map(|full| {
@@ -763,8 +1083,8 @@ async fn build_report(
                     section_idx: s.section_idx,
                     section_id: s.id,
                     status: s.translation_status,
-                    source_text: s.source_text,
-                    translation_text: s.translation_text,
+                    source_text,
+                    translation_text,
                     reference_slice,
                     baseline_text,
                     diagnostics: diag,
@@ -828,5 +1148,1106 @@ fn accumulate_diag(
     if diag.length_ratio > 0.0 {
         *ratio_sum += diag.length_ratio;
         *ratio_cnt += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use common::doc_ir::{ChapterDocument, ChapterKind, DOC_IR_SCHEMA_VERSION, DocBlock};
+    use common::pipeline_state::PipelineStateStore;
+    use translate::contract::{ChapterTranslationOutput, TranslationSpan};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{}_{}", prefix, Uuid::now_v7()));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dummy_case(name: &str) -> BenchCase {
+        BenchCase {
+            name: name.into(),
+            title: name.into(),
+            description: String::new(),
+            source_epub: String::new(),
+            reference_epub: None,
+            reference_chapter_offset: 0,
+            default_chapters: vec![0],
+            style_tags: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn shoshimin_source_and_ref_chapter0_align_to_6_subsections() {
+        let root = bench_root();
+        let case = load_case(&root, "shoshimin").expect("load shoshimin case");
+        let src_path = case.resolve_source(&root);
+        assert!(src_path.exists(), "missing {}", src_path.display());
+
+        let parsed_src = parser::parse_novel(&src_path, "epub")
+            .await
+            .expect("parse shoshimin-src.epub");
+        let src_stories: Vec<_> = parsed_src
+            .chapters
+            .into_iter()
+            .filter(|c| c.doc.kind == ChapterKind::Story)
+            .collect();
+        assert!(
+            !src_stories.is_empty(),
+            "shoshimin-src should have Story chapters"
+        );
+        let src_subs = align::split_by_subsections(&src_stories[0].source_text);
+        let src_nums: Vec<usize> = src_subs.iter().map(|s| s.number).collect();
+        assert_eq!(
+            src_nums,
+            vec![1, 2, 3, 4, 5, 6],
+            "shoshimin-src Ch.0 should split into 6 subsections"
+        );
+
+        let ref_chapters = load_reference_chapters(&case, &root)
+            .await
+            .expect("load shoshimin reference chapters");
+        assert!(
+            !ref_chapters.is_empty(),
+            "shoshimin-ref should have reference chapters"
+        );
+        let ref_subs = align::split_by_subsections(&ref_chapters[0].1);
+        let ref_nums: Vec<usize> = ref_subs.iter().map(|s| s.number).collect();
+        assert_eq!(
+            ref_nums,
+            vec![1, 2, 3, 4, 5, 6],
+            "shoshimin-ref Ch.0 should split into 6 subsections"
+        );
+    }
+
+    #[test]
+    fn build_raw_slices_from_doc_ir_supports_1to1_and_nm_spans() {
+        let doc = ChapterDocument::new(
+            ChapterKind::Story,
+            vec![
+                DocBlock::Heading {
+                    idx: 0,
+                    level: 1,
+                    text: "第一章".into(),
+                },
+                DocBlock::Paragraph {
+                    idx: 1,
+                    text: "「<ruby>小鳩<rt>こばと</rt></ruby>くん」".into(),
+                    quote_group: None,
+                },
+                DocBlock::Paragraph {
+                    idx: 2,
+                    text: "<em>放課後</em>の道。".into(),
+                    quote_group: None,
+                },
+                DocBlock::Paragraph {
+                    idx: 3,
+                    text: "マカロンを一つ。".into(),
+                    quote_group: None,
+                },
+            ],
+            BTreeMap::new(),
+        );
+        let source_text = doc.to_plain_text();
+        let source_doc_json = serde_json::to_string(&doc).expect("serialize source_doc");
+
+        // Span 0: 1:1 heading (0..=0)
+        // Span 1: 1:1 paragraph (1..=1)
+        // Span 2: N:M span merging blocks 2..=3 into 3 outputs
+        let out = ChapterTranslationOutput {
+            schema_version: DOC_IR_SCHEMA_VERSION,
+            pipeline_name: "ir_only_pipe".into(),
+            translated_title: Some("第一章".into()),
+            spans: vec![
+                TranslationSpan {
+                    start_block: 0,
+                    end_block: 0,
+                    outputs: vec!["<strong>第一章</strong>".into()],
+                },
+                TranslationSpan {
+                    start_block: 1,
+                    end_block: 1,
+                    outputs: vec!["“小鸠君”".into()],
+                },
+                TranslationSpan {
+                    start_block: 2,
+                    end_block: 3,
+                    outputs: vec![
+                        "<em>放学后</em>的路上。".into(),
+                        "买了一个马卡龙。".into(),
+                        "两人慢慢走着。".into(),
+                    ],
+                },
+            ],
+            footnotes: BTreeMap::new(),
+        };
+        let translation_doc_json = serde_json::to_string(&out).expect("serialize output");
+
+        let ch = chapters::Model {
+            id: "ch_ir_1".into(),
+            novel_id: "n_ir_1".into(),
+            chapter_idx: 2,
+            title: Some("第一章".into()),
+            translated_title: Some("第一章".into()),
+            chapter_kind: chapter_kind::STORY.into(),
+            source_text: source_text.clone(),
+            normalized_text: source_text.clone(),
+            source_doc_json,
+            source_text_scalar_count: source_text.chars().count() as i64,
+            summary: None,
+            translation_text: "第一章\n\n“小鸠君”\n\n放学后的路上。\n\n买了一个马卡龙。\n\n两人慢慢走着。".into(),
+            translation_doc_json,
+            translation_status: chapter_status::TRANSLATED.into(),
+        };
+
+        let mut baseline = HashMap::new();
+        baseline.insert((2, 2), "基线译文".to_string());
+
+        let slices = build_raw_slices_from_doc_ir(&ch, Some(&baseline));
+        assert_eq!(slices.len(), 3);
+
+        // Slice 0: "第一章" -> scalars [0, 3)
+        assert_eq!(slices[0].section_idx, 0);
+        assert_eq!(slices[0].scalar_start, 0);
+        assert_eq!(slices[0].scalar_end, 3);
+        assert_eq!(slices[0].source_text, "第一章");
+        assert_eq!(slices[0].translation_text, "第一章");
+        assert_eq!(slices[0].baseline_text, None);
+
+        // Slice 1: "「小鳩くん」" -> scalars [4, 10)
+        assert_eq!(slices[1].section_idx, 1);
+        assert_eq!(slices[1].scalar_start, 4);
+        assert_eq!(slices[1].scalar_end, 10);
+        assert_eq!(slices[1].source_text, "「小鳩くん」");
+        assert_eq!(slices[1].translation_text, "“小鸠君”");
+
+        // Slice 2: blocks 2..=3 ("放課後の道。\nマカロンを一つ。") -> scalars [11, 26)
+        assert_eq!(slices[2].section_idx, 2);
+        assert_eq!(slices[2].scalar_start, 11);
+        assert_eq!(slices[2].scalar_end, source_text.chars().count());
+        assert_eq!(slices[2].source_text, "放課後の道。\nマカロンを一つ。");
+        assert_eq!(
+            slices[2].translation_text,
+            "放学后的路上。\n买了一个马卡龙。\n两人慢慢走着。"
+        );
+        assert_eq!(slices[2].baseline_text.as_deref(), Some("基线译文"));
+    }
+
+    #[test]
+    fn build_raw_slices_sorts_unsorted_spans_drops_invalid_and_uses_doc_ir_offsets() {
+        let doc = ChapterDocument::new(
+            ChapterKind::Story,
+            vec![
+                DocBlock::Heading {
+                    idx: 0,
+                    level: 1,
+                    text: "第一章".into(),
+                },
+                DocBlock::Paragraph {
+                    idx: 1,
+                    text: "段落一。".into(),
+                    quote_group: None,
+                },
+                DocBlock::Paragraph {
+                    idx: 2,
+                    text: "段落二。".into(),
+                    quote_group: None,
+                },
+            ],
+            BTreeMap::new(),
+        );
+        // Intentionally unsorted spans + an out-of-range invalid span + an inverted span
+        let out = ChapterTranslationOutput {
+            schema_version: DOC_IR_SCHEMA_VERSION,
+            pipeline_name: "ir_unsorted".into(),
+            translated_title: None,
+            spans: vec![
+                TranslationSpan {
+                    start_block: 99,
+                    end_block: 99,
+                    outputs: vec!["越界".into()],
+                },
+                TranslationSpan {
+                    start_block: 1,
+                    end_block: 2,
+                    outputs: vec!["合段译文".into()],
+                },
+                TranslationSpan {
+                    start_block: 2,
+                    end_block: 1,
+                    outputs: vec!["倒置".into()],
+                },
+                TranslationSpan {
+                    start_block: 0,
+                    end_block: 0,
+                    outputs: vec!["第一章".into()],
+                },
+            ],
+            footnotes: BTreeMap::new(),
+        };
+
+        // Even with drifted/empty ch.source_text, source_text comes directly from offsets.range(...)
+        let ch = chapters::Model {
+            id: "ch_unsorted".into(),
+            novel_id: "n_unsorted".into(),
+            chapter_idx: 0,
+            title: Some("第一章".into()),
+            translated_title: None,
+            chapter_kind: chapter_kind::STORY.into(),
+            source_text: String::new(),
+            normalized_text: String::new(),
+            source_doc_json: serde_json::to_string(&doc).expect("serialize doc"),
+            source_text_scalar_count: 0,
+            summary: None,
+            translation_text: String::new(),
+            translation_doc_json: serde_json::to_string(&out).expect("serialize out"),
+            translation_status: chapter_status::TRANSLATED.into(),
+        };
+
+        let slices = build_raw_slices_from_doc_ir(&ch, None);
+        assert_eq!(slices.len(), 2, "invalid spans must be filtered out");
+        assert_eq!(slices[0].section_idx, 0);
+        assert_eq!(slices[0].source_text, "第一章");
+        assert_eq!(slices[0].translation_text, "第一章");
+        assert_eq!(slices[1].section_idx, 1);
+        assert_eq!(slices[1].source_text, "段落一。\n段落二。");
+        assert_eq!(slices[1].translation_text, "合段译文");
+    }
+
+    #[tokio::test]
+    async fn build_report_handles_reuse_db_partial_spans_missing_source_text_and_failed_ir_chapter() {
+        let tmp = TempDir::new("elab_bench_ir_report");
+        let db_path = tmp.path().join("bench.db");
+        let conn = db::init_db(&format!("sqlite:{}?mode=rwc", db_path.display()))
+            .await
+            .expect("init temp db");
+
+        let now = chrono::Utc::now().timestamp();
+        let novel_id = "n_ir_only";
+        novels::ActiveModel {
+            id: Set(novel_id.into()),
+            user_id: Set("u_bench".into()),
+            folder_id: Set(None),
+            title: Set("IR Only Test".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("ir.epub".into()),
+            storage_path: Set("ir.epub".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(Some("Japanese".into())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            series_id: Set(None),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert novel");
+
+        let doc = ChapterDocument::new(
+            ChapterKind::Story,
+            vec![
+                DocBlock::Paragraph {
+                    idx: 0,
+                    text: "第一段落の本文です。".into(),
+                    quote_group: None,
+                },
+                DocBlock::Paragraph {
+                    idx: 1,
+                    text: "第二段落の本文です。".into(),
+                    quote_group: None,
+                },
+                DocBlock::Paragraph {
+                    idx: 2,
+                    text: "第三段落の本文です。".into(),
+                    quote_group: None,
+                },
+            ],
+            BTreeMap::new(),
+        );
+        let source_text = doc.to_plain_text();
+        let out_full = ChapterTranslationOutput {
+            schema_version: DOC_IR_SCHEMA_VERSION,
+            pipeline_name: "ir_only".into(),
+            translated_title: Some("第一章".into()),
+            spans: vec![
+                TranslationSpan {
+                    start_block: 0,
+                    end_block: 0,
+                    outputs: vec!["第一段的正文。".into()],
+                },
+                TranslationSpan {
+                    start_block: 1,
+                    end_block: 2,
+                    outputs: vec!["第二段与第三段合并后的正文。".into()],
+                },
+            ],
+            footnotes: BTreeMap::new(),
+        };
+
+        // Ch 0: IR-only with stale untranslated chapter_sections (simulates reuse_db + reset_target_chapters)
+        // AND empty ch.source_text to verify fallback to source_doc.to_plain_text()
+        chapters::ActiveModel {
+            id: Set("ch_ir_only_0".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(0),
+            title: Set(Some("第一章".into())),
+            translated_title: Set(Some("第一章".into())),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set(String::new()),
+            normalized_text: Set(String::new()),
+            source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
+            source_text_scalar_count: Set(0),
+            summary: Set(None),
+            translation_text: Set("第一段的正文。\n\n第二段与第三段合并后的正文。".into()),
+            translation_doc_json: Set(serde_json::to_string(&out_full).expect("serialize out")),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert ch0");
+
+        chapter_sections::ActiveModel {
+            id: Set("sec_stale_0".into()),
+            chapter_id: Set("ch_ir_only_0".into()),
+            novel_id: Set(novel_id.into()),
+            section_idx: Set(0),
+            source_text_scalar_start: Set(0),
+            source_text_scalar_end: Set(5),
+            source_text: Set("stale".into()),
+            source_text_scalar_count: Set(5),
+            status: Set("active".into()),
+            translation_text: Set(String::new()),
+            translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),
+            created_at: Set(now),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert stale untranslated section");
+
+        let case = dummy_case("ir-only");
+        let judge_cfg = JudgeConfig::default();
+
+        let report_ch0 = build_report(
+            &conn,
+            novel_id,
+            &case,
+            "ir-test",
+            "ir_only",
+            "live",
+            "mock",
+            1.0,
+            Some(&[0]),
+            &[],
+            None,
+            None,
+            None,
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds for reuse_db IR-only chapter");
+
+        assert_eq!(report_ch0.chapters.len(), 1);
+        assert_eq!(
+            report_ch0.chapters[0].sections.len(),
+            2,
+            "reuse_db with reset chapter_sections must still evaluate Doc IR spans"
+        );
+        assert_eq!(report_ch0.metrics.total_sections, 2);
+        assert_eq!(report_ch0.metrics.translated_sections, 2);
+        assert_eq!(report_ch0.metrics.failed_sections, 0);
+        assert_eq!(report_ch0.chapters[0].aligned_units.len(), 2);
+        assert_eq!(
+            report_ch0.chapters[0].sections[0].section_id,
+            "span:ch_ir_only_0:0"
+        );
+        assert_eq!(
+            report_ch0.chapters[0].sections[1].source_text,
+            "第二段落の本文です。\n第三段落の本文です。"
+        );
+
+        // Ch 1: partial-span IR chapter (3 translatable blocks, only block 0 covered -> 2 missing failed)
+        let out_partial = ChapterTranslationOutput {
+            schema_version: DOC_IR_SCHEMA_VERSION,
+            pipeline_name: "ir_only".into(),
+            translated_title: None,
+            spans: vec![TranslationSpan {
+                start_block: 0,
+                end_block: 0,
+                outputs: vec!["第一段的正文。".into()],
+            }],
+            footnotes: BTreeMap::new(),
+        };
+        chapters::ActiveModel {
+            id: Set("ch_ir_partial_1".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(1),
+            title: Set(Some("第二章".into())),
+            translated_title: Set(None),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set(source_text.clone()),
+            normalized_text: Set(source_text.clone()),
+            source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
+            source_text_scalar_count: Set(source_text.chars().count() as i64),
+            summary: Set(None),
+            translation_text: Set("第一段的正文。".into()),
+            translation_doc_json: Set(serde_json::to_string(&out_partial).expect("serialize out")),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert ch1");
+
+        let report_partial = build_report(
+            &conn,
+            novel_id,
+            &case,
+            "ir-partial",
+            "ir_only",
+            "live",
+            "mock",
+            1.0,
+            Some(&[1]),
+            &[],
+            None,
+            None,
+            None,
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds for partial IR chapter");
+
+        assert_eq!(report_partial.metrics.total_sections, 3);
+        assert_eq!(report_partial.metrics.translated_sections, 1);
+        assert_eq!(report_partial.metrics.failed_sections, 2);
+        assert!(
+            report_partial.metrics.hard_score < 100.0,
+            "missing translatable blocks must penalize hard_score, got {}",
+            report_partial.metrics.hard_score
+        );
+
+        // Ch 2: completely failed IR chapter (0 chapter_sections, empty translation_doc_json & translation_text)
+        chapters::ActiveModel {
+            id: Set("ch_ir_failed_2".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(2),
+            title: Set(Some("第三章".into())),
+            translated_title: Set(None),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set(source_text.clone()),
+            normalized_text: Set(source_text.clone()),
+            source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
+            source_text_scalar_count: Set(source_text.chars().count() as i64),
+            summary: Set(None),
+            translation_text: Set(String::new()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::QA_FAILED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert ch2");
+
+        let report_failed = build_report(
+            &conn,
+            novel_id,
+            &case,
+            "ir-failed",
+            "ir_only",
+            "live",
+            "mock",
+            1.0,
+            Some(&[2]),
+            &[],
+            None,
+            None,
+            None,
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds for completely failed IR chapter");
+
+        assert_eq!(report_failed.metrics.total_sections, 1);
+        assert_eq!(report_failed.metrics.translated_sections, 0);
+        assert_eq!(report_failed.metrics.failed_sections, 1);
+        assert!(
+            report_failed.metrics.hard_score < 100.0,
+            "completely failed IR chapter must penalize hard_score, got {}",
+            report_failed.metrics.hard_score
+        );
+
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn import_epub_imports_only_story_chapters_with_doc_ir_and_zero_sections() {
+        let tmp = TempDir::new("elab_bench_import");
+        let db_path = tmp.path().join("bench.db");
+        let conn = db::init_db(&format!("sqlite:{}?mode=rwc", db_path.display()))
+            .await
+            .expect("init temp db");
+
+        let root = bench_root();
+        let case = load_case(&root, "shoshimin").expect("load shoshimin case");
+        let src_path = case.resolve_source(&root);
+
+        let novel_id = import_epub(&conn, &src_path)
+            .await
+            .expect("import shoshimin-src.epub");
+
+        let novel = novels::Entity::find_by_id(&novel_id)
+            .one(&conn)
+            .await
+            .expect("query novel")
+            .expect("novel exists");
+        assert_eq!(novel.source_language.as_deref(), Some("Japanese"));
+
+        let ch_rows = chapters::Entity::find()
+            .filter(chapters::Column::NovelId.eq(&novel_id))
+            .order_by_asc(chapters::Column::ChapterIdx)
+            .all(&conn)
+            .await
+            .expect("query chapters");
+        assert!(ch_rows.len() >= 4, "expected >= 4 story chapters");
+        for (i, ch) in ch_rows.iter().enumerate() {
+            assert_eq!(ch.chapter_idx, i as i64);
+            assert_eq!(ch.chapter_kind, chapter_kind::STORY);
+            assert_eq!(ch.translation_status, chapter_status::NO_TRANSLATE);
+            assert!(!ch.source_doc_json.trim().is_empty());
+            let doc: ChapterDocument =
+                serde_json::from_str(&ch.source_doc_json).expect("valid source_doc_json");
+            assert_eq!(doc.kind, ChapterKind::Story);
+        }
+
+        let sec_rows = chapter_sections::Entity::find()
+            .filter(chapter_sections::Column::NovelId.eq(&novel_id))
+            .all(&conn)
+            .await
+            .expect("query sections");
+        assert!(
+            sec_rows.is_empty(),
+            "import_epub must not eagerly create chapter_sections"
+        );
+
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn reset_selected_story_chapters_clears_chapter_pipeline_states_and_preserves_skipped() {
+        let tmp = TempDir::new("elab_bench_reset");
+        let db_path = tmp.path().join("bench.db");
+        let conn = db::init_db(&format!("sqlite:{}?mode=rwc", db_path.display()))
+            .await
+            .expect("init temp db");
+
+        let now = chrono::Utc::now().timestamp();
+        let novel_id = "n_reset";
+        novels::ActiveModel {
+            id: Set(novel_id.into()),
+            user_id: Set("u_bench".into()),
+            folder_id: Set(None),
+            title: Set("Reset Test".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("r.epub".into()),
+            storage_path: Set("r.epub".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            series_id: Set(None),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert novel");
+
+        // Ch 0: Illustration (skipped) must NOT be reset to no_translate
+        chapters::ActiveModel {
+            id: Set("ch_illus".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(0),
+            title: Set(Some("口絵".into())),
+            translated_title: Set(None),
+            chapter_kind: Set(chapter_kind::ILLUSTRATION.into()),
+            source_text: Set(String::new()),
+            normalized_text: Set(String::new()),
+            source_doc_json: Set(String::new()),
+            source_text_scalar_count: Set(0),
+            summary: Set(None),
+            translation_text: Set(String::new()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::SKIPPED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert illus ch");
+
+        // Ch 1: Story chapter with translation_doc_json, translated_title, section, and chapter pipeline_state
+        chapters::ActiveModel {
+            id: Set("ch_story".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(1),
+            title: Set(Some("Ch1".into())),
+            translated_title: Set(Some("第一章".into())),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set("src".into()),
+            normalized_text: Set("src".into()),
+            source_doc_json: Set(String::new()),
+            source_text_scalar_count: Set(3),
+            summary: Set(None),
+            translation_text: Set("译文".into()),
+            translation_doc_json: Set("{\"spans\":[]}".into()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert story ch");
+
+        chapter_sections::ActiveModel {
+            id: Set("sec_story".into()),
+            chapter_id: Set("ch_story".into()),
+            novel_id: Set(novel_id.into()),
+            section_idx: Set(0),
+            source_text_scalar_start: Set(0),
+            source_text_scalar_end: Set(3),
+            source_text: Set("src".into()),
+            source_text_scalar_count: Set(3),
+            status: Set("active".into()),
+            translation_text: Set("译文".into()),
+            translation_status: Set(chapter_section_status::TRANSLATED.into()),
+            created_at: Set(now),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert story section");
+
+        PipelineStateStore::put_json(
+            &conn,
+            novel_id,
+            "pipe_x",
+            "chapter",
+            "ch_story",
+            "draft_state",
+            &serde_json::json!({ "v": 1 }),
+        )
+        .await
+        .expect("put chapter pipeline_state");
+        PipelineStateStore::put_json(
+            &conn,
+            novel_id,
+            "pipe_x",
+            "novel",
+            novel_id,
+            "glossary_state",
+            &serde_json::json!({ "keep": true }),
+        )
+        .await
+        .expect("put novel pipeline_state");
+
+        reset_selected_story_chapters(&conn, novel_id, &[0, 1])
+            .await
+            .expect("reset selected story chapters");
+
+        let illus = chapters::Entity::find_by_id("ch_illus")
+            .one(&conn)
+            .await
+            .expect("query illus")
+            .expect("illus exists");
+        assert_eq!(illus.translation_status, chapter_status::SKIPPED);
+
+        let story = chapters::Entity::find_by_id("ch_story")
+            .one(&conn)
+            .await
+            .expect("query story")
+            .expect("story exists");
+        assert_eq!(story.translation_status, chapter_status::NO_TRANSLATE);
+        assert_eq!(story.translation_text, "");
+        assert_eq!(story.translation_doc_json, "");
+        assert_eq!(story.translated_title, None);
+
+        let sec = chapter_sections::Entity::find_by_id("sec_story")
+            .one(&conn)
+            .await
+            .expect("query section")
+            .expect("section exists");
+        assert_eq!(sec.translation_status, chapter_section_status::NO_TRANSLATE);
+        assert_eq!(sec.translation_text, "");
+
+        let ch_state: Option<serde_json::Value> = PipelineStateStore::get_json(
+            &conn, novel_id, "pipe_x", "chapter", "ch_story", "draft_state",
+        )
+        .await
+        .expect("query chapter state");
+        assert_eq!(
+            ch_state, None,
+            "chapter-scoped pipeline_states must be cleared on reset"
+        );
+
+        let novel_state: Option<serde_json::Value> = PipelineStateStore::get_json(
+            &conn,
+            novel_id,
+            "pipe_x",
+            "novel",
+            novel_id,
+            "glossary_state",
+        )
+        .await
+        .expect("query novel state");
+        assert_eq!(
+            novel_state,
+            Some(serde_json::json!({ "keep": true })),
+            "novel-scoped pipeline_states must remain intact"
+        );
+
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn open_from_db_snapshot_upgrades_pre_migration_db_with_active_wal_without_mutating_source() {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+        let tmp = TempDir::new("elab_bench_from_db");
+        let out_dir = tmp.path().join("run_out");
+        std::fs::create_dir_all(&out_dir).expect("create out_dir");
+        let legacy_path = tmp.path().join("legacy_baseline.db");
+
+        // Build a DB, disable autocheckpoint, and roll back migration 20261213000001
+        // WITHOUT calling wal_checkpoint so uncommitted WAL frames remain exclusively in `-wal`.
+        let src_conn = db::init_db(&format!("sqlite:{}?mode=rwc", legacy_path.display()))
+            .await
+            .expect("init db");
+        for sql in [
+            "PRAGMA wal_autocheckpoint = 0",
+            "DROP TABLE pipeline_states",
+            "ALTER TABLE chapters DROP COLUMN chapter_kind",
+            "ALTER TABLE chapters DROP COLUMN translated_title",
+            "ALTER TABLE chapters DROP COLUMN source_doc_json",
+            "ALTER TABLE chapters DROP COLUMN translation_doc_json",
+            "ALTER TABLE translation_jobs DROP COLUMN pipeline_name",
+            "ALTER TABLE translation_jobs DROP COLUMN progress_total",
+            "ALTER TABLE translation_jobs DROP COLUMN progress_done",
+            "ALTER TABLE translation_jobs DROP COLUMN progress_unit",
+            "DELETE FROM _sqlx_migrations WHERE version = 20261213000001",
+            "INSERT INTO novels (id, user_id, title, format, source_filename, storage_path, filesize_bytes) \
+             VALUES ('n_old', 'u_old', 'Old Book', 'epub', 'old.epub', 'old.epub', 10)",
+            "INSERT INTO chapters (id, novel_id, idx, title, source_text, normalized_text, source_text_scalar_count) \
+             VALUES ('ch_old_wal', 'n_old', 0, 'Old WAL Ch0', 'hello wal', 'hello wal', 9)",
+        ] {
+            src_conn
+                .execute(Statement::from_string(DatabaseBackend::Sqlite, sql))
+                .await
+                .unwrap_or_else(|e| panic!("rollback sql `{sql}` failed: {e}"));
+        }
+
+        let src_wal = append_os_suffix(&legacy_path, "-wal");
+        assert!(
+            src_wal.is_file() && std::fs::metadata(&src_wal).expect("wal meta").len() > 0,
+            "expected non-empty active -wal file before snapshot copy"
+        );
+
+        // Seed stale destination sidecars to confirm copy_sqlite_snapshot clears them first
+        let dst_db = out_dir.join("from_db_snapshot.db");
+        std::fs::write(append_os_suffix(&dst_db, "-wal"), b"stale wal").expect("write stale wal");
+        std::fs::write(append_os_suffix(&dst_db, "-shm"), b"stale shm").expect("write stale shm");
+
+        let original_db_bytes = std::fs::read(&legacy_path).expect("read original legacy db");
+        let original_wal_bytes = std::fs::read(&src_wal).expect("read original legacy wal");
+
+        let snapshot_conn = open_from_db_snapshot(&legacy_path, &out_dir)
+            .await
+            .expect("open_from_db_snapshot must replay -wal and migrate temp copy cleanly");
+
+        let ch = chapters::Entity::find_by_id("ch_old_wal")
+            .one(&snapshot_conn)
+            .await
+            .expect("query migrated snapshot")
+            .expect("WAL-only legacy chapter must survive snapshot copy");
+        assert_eq!(ch.source_text, "hello wal");
+        assert_eq!(ch.chapter_kind, chapter_kind::STORY);
+        assert_eq!(ch.source_doc_json, "");
+        assert!(dst_db.is_file());
+
+        let after_db_bytes = std::fs::read(&legacy_path).expect("re-read original legacy db");
+        let after_wal_bytes = std::fs::read(&src_wal).expect("re-read original legacy wal");
+        assert_eq!(
+            original_db_bytes, after_db_bytes,
+            "original from_db snapshot must never be mutated"
+        );
+        assert_eq!(
+            original_wal_bytes, after_wal_bytes,
+            "original from_db -wal must never be mutated"
+        );
+
+        drop(snapshot_conn);
+        src_conn.close().await.expect("close source db");
+    }
+
+    #[tokio::test]
+    async fn build_report_strips_micro_markup_for_ir_sections_and_preserves_legacy() {
+        let tmp = TempDir::new("elab_bench_strip_sec");
+        let db_path = tmp.path().join("bench.db");
+        let conn = db::init_db(&format!("sqlite:{}?mode=rwc", db_path.display()))
+            .await
+            .expect("init temp db");
+
+        let now = chrono::Utc::now().timestamp();
+        let novel_id = "n_strip_sec";
+        novels::ActiveModel {
+            id: Set(novel_id.into()),
+            user_id: Set("u_bench".into()),
+            folder_id: Set(None),
+            title: Set("Strip Section Test".into()),
+            author: Set(None),
+            format: Set("epub".into()),
+            source_filename: Set("strip.epub".into()),
+            storage_path: Set("strip.epub".into()),
+            cover_path: Set(None),
+            filesize_bytes: Set(0),
+            source_language: Set(Some("Japanese".into())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            series_id: Set(None),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert novel");
+
+        for (gid, src_term, tgt_term) in [
+            ("g_railgun", "超電磁砲", "超电磁炮"),
+            ("g_amp", "A & B", "甲与乙"),
+        ] {
+            glossary_entries::ActiveModel {
+                id: Set(gid.into()),
+                scope_type: Set("novel".into()),
+                scope_id: Set(Some(novel_id.into())),
+                source_term: Set(Some(src_term.into())),
+                target_term: Set(Some(tgt_term.into())),
+                term_type: Set("term".into()),
+                prompt_hint: Set(None),
+                description: Set(None),
+                status: Set("approved".into()),
+                origin: Set("user".into()),
+                priority: Set(10),
+                note: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&conn)
+            .await
+            .expect("insert glossary entry");
+        }
+
+        // Ch 0: bootstrap_qa IR chapter with micro-markup in chapter_sections
+        let src0 = "「<ruby>超電磁砲<rt>レールガン</rt></ruby>」と<em>重点</em>とA &amp; B。";
+        let tr0 = "「<ruby>超电磁炮<rt>レールガン</rt></ruby>」与<em>重点</em>以及甲与乙。";
+        let src1 = "次の行はA &amp; Bの<em>重点</em>確認。";
+        let tr1 = "下一行是A &amp; B的<em>重点</em>确认。";
+
+        let doc = ChapterDocument::new(
+            ChapterKind::Story,
+            vec![
+                DocBlock::Paragraph {
+                    idx: 0,
+                    text: src0.into(),
+                    quote_group: None,
+                },
+                DocBlock::Paragraph {
+                    idx: 1,
+                    text: src1.into(),
+                    quote_group: None,
+                },
+            ],
+            BTreeMap::new(),
+        );
+        let plain = doc.to_plain_text();
+        let offsets = doc.block_plain_offsets();
+
+        chapters::ActiveModel {
+            id: Set("ch_ir_bqa".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(0),
+            title: Set(Some("第一章".into())),
+            translated_title: Set(Some("第一章".into())),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set(plain.clone()),
+            normalized_text: Set(plain.clone()),
+            source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
+            source_text_scalar_count: Set(plain.chars().count() as i64),
+            summary: Set(None),
+            translation_text: Set(format!(
+                "{}\n\n{}",
+                strip_micro_markup(tr0),
+                strip_micro_markup(tr1)
+            )),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert IR chapter");
+
+        for (sid, bidx, src, tr) in [("sec_ir_0", 0u32, src0, tr0), ("sec_ir_1", 1u32, src1, tr1)] {
+            let (start, end, _) = offsets.get(&bidx).expect("block offset");
+            chapter_sections::ActiveModel {
+                id: Set(sid.into()),
+                chapter_id: Set("ch_ir_bqa".into()),
+                novel_id: Set(novel_id.into()),
+                section_idx: Set(i64::from(bidx)),
+                source_text_scalar_start: Set(*start as i64),
+                source_text_scalar_end: Set(*end as i64),
+                source_text: Set(src.into()),
+                source_text_scalar_count: Set((end - start) as i64),
+                status: Set("active".into()),
+                translation_text: Set(tr.into()),
+                translation_status: Set(chapter_section_status::TRANSLATED.into()),
+                created_at: Set(now),
+            }
+            .insert(&conn)
+            .await
+            .expect("insert IR section");
+        }
+
+        // Ch 1: legacy chapter (source_doc_json == "") must NOT strip section texts
+        let legacy_src = "<em>原文</em> A &amp; B";
+        let legacy_tr = "<ruby>译文<rt>レールガン</rt></ruby> A &amp; B";
+        chapters::ActiveModel {
+            id: Set("ch_legacy".into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(1),
+            title: Set(Some("旧章".into())),
+            translated_title: Set(None),
+            chapter_kind: Set(chapter_kind::STORY.into()),
+            source_text: Set(legacy_src.into()),
+            normalized_text: Set(legacy_src.into()),
+            source_doc_json: Set(String::new()),
+            source_text_scalar_count: Set(legacy_src.chars().count() as i64),
+            summary: Set(None),
+            translation_text: Set(legacy_tr.into()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert legacy chapter");
+
+        chapter_sections::ActiveModel {
+            id: Set("sec_legacy_0".into()),
+            chapter_id: Set("ch_legacy".into()),
+            novel_id: Set(novel_id.into()),
+            section_idx: Set(0),
+            source_text_scalar_start: Set(0),
+            source_text_scalar_end: Set(legacy_src.chars().count() as i64),
+            source_text: Set(legacy_src.into()),
+            source_text_scalar_count: Set(legacy_src.chars().count() as i64),
+            status: Set("active".into()),
+            translation_text: Set(legacy_tr.into()),
+            translation_status: Set(chapter_section_status::TRANSLATED.into()),
+            created_at: Set(now),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert legacy section");
+
+        let case = dummy_case("strip-sec");
+        let judge_cfg = JudgeConfig::default();
+
+        let report_ir = build_report(
+            &conn,
+            novel_id,
+            &case,
+            "bqa-ir",
+            "bootstrap_qa",
+            "live",
+            "mock",
+            1.0,
+            Some(&[0]),
+            &[],
+            None,
+            None,
+            None,
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds for IR chapter with sections");
+
+        assert_eq!(report_ir.metrics.kana_leak_hits, 0, "ruby <rt> must not trigger false-positive kana_leaks");
+        assert_eq!(report_ir.metrics.glossary_source_leak_hits, 1);
+        assert_eq!(report_ir.metrics.glossary_target_miss_hits, 1);
+
+        let ch_ir = &report_ir.chapters[0];
+        assert_eq!(ch_ir.sections.len(), 2);
+        assert_eq!(ch_ir.sections[0].source_text, "「超電磁砲」と重点とA & B。");
+        assert_eq!(ch_ir.sections[0].translation_text, "「超电磁炮」与重点以及甲与乙。");
+        assert!(ch_ir.sections[0].diagnostics.kana_leaks.is_empty());
+        assert!(ch_ir.sections[0].diagnostics.glossary_source_leaks.is_empty());
+        assert!(ch_ir.sections[0].diagnostics.glossary_target_misses.is_empty());
+
+        assert_eq!(ch_ir.sections[1].source_text, "次の行はA & Bの重点確認。");
+        assert_eq!(ch_ir.sections[1].translation_text, "下一行是A & B的重点确认。");
+        assert!(ch_ir.sections[1].diagnostics.kana_leaks.is_empty());
+        assert_eq!(
+            ch_ir.sections[1].diagnostics.glossary_source_leaks,
+            vec!["A & B → 甲与乙"]
+        );
+        assert_eq!(
+            ch_ir.sections[1].diagnostics.glossary_target_misses,
+            vec!["A & B (期望: 甲与乙)"]
+        );
+
+        assert_eq!(ch_ir.aligned_units.len(), 2);
+        assert_eq!(ch_ir.aligned_units[0].unit.source_text, "「超電磁砲」と重点とA & B。");
+        assert_eq!(
+            ch_ir.aligned_units[0].unit.translation_text,
+            "「超电磁炮」与重点以及甲与乙。"
+        );
+        assert_eq!(ch_ir.aligned_units[1].unit.source_text, "次の行はA & Bの重点確認。");
+        assert_eq!(
+            ch_ir.aligned_units[1].unit.translation_text,
+            "下一行是A & B的重点确认。"
+        );
+
+        // Verify legacy chapter (source_doc_json == "") remains completely unchanged
+        let report_legacy = build_report(
+            &conn,
+            novel_id,
+            &case,
+            "legacy",
+            "bootstrap_qa",
+            "live",
+            "mock",
+            1.0,
+            Some(&[1]),
+            &[],
+            None,
+            None,
+            None,
+            &judge_cfg,
+        )
+        .await
+        .expect("build_report succeeds for legacy chapter");
+
+        let ch_leg = &report_legacy.chapters[0];
+        assert_eq!(ch_leg.sections[0].source_text, legacy_src);
+        assert_eq!(ch_leg.sections[0].translation_text, legacy_tr);
+        assert_eq!(ch_leg.aligned_units[0].unit.source_text, legacy_src);
+        assert_eq!(ch_leg.aligned_units[0].unit.translation_text, legacy_tr);
+
+        drop(conn);
     }
 }

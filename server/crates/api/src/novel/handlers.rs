@@ -3,17 +3,18 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
 use common::audit::{AuditEntry, log_audit};
-use common::constants::{chapter_section_status, chapter_status};
+use common::constants::chapter_status;
+use common::doc_ir::ChapterKind;
 use common::entities;
 use common::error::{ApiResponse, AppError, AppResult};
+use common::pipeline_state::PipelineStateStore;
 use crate::auth::middleware::AuthUser;
-use common::splitter::split_by_sentences;
 use crate::state::AppState;
 use common::storage;
 
@@ -89,13 +90,15 @@ pub async fn upload_novel(
     let (filename, extension, file_data) =
         uploaded_file.ok_or_else(|| AppError::BadRequest("no file provided".into()))?;
 
-    // 将原始文件保存到磁盘
+    // 将原始文件保存到磁盘，使用 RAII guard 确保任意后续失败（含解析/序列化/写资产/事务失败）均清理全部落盘文件
+    let mut cleanup = UploadCleanupGuard::new();
     storage::ensure_user_dir(&state.config.upload_dir, &auth_user.user.id)?;
     let storage_path =
         storage::generate_storage_path(&state.config.upload_dir, &auth_user.user.id, &extension);
 
     std::fs::write(&storage_path, &file_data)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to write file: {}", e)))?;
+    cleanup.storage_path = Some(storage_path.clone());
 
     // 解析小说内容（标题、作者、章节、封面）
     let parse_result = parser::parse_novel(&storage_path, &extension).await?;
@@ -104,17 +107,72 @@ pub async fn upload_novel(
     let now = chrono::Utc::now().timestamp();
     let safe_filename = storage::sanitize_filename(&filename);
 
-    // 提取并保存封面图片
+    // 提取并保存封面图片（仅在真正写盘成功时记录 cover_path，避免落库悬空路径）
     let cover_path = if let Some(cover_data) = &parse_result.cover_data {
         let path = storage::generate_cover_path(&state.config.cover_dir, &novel_id);
-        std::fs::create_dir_all(&state.config.cover_dir).ok();
-        std::fs::write(&path, cover_data).ok();
-        Some(path.to_string_lossy().to_string())
+        match std::fs::create_dir_all(&state.config.cover_dir)
+            .and_then(|()| std::fs::write(&path, cover_data))
+        {
+            Ok(()) => {
+                cleanup.cover_path = Some(path.clone());
+                Some(path.to_string_lossy().to_string())
+            }
+            Err(e) => {
+                tracing::warn!(
+                    novel_id = %novel_id,
+                    path = %path.display(),
+                    error = %e,
+                    "failed to write cover image; continuing without cover"
+                );
+                None
+            }
+        }
     } else {
         None
     };
 
-    // 写入 novels 表
+    // 预序列化每章的 Doc IR 与初始翻译状态（在写磁盘资源与入库前校验）
+    let chapter_payloads: Vec<(String, String)> = parse_result
+        .chapters
+        .iter()
+        .map(|chapter| {
+            let source_doc_json = serde_json::to_string(&chapter.doc)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize doc_ir: {}", e)))?;
+            let translation_status = if chapter.doc.kind == ChapterKind::Story {
+                chapter_status::NO_TRANSLATE
+            } else {
+                chapter_status::SKIPPED
+            };
+            Ok((source_doc_json, translation_status.to_string()))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+
+    // 持久化提取出的插图资源
+    if !parse_result.assets.is_empty() {
+        let assets_dir = storage::novel_assets_dir(&state.config.upload_dir, &novel_id);
+        std::fs::create_dir_all(&assets_dir).map_err(|e| {
+            AppError::Internal(anyhow::anyhow!("failed to create assets dir: {}", e))
+        })?;
+        cleanup.assets_dir = Some(assets_dir.clone());
+        for asset in &parse_result.assets {
+            if !storage::is_safe_asset_name(&asset.asset_name) {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "unsafe extracted asset name: {}",
+                    asset.asset_name
+                )));
+            }
+            let asset_path = assets_dir.join(&asset.asset_name);
+            std::fs::write(&asset_path, &asset.data).map_err(|e| {
+                AppError::Internal(anyhow::anyhow!(
+                    "failed to write asset {}: {}",
+                    asset.asset_name,
+                    e
+                ))
+            })?;
+        }
+    }
+
+    // 事务内原子写入 novels 表及 chapters 表（与具体流水线彻底解耦，不再预切 chapter_sections）
     let novel_model = entities::novels::ActiveModel {
         id: Set(novel_id.clone()),
         user_id: Set(auth_user.user.id.clone()),
@@ -126,19 +184,22 @@ pub async fn upload_novel(
         storage_path: Set(storage_path.to_string_lossy().to_string()),
         cover_path: Set(cover_path),
         filesize_bytes: Set(file_data.len() as i64),
-        source_language: Set(None),
+        source_language: Set(parse_result.detected_language.clone()),
         created_at: Set(now),
         updated_at: Set(now),
         series_id: Set(None),
     };
-    novel_model.insert(&state.db).await?;
 
-    // 逐章写入 chapters 表
-    let mut chapter_ids: Vec<String> = Vec::new();
-    for (i, chapter) in parse_result.chapters.iter().enumerate() {
+    let txn = state.db.begin().await?;
+    novel_model.insert(&txn).await?;
+
+    for (i, (chapter, (source_doc_json, translation_status))) in parse_result
+        .chapters
+        .iter()
+        .zip(chapter_payloads)
+        .enumerate()
+    {
         let chapter_id = common::utils::uuid::new_chapter_id();
-        chapter_ids.push(chapter_id.clone());
-
         let normalized_scalar_count = chapter.normalized_text.chars().count() as i64;
 
         let ch = entities::chapters::ActiveModel {
@@ -146,41 +207,22 @@ pub async fn upload_novel(
             novel_id: Set(novel_id.clone()),
             chapter_idx: Set(i as i64),
             title: Set(chapter.title.clone()),
+            translated_title: Set(None),
+            chapter_kind: Set(chapter.doc.kind.as_str().to_string()),
             source_text: Set(chapter.source_text.clone()),
             normalized_text: Set(chapter.normalized_text.clone()),
+            source_doc_json: Set(source_doc_json),
             source_text_scalar_count: Set(normalized_scalar_count),
             summary: Set(None),
             translation_text: Set(String::new()),
-            translation_status: Set(chapter_status::NO_TRANSLATE.into()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(translation_status),
         };
-        ch.insert(&state.db).await?;
+        ch.insert(&txn).await?;
     }
 
-    // Create chapter sections for each chapter
-    let section_target_scalar_count = state.config.section_split_target_scalar_count as usize;
-    for (i, chapter) in parse_result.chapters.iter().enumerate() {
-        let chapter_id = &chapter_ids[i];
-        let splits = split_by_sentences(&chapter.normalized_text, section_target_scalar_count);
-
-        for (j, split) in splits.into_iter().enumerate() {
-            let split_scalar_count = split.source_text.chars().count() as i64;
-            let section = entities::chapter_sections::ActiveModel {
-                id: Set(common::utils::uuid::new_section_id()),
-                chapter_id: Set(chapter_id.clone()),
-                novel_id: Set(novel_id.clone()),
-                section_idx: Set(j as i64),
-                source_text_scalar_start: Set(split.source_text_scalar_start as i64),
-                source_text_scalar_end: Set(split.source_text_scalar_end as i64),
-                source_text: Set(split.source_text),
-                source_text_scalar_count: Set(split_scalar_count),
-                status: Set("active".to_string()),
-                translation_text: Set(String::new()),
-                translation_status: Set(chapter_section_status::NO_TRANSLATE.into()),
-                created_at: Set(now),
-            };
-            section.insert(&state.db).await?;
-        }
-    }
+    txn.commit().await?;
+    cleanup.disarm();
 
     // 审计日志（失败不影响主流程）
     log_audit(
@@ -282,18 +324,11 @@ pub async fn delete_novel(
 ) -> AppResult<Response> {
     let novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
 
-    let path = std::path::Path::new(&novel.storage_path);
-    if path.exists() {
-        std::fs::remove_file(path).ok();
-    }
-    if let Some(cover) = &novel.cover_path {
-        let cover_path = std::path::Path::new(cover);
-        if cover_path.exists() {
-            std::fs::remove_file(cover_path).ok();
-        }
-    }
+    // Business-layer cascade: delete all DB records first so a DB failure never leaves
+    // rows pointing to already-deleted disk files.
 
-    // Business-layer cascade: delete all dependent records before the novel itself.
+    // Delete pipeline_states for this novel
+    PipelineStateStore::delete_by_novel(&state.db, &novel_id).await?;
 
     // Delete translation_jobs by novel_id
     entities::translation_jobs::Entity::delete_many()
@@ -340,6 +375,22 @@ pub async fn delete_novel(
         .exec(&state.db)
         .await?;
 
+    // Remove disk artifacts after DB cascade succeeds
+    let path = std::path::Path::new(&novel.storage_path);
+    if path.exists() {
+        std::fs::remove_file(path).ok();
+    }
+    if let Some(cover) = &novel.cover_path {
+        let cover_path = std::path::Path::new(cover);
+        if cover_path.exists() {
+            std::fs::remove_file(cover_path).ok();
+        }
+    }
+    let assets_dir = storage::novel_assets_dir(&state.config.upload_dir, &novel_id);
+    if assets_dir.exists() {
+        std::fs::remove_dir_all(&assets_dir).ok();
+    }
+
     log_audit(
         &state.db,
         AuditEntry {
@@ -382,15 +433,13 @@ pub async fn download_novel(
     };
 
     let body = axum::body::Body::from(data);
+    let disposition = format_attachment_content_disposition(&novel.source_filename);
     let response = axum::response::Response::builder()
         .status(200)
         .header("Content-Type", content_type)
-        .header(
-            "Content-Disposition",
-            format!("attachment; filename=\"{}\"", novel.source_filename),
-        )
+        .header("Content-Disposition", disposition)
         .body(body)
-        .unwrap();
+        .map_err(|e| AppError::Internal(e.into()))?;
 
     Ok(response)
 }
@@ -423,7 +472,62 @@ pub async fn get_cover(
         .status(200)
         .header("Content-Type", "image/jpeg")
         .body(body)
-        .unwrap();
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+    Ok(response)
+}
+
+#[utoipa::path(
+    get,
+    summary = "获取小说插图资源",
+    path = "/api/v1/novels/{novel_id}/assets/{asset_name}",
+    params(
+        ("novel_id" = String, Path, description = "小说 ID"),
+        ("asset_name" = String, Path, description = "插图资源文件名（如 asset_0001.png）"),
+    ),
+    responses((status = 200, description = "插图静态资源（带强缓存与 nosniff；SVG 附带 CSP sandbox）", content_type = "application/octet-stream")),
+    tag = "小说管理",
+    security(("session" = [])),
+)]
+pub async fn get_novel_asset(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    AxumPath((novel_id, asset_name)): AxumPath<(String, String)>,
+) -> AppResult<Response> {
+    if !storage::is_safe_asset_name(&asset_name) {
+        return Err(AppError::BadRequest("invalid_asset_name".into()));
+    }
+
+    let _novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
+
+    let asset_path =
+        storage::novel_assets_dir(&state.config.upload_dir, &novel_id).join(&asset_name);
+    let data = match std::fs::read(&asset_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::NotFound("asset_not_found".into()));
+        }
+        Err(e) => {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "failed to read asset: {}",
+                e
+            )));
+        }
+    };
+    let mime = parser::image_dim::detect_image_mime(&asset_name, &data);
+
+    let mut builder = axum::response::Response::builder()
+        .status(200)
+        .header("Content-Type", mime)
+        .header("Cache-Control", "private, max-age=31536000, immutable")
+        .header("X-Content-Type-Options", "nosniff");
+    if mime == "image/svg+xml" {
+        builder = builder.header("Content-Security-Policy", "sandbox");
+    }
+
+    let response = builder
+        .body(axum::body::Body::from(data))
+        .map_err(|e| AppError::Internal(e.into()))?;
 
     Ok(response)
 }
@@ -608,4 +712,76 @@ fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
+}
+
+struct UploadCleanupGuard {
+    storage_path: Option<std::path::PathBuf>,
+    cover_path: Option<std::path::PathBuf>,
+    assets_dir: Option<std::path::PathBuf>,
+    disarmed: bool,
+}
+
+impl UploadCleanupGuard {
+    fn new() -> Self {
+        Self {
+            storage_path: None,
+            cover_path: None,
+            assets_dir: None,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for UploadCleanupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(ref p) = self.storage_path {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(ref p) = self.cover_path {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(ref dir) = self.assets_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// 构造 RFC 6266 / RFC 5987 兼容的 `Content-Disposition` 响应头值，保证非 ASCII 文件名
+/// （如 `"你好.epub"`）既不会破坏 HTTP 头部合法性，又能在现代浏览器中保留原始 UTF-8 文件名。
+fn format_attachment_content_disposition(filename: &str) -> String {
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_fallback = if ascii_fallback.is_empty() {
+        "download".to_string()
+    } else {
+        ascii_fallback
+    };
+
+    let mut encoded = String::with_capacity(filename.len() * 3);
+    for &b in filename.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback, encoded
+    )
 }

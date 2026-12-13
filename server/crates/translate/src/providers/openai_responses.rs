@@ -1,4 +1,6 @@
-use anyhow::{anyhow, Result};
+//! 预留的 OpenAI Responses API Provider（尚未接入主流程）。
+#![allow(dead_code)]
+
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;

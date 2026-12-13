@@ -8,6 +8,13 @@ pub mod chapter_status {
     pub const TRANSLATING: &str = "translating";
     pub const TRANSLATED: &str = "translated";
     pub const QA_FAILED: &str = "qa_failed";
+    pub const SKIPPED: &str = "skipped";
+}
+
+pub mod chapter_kind {
+    pub const STORY: &str = "story";
+    pub const ILLUSTRATION: &str = "illustration";
+    pub const META: &str = "meta";
 }
 
 pub mod chapter_section_status {

@@ -314,6 +314,10 @@ mod recover_tests {
             updated_at: Set(now),
             job_kind: Set("premium".into()),
             checkpoint_json: Set(String::new()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            progress_total: Set(0),
+            progress_done: Set(0),
+            progress_unit: Set("block".into()),
         }
         .insert(db)
         .await
@@ -378,6 +382,10 @@ mod recover_tests {
             updated_at: Set(now),
             job_kind: Set("prefetch_chapters".into()),
             checkpoint_json: Set(String::new()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            progress_total: Set(0),
+            progress_done: Set(0),
+            progress_unit: Set("block".into()),
         }
         .insert(&db)
         .await

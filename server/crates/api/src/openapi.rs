@@ -10,7 +10,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    // 25 个 handler：auth(6) + novel(10) + reader(4) + task_man(5)
+    // 26 个 handler：auth(6) + novel(11) + reader(4) + task_man(5)
     paths(
         // auth
         crate::auth::handlers::register_send_code,
@@ -26,6 +26,7 @@ use utoipa::OpenApi;
         crate::novel::handlers::delete_novel,
         crate::novel::handlers::download_novel,
         crate::novel::handlers::get_cover,
+        crate::novel::handlers::get_novel_asset,
         crate::novel::handlers::move_to_folder,
         crate::novel::handlers::create_folder,
         crate::novel::handlers::list_folders,

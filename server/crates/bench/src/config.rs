@@ -216,8 +216,14 @@ mod tests {
         // 校验 llm.example.toml 可以被 LlmConfig 正常解析
         let llm_ex = LlmConfig::from_path(&root.join("llm.example.toml"))
             .expect("parse llm.example.toml");
+        assert!(llm_ex.providers.contains_key("ark_agent_plan"));
+        assert!(llm_ex.providers.contains_key("deepseek"));
         assert!(llm_ex.providers.contains_key("ark"));
-        assert!(llm_ex.providers.contains_key("opencode_go"));
+        let oc = llm_ex.providers.get("opencode_go").expect("opencode_go provider");
+        assert_eq!(
+            oc.headers.get("x-opencode-session").map(String::as_str),
+            Some("{{session_id}}")
+        );
 
         let profiles_dir = root.join("profiles");
         let mut count = 0;
