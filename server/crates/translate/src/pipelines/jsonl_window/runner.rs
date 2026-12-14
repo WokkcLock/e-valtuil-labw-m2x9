@@ -191,8 +191,17 @@ struct WaveItem {
     outcome: Result<ChunkResult, CompleteError>,
 }
 
+/// 一波最多放多少个块：并发数的 8 倍，夹在 16 到 64 之间。
+///
+/// 波结束才落盘、收尾章节、上报进度，所以波不能太大——整本当成一波的话，一本大书要到最后
+/// 才有进度，中途出事丢得也多；也不能太小——波尾在途请求越来越少，并发度会掉下来。
+pub(crate) fn wave_size(concurrency: usize) -> usize {
+    (concurrency.max(1) * 8).clamp(16, 64)
+}
+
 /// 运行整个计划。`queue` 是初始块；返回时 `chapters` 里的条目状态即为最终状态。
 ///
+/// 队列按 [`wave_size`] 分成若干波，每波结束提交一次（落盘、收尾、上报进度）。
 /// - 取消：在途请求不被打断，返回后不再派发；已完成的译文照常保留，`cancelled` 置真。
 /// - 传输层失败：当前这一波结束并提交之后返回 `Err`，之前各波的结果不受影响。
 pub async fn run_waves<S: WaveSink>(
@@ -216,7 +225,9 @@ pub async fn run_waves<S: WaveSink>(
                 cancelled: true,
             });
         }
-        let chunks: Vec<Chunk> = queue.drain(..).collect();
+        // 每波只取队首的若干块；重试块排在队尾，留到后面的波
+        let take = queue.len().min(wave_size(concurrency));
+        let chunks: Vec<Chunk> = queue.drain(..take).collect();
         stats.waves += 1;
 
         // 一个请求撞上传输层错误后，这一波里还没发出的请求不再发出
@@ -591,6 +602,61 @@ mod tests {
         assert!(chapters.iter().all(ChapterRun::is_complete));
         assert_eq!(chapters[0].items[1].dst, "译｜い");
         assert_eq!(completer.call_count(), 2);
+    }
+
+    #[test]
+    fn wave_size_tracks_concurrency_within_bounds() {
+        assert_eq!(wave_size(0), 16, "并发为 0 当作 1");
+        assert_eq!(wave_size(1), 16, "下限 16");
+        assert_eq!(wave_size(4), 32);
+        assert_eq!(wave_size(8), 64);
+        assert_eq!(wave_size(16), 64, "上限 64");
+    }
+
+    #[tokio::test]
+    async fn a_long_queue_is_committed_in_bounded_waves() {
+        // 并发 1 时每波 16 块：40 块的队列分成 16 / 16 / 8 三波，每波结束提交一次，
+        // 前两波之后分别已译 16、32 条——进度和落盘都不必等到整本结束
+        let texts: Vec<String> = (0..40).map(|n| format!("文{n}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let mut chapters = runs(&[refs.as_slice()]);
+        // 预算 1 个字符：每条都「超大」，一条一块
+        let queue = plan_queue(&chapters, 1);
+        assert_eq!(queue.len(), 40, "一条一块");
+        let completer = FakeCompleter::echo();
+        let params = JsonlWindowParams {
+            concurrency: 1,
+            ..JsonlWindowParams::default()
+        };
+        let mut sink = RecordingSink::default();
+
+        let outcome = run_waves(
+            &mut chapters,
+            queue,
+            &completer,
+            &templates(&params),
+            &CompiledGlossary::compile(&[]),
+            &CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .expect("run");
+
+        assert_eq!(outcome.stats.waves, 3);
+        assert_eq!(completer.call_count(), 40);
+        assert!(chapters.iter().all(ChapterRun::is_complete));
+        let translated_after_each_wave: Vec<usize> = sink
+            .commits
+            .iter()
+            .map(|commit| {
+                commit
+                    .iter()
+                    .flatten()
+                    .filter(|st| **st == ItemStatus::Translated)
+                    .count()
+            })
+            .collect();
+        assert_eq!(translated_after_each_wave, [16, 32, 40]);
     }
 
     #[tokio::test]
