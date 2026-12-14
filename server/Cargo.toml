@@ -53,6 +53,11 @@ hex = "0.4"
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 
+# Text matching & tokenization
+aho-corasick = "1"
+tiktoken-rs = "0.12"
+unicode-normalization = "0.1"
+
 # File parsing
 epub = "2"
 zip = { version = "3", default-features = false }

@@ -6,6 +6,9 @@ use utoipa::{IntoParams, ToSchema};
 pub struct StartBody {
     /// 要翻译的小说 ID
     pub novel_id: String,
+    /// 指定翻译流水线（如 `bootstrap_qa`、`jsonl_window`）；不传或留空时用服务配置的 `active_pipeline`
+    #[serde(default)]
+    pub pipeline_name: Option<String>,
 }
 
 /// GET /tasks：分页查询参数。

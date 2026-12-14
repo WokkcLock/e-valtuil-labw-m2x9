@@ -145,7 +145,7 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         ("TocItem", &["id", "chapter_idx", "title", "translation_status"]),
         ("ChapterResponse", &["id", "chapter_idx", "title", "translation_text", "total_chapters"]),
         ("ProgressResponse", &["novel_id", "section_idx", "scroll_y", "updated_at"]),
-        ("StartBody", &["novel_id"]),
+        ("StartBody", &["novel_id", "pipeline_name"]),
     ];
 
     for (schema_name, fields) in required_fields {
@@ -764,4 +764,148 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         !assets_dir.exists(),
         "delete_novel must remove <upload_dir>/assets/<novel_id> from disk"
     );
+}
+
+/// `pipeline_name` 可选但必须是已注册的名称；去重按流水线区分。
+#[tokio::test]
+async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
+    use axum::http::header::COOKIE;
+    use common::constants::premium_job_status;
+    use common::entities::{novels, translation_jobs as J};
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    };
+
+    async fn start(server: &TestServer, cookie: &str, body: Value) -> (u16, Value) {
+        let resp = server
+            .post("/api/v1/tasks")
+            .add_header(COOKIE, cookie)
+            .json(&body)
+            .await;
+        let status = resp.status_code().as_u16();
+        (status, resp.json())
+    }
+
+    let harness = spawn_isolated_harness("bootstrap_qa").await;
+    let (owner_id, owner_cookie) =
+        create_authenticated_user(harness.db(), "owner@example.com").await;
+    let now = chrono::Utc::now().timestamp();
+    let novel_id = common::utils::uuid::new_novel_id();
+    novels::ActiveModel {
+        id: Set(novel_id.clone()),
+        user_id: Set(owner_id.clone()),
+        folder_id: Set(None),
+        title: Set("t".into()),
+        author: Set(None),
+        format: Set("epub".into()),
+        source_filename: Set("t.epub".into()),
+        storage_path: Set("t".into()),
+        cover_path: Set(None),
+        filesize_bytes: Set(0),
+        source_language: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+        series_id: Set(None),
+    }
+    .insert(harness.db())
+    .await
+    .expect("insert novel");
+
+    let message = |body: &Value| body["message"].as_str().unwrap_or_default().to_string();
+
+    // 1. 不指定：沿用配置的 active_pipeline，照原样登记
+    let (status, body) = start(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let first = body["data"]["job_id"].as_str().expect("job_id").to_string();
+
+    // 2. 同一流水线已有活跃任务 → 复用
+    let (status, body) = start(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["job_id"], first, "同一流水线复用已有任务");
+
+    // 3. 别的流水线正在翻译这本小说 → 400
+    let (status, body) = start(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "jsonl_window" }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], 40000);
+    assert!(message(&body).contains("novel_busy"), "{}", message(&body));
+
+    // 4. 未注册的名称 → 400
+    let (status, body) = start(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "nope" }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        message(&body).contains("unknown_pipeline"),
+        "{}",
+        message(&body)
+    );
+
+    let job_count = J::Entity::find()
+        .filter(J::Column::NovelId.eq(&novel_id))
+        .count(harness.db())
+        .await
+        .expect("count jobs");
+    assert_eq!(job_count, 1, "被拒绝的请求不建任务");
+
+    // 5. 旧任务结束后可以指定另一条流水线；名称首尾空白会被裁掉
+    J::Entity::update_many()
+        .col_expr(
+            J::Column::Status,
+            sea_orm::sea_query::Expr::value(premium_job_status::CANCELLED),
+        )
+        .filter(J::Column::Id.eq(&first))
+        .exec(harness.db())
+        .await
+        .expect("cancel first job");
+    let (status, body) = start(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": " jsonl_window " }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let second = body["data"]["job_id"].as_str().expect("job_id").to_string();
+    assert_ne!(second, first);
+    let created = J::Entity::find_by_id(&second)
+        .one(harness.db())
+        .await
+        .expect("query job")
+        .expect("job exists");
+    assert_eq!(created.pipeline_name, "jsonl_window");
+    assert_eq!(created.status, premium_job_status::QUEUED);
+
+    // 6. 留空等价于不指定：此时默认流水线与正在跑的 jsonl_window 不是同一条
+    let (status, body) = start(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "" }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = start(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "jsonl_window" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["job_id"], second);
 }

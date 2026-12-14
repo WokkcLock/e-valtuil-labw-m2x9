@@ -95,11 +95,21 @@ fn main() {
         let llm_client = Arc::new(
             translate::llm_client::LlmClient::with_provider_default_model(cfg_arc.active_provider()),
         );
-        let pipeline = translate::pipeline::build_pipeline(&cfg_arc.active_pipeline)
-            .expect("invalid active_pipeline in backend-config.toml");
+        // 每个任务按自己登记的 pipeline_name 从注册表里选流水线；启动时先确认配置的
+        // active_pipeline 确实已注册，因为它是所有兜底路径的终点
+        let registry = Arc::new(translate::pipeline::default_registry());
+        let active = match registry.get(&cfg_arc.active_pipeline) {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                tracing::error!(error = %err, "invalid active_pipeline in backend-config.toml");
+                eprintln!("invalid active_pipeline in backend-config.toml: {err}");
+                std::process::exit(2);
+            }
+        };
         tracing::info!(
-            active_pipeline = pipeline.name(),
-            "translation pipeline selected"
+            active_pipeline = active.name(),
+            registered = ?registry.names(),
+            "translation pipelines registered"
         );
         let cancel_registry: translate::worker::CancelRegistry =
             Arc::new(tokio::sync::RwLock::new(Default::default()));
@@ -109,17 +119,17 @@ fn main() {
         let cfg2 = Arc::clone(&cfg_arc);
         let llm2 = Arc::clone(&llm_client);
         let cancel2 = Arc::clone(&cancel_registry);
-        let pipe2 = Arc::clone(&pipeline);
+        let registry2 = Arc::clone(&registry);
         let job_queue = Arc::new(translate::worker::JobQueue::spawn(
             worker_count,
             move |job_id: String| {
                 let db = db2.clone();
                 let cfg = Arc::clone(&cfg2);
                 let llm = Arc::clone(&llm2);
-                let pipe = Arc::clone(&pipe2);
+                let registry = Arc::clone(&registry2);
                 let cancel = Arc::clone(&cancel2);
                 async move {
-                    translate::worker::run_job(db, cfg, llm, pipe, job_id, cancel).await;
+                    translate::worker::run_job(db, cfg, llm, registry, job_id, cancel).await;
                 }
             },
         ));

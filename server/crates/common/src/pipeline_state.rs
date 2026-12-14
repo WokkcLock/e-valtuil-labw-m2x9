@@ -1,6 +1,6 @@
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
     sea_query::OnConflict,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -108,6 +108,70 @@ impl PipelineStateStore {
         let res = pipeline_states::Entity::delete_many()
             .filter(pipeline_states::Column::NovelId.eq(novel_id))
             .filter(pipeline_states::Column::PipelineName.eq(pipeline_name))
+            .exec(db)
+            .await?;
+        Ok(res.rows_affected)
+    }
+
+    /// 删除单个状态行（按完整的五元组唯一键），供流水线在某个作用域结算后回收自己的状态。
+    pub async fn delete_one(
+        db: &DatabaseConnection,
+        novel_id: &str,
+        pipeline_name: &str,
+        scope_type: &str,
+        scope_id: &str,
+        state_key: &str,
+    ) -> AppResult<u64> {
+        let res = pipeline_states::Entity::delete_many()
+            .filter(pipeline_states::Column::NovelId.eq(novel_id))
+            .filter(pipeline_states::Column::PipelineName.eq(pipeline_name))
+            .filter(pipeline_states::Column::ScopeType.eq(scope_type))
+            .filter(pipeline_states::Column::ScopeId.eq(scope_id))
+            .filter(pipeline_states::Column::StateKey.eq(state_key))
+            .exec(db)
+            .await?;
+        Ok(res.rows_affected)
+    }
+
+    /// 列出某小说、某流水线、某作用域类型与状态键下已有状态的作用域 id（顺序不定）。
+    pub async fn list_scope_ids(
+        db: &DatabaseConnection,
+        novel_id: &str,
+        pipeline_name: &str,
+        scope_type: &str,
+        state_key: &str,
+    ) -> AppResult<Vec<String>> {
+        pipeline_states::Entity::find()
+            .filter(pipeline_states::Column::NovelId.eq(novel_id))
+            .filter(pipeline_states::Column::PipelineName.eq(pipeline_name))
+            .filter(pipeline_states::Column::ScopeType.eq(scope_type))
+            .filter(pipeline_states::Column::StateKey.eq(state_key))
+            .select_only()
+            .column(pipeline_states::Column::ScopeId)
+            .into_tuple::<String>()
+            .all(db)
+            .await
+            .map_err(AppError::from)
+    }
+
+    /// 删除同一范围内属于这些作用域的状态行，供流水线回收已结算作用域的残留状态。
+    pub async fn delete_scopes(
+        db: &DatabaseConnection,
+        novel_id: &str,
+        pipeline_name: &str,
+        scope_type: &str,
+        state_key: &str,
+        scope_ids: &[String],
+    ) -> AppResult<u64> {
+        if scope_ids.is_empty() {
+            return Ok(0);
+        }
+        let res = pipeline_states::Entity::delete_many()
+            .filter(pipeline_states::Column::NovelId.eq(novel_id))
+            .filter(pipeline_states::Column::PipelineName.eq(pipeline_name))
+            .filter(pipeline_states::Column::ScopeType.eq(scope_type))
+            .filter(pipeline_states::Column::StateKey.eq(state_key))
+            .filter(pipeline_states::Column::ScopeId.is_in(scope_ids.to_vec()))
             .exec(db)
             .await?;
         Ok(res.rows_affected)
@@ -440,6 +504,149 @@ mod tests {
             .unwrap(),
             Some(payload)
         );
+    }
+
+    #[tokio::test]
+    async fn delete_one_removes_only_the_exact_state_key() {
+        let tmp = TempDb::new().await;
+        let db = tmp.conn();
+
+        let payload = SampleState {
+            step: 1,
+            items: vec!["x".into()],
+        };
+        PipelineStateStore::put_json(db, "n1", "pipe_a", "chapter", "ch_1", "items", &payload)
+            .await
+            .unwrap();
+        PipelineStateStore::put_json(db, "n1", "pipe_a", "chapter", "ch_1", "warnings", &payload)
+            .await
+            .unwrap();
+        PipelineStateStore::put_json(db, "n1", "pipe_a", "chapter", "ch_2", "items", &payload)
+            .await
+            .unwrap();
+        PipelineStateStore::put_json(db, "n1", "pipe_b", "chapter", "ch_1", "items", &payload)
+            .await
+            .unwrap();
+
+        let deleted =
+            PipelineStateStore::delete_one(db, "n1", "pipe_a", "chapter", "ch_1", "items")
+                .await
+                .unwrap();
+        assert_eq!(deleted, 1);
+
+        assert_eq!(
+            PipelineStateStore::get_json::<SampleState>(
+                db, "n1", "pipe_a", "chapter", "ch_1", "items"
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            PipelineStateStore::get_json::<SampleState>(
+                db, "n1", "pipe_a", "chapter", "ch_1", "warnings"
+            )
+            .await
+            .unwrap(),
+            Some(payload.clone())
+        );
+        assert_eq!(
+            PipelineStateStore::get_json::<SampleState>(
+                db, "n1", "pipe_a", "chapter", "ch_2", "items"
+            )
+            .await
+            .unwrap(),
+            Some(payload.clone())
+        );
+        assert_eq!(
+            PipelineStateStore::get_json::<SampleState>(
+                db, "n1", "pipe_b", "chapter", "ch_1", "items"
+            )
+            .await
+            .unwrap(),
+            Some(payload)
+        );
+
+        // 键不存在（或已删除）时安全返回 0
+        let deleted_again =
+            PipelineStateStore::delete_one(db, "n1", "pipe_a", "chapter", "ch_1", "items")
+                .await
+                .unwrap();
+        assert_eq!(deleted_again, 0);
+    }
+
+    #[tokio::test]
+    async fn list_scope_ids_and_delete_scopes_stay_within_their_range() {
+        let tmp = TempDb::new().await;
+        let db = tmp.conn();
+        let payload = SampleState {
+            step: 1,
+            items: vec!["x".into()],
+        };
+        for (novel, pipe, scope_type, scope_id, key) in [
+            ("n1", "pipe_a", "chapter", "ch_1", "items"),
+            ("n1", "pipe_a", "chapter", "ch_2", "items"),
+            ("n1", "pipe_a", "chapter", "ch_3", "items"),
+            ("n1", "pipe_a", "chapter", "ch_1", "warnings"),
+            ("n1", "pipe_a", "novel", "n1", "items"),
+            ("n1", "pipe_b", "chapter", "ch_9", "items"),
+            ("n2", "pipe_a", "chapter", "ch_8", "items"),
+        ] {
+            PipelineStateStore::put_json(db, novel, pipe, scope_type, scope_id, key, &payload)
+                .await
+                .unwrap();
+        }
+
+        let mut listed = PipelineStateStore::list_scope_ids(db, "n1", "pipe_a", "chapter", "items")
+            .await
+            .unwrap();
+        listed.sort();
+        assert_eq!(listed, vec!["ch_1", "ch_2", "ch_3"], "只列出同一五元组范围内的作用域");
+        assert!(
+            PipelineStateStore::list_scope_ids(db, "n_none", "pipe_a", "chapter", "items")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            PipelineStateStore::delete_scopes(db, "n1", "pipe_a", "chapter", "items", &[])
+                .await
+                .unwrap(),
+            0,
+            "空列表不发删除"
+        );
+        let deleted = PipelineStateStore::delete_scopes(
+            db,
+            "n1",
+            "pipe_a",
+            "chapter",
+            "items",
+            &["ch_2".to_owned(), "ch_3".to_owned(), "ch_missing".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted, 2, "不存在的作用域不计入");
+
+        let remaining = PipelineStateStore::list_scope_ids(db, "n1", "pipe_a", "chapter", "items")
+            .await
+            .unwrap();
+        assert_eq!(remaining, vec!["ch_1"]);
+        // 相邻范围不受影响
+        for (novel, pipe, scope_type, scope_id, key) in [
+            ("n1", "pipe_a", "chapter", "ch_1", "warnings"),
+            ("n1", "pipe_a", "novel", "n1", "items"),
+            ("n1", "pipe_b", "chapter", "ch_9", "items"),
+            ("n2", "pipe_a", "chapter", "ch_8", "items"),
+        ] {
+            assert_eq!(
+                PipelineStateStore::get_json::<SampleState>(db, novel, pipe, scope_type, scope_id, key)
+                    .await
+                    .unwrap(),
+                Some(payload.clone()),
+                "{novel}/{pipe}/{scope_type}/{scope_id}/{key} 应保留"
+            );
+        }
     }
 
     #[tokio::test]

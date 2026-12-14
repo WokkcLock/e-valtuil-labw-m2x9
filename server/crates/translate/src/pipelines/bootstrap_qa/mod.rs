@@ -117,7 +117,7 @@ impl TranslationPipeline for BootstrapQaPipeline {
 
             // 4. 未取消且全部 story 章节 settled（无 no_translate/translating/premium_translate_running）时标当前 job 为 done
             if !ctx.cancel.is_cancelled() && all_chapters_settled(&ctx.db, &ctx.novel_id).await? {
-                mark_job_done_by_id(&ctx.db, &ctx.novel_id, &ctx.job_id).await?;
+                crate::contract::mark_job_done(&ctx.db, &ctx.novel_id, &ctx.job_id).await?;
             }
             Ok(())
         }
@@ -178,22 +178,17 @@ pub async fn ensure_story_chapter_sections(
     db: &DatabaseConnection,
     novel_id: &str,
 ) -> AppResult<()> {
-    use crate::contract::{ChapterTranslationInput, resolve_chapter_source_doc};
+    use crate::contract::{
+        ChapterTranslationInput, load_pending_story_chapters, resolve_chapter_source_doc,
+    };
     use common::entities::{chapter_sections as S, chapters as C};
     use sea_orm::sea_query::Expr;
     use sea_orm::{
         ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-        QueryOrder, TransactionTrait,
+        TransactionTrait,
     };
 
-    let chapters = C::Entity::find()
-        .filter(C::Column::NovelId.eq(novel_id))
-        .filter(C::Column::ChapterKind.eq(chapter_kind::STORY))
-        .filter(C::Column::TranslationStatus.ne(chapter_status::SKIPPED))
-        .filter(C::Column::TranslationStatus.ne(chapter_status::TRANSLATED))
-        .order_by_asc(C::Column::ChapterIdx)
-        .all(db)
-        .await?;
+    let chapters = load_pending_story_chapters(db, novel_id).await?;
 
     for ch in chapters {
         let existing_count = S::Entity::find()
@@ -386,31 +381,6 @@ async fn all_chapters_settled(db: &DatabaseConnection, novel_id: &str) -> AppRes
     Ok(unsettled == 0)
 }
 
-/// 把指定 `job_id`（且归属 `novel_id`）的 premium job 标记为 done（不覆盖已 cancelled/failed 的任务）
-async fn mark_job_done_by_id(
-    db: &DatabaseConnection,
-    novel_id: &str,
-    job_id: &str,
-) -> AppResult<()> {
-    use common::entities::translation_jobs as J;
-    use sea_orm::sea_query::Expr;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-    let now = chrono::Utc::now().timestamp();
-    J::Entity::update_many()
-        .col_expr(J::Column::Status, Expr::value(premium_job_status::DONE))
-        .col_expr(J::Column::UpdatedAt, Expr::value(now))
-        .filter(J::Column::Id.eq(job_id))
-        .filter(J::Column::NovelId.eq(novel_id))
-        .filter(J::Column::JobKind.eq("premium"))
-        .filter(J::Column::Status.is_not_in([
-            premium_job_status::CANCELLED,
-            premium_job_status::FAILED,
-        ]))
-        .exec(db)
-        .await?;
-    Ok(())
-}
-
 /// 把 novel 下未处于 cancelled/failed 的 premium job 标记为 done
 #[cfg_attr(not(test), allow(dead_code))]
 async fn mark_job_done(db: &DatabaseConnection, novel_id: &str) -> AppResult<()> {
@@ -433,167 +403,8 @@ async fn mark_job_done(db: &DatabaseConnection, novel_id: &str) -> AppResult<()>
 }
 
 #[cfg(test)]
-pub mod test_support {
-    use sea_orm::DatabaseConnection;
-    use common::db;
-
-    fn test_db_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join("elab-test-dbs")
-    }
-
-    /// 建一个跑过 migration 的临时 DB（文件型，唯一路径避免测试间污染）。
-    pub async fn setup_test_db() -> DatabaseConnection {
-        static CLEANED: std::sync::Once = std::sync::Once::new();
-        CLEANED.call_once(clean_stale_test_dbs);
-        let dir = test_db_dir();
-        std::fs::create_dir_all(&dir).ok();
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let thread_id = format!("{:?}", std::thread::current().id());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = dir.join(format!("test_{nanos}_{seq}_{thread_id}.db"));
-        let url = format!("sqlite:{}?mode=rwc", path.display());
-        db::init_db(&url).await.expect("init test db failed")
-    }
-
-    /// 清理 `dir` 下 mtime 早于 `cutoff` 的测试库（`test_*.db*` / `premium_test.db*`）。
-    /// 抽成接 `cutoff` 的自由函数便于独立测试（用独立子目录，不干扰并发测试的 tmp-dir）。
-    pub fn clean_stale_test_dbs_in(dir: &str, cutoff: std::time::SystemTime) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for e in entries.flatten() {
-            let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
-            let is_test_db = (name.starts_with("test_") || name.starts_with("premium_test"))
-                && (name.ends_with(".db")
-                    || name.ends_with(".db-shm")
-                    || name.ends_with(".db-wal"));
-            if !is_test_db {
-                continue;
-            }
-            // 只删早于 cutoff 的（本次 cargo test 新建的 mtime 很新，不会被误删）
-            if let Ok(meta) = e.metadata() {
-                if let Ok(modified) = meta.modified() {
-                    if modified <= cutoff {
-                        let _ = std::fs::remove_file(e.path());
-                    }
-                }
-            }
-        }
-    }
-
-    /// 清理临时目录下 >60s 的旧测试库（setup_test_db 的 Once 入口）。
-    fn clean_stale_test_dbs() {
-        let cutoff = std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(60))
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let dir = test_db_dir();
-        if let Some(s) = dir.to_str() {
-            clean_stale_test_dbs_in(s, cutoff);
-        }
-    }
-
-    /// 构造指向不可达本地地址的测试用 `LlmClient` 与 `Config`（用于验证无 LLM 调用路径）。
-    pub fn dummy_llm_and_config() -> (
-        std::sync::Arc<crate::llm_client::LlmClient>,
-        std::sync::Arc<common::config::Config>,
-    ) {
-        let llm_cfg = common::config::LlmConfig::from_toml_str(
-            r#"
-[llm]
-active_provider = "dummy"
-
-[providers.dummy]
-type = "openai_chat"
-base_url = "http://127.0.0.1:1"
-api_key = "test-key"
-default_model = "dummy-model"
-timeout_seconds = 1
-"#,
-        )
-        .expect("parse dummy llm config");
-        let config = llm_cfg
-            .to_translation_config("dummy", "bootstrap_qa")
-            .expect("build dummy config");
-        let client =
-            crate::llm_client::LlmClient::with_provider_default_model(config.active_provider());
-        (std::sync::Arc::new(client), std::sync::Arc::new(config))
-    }
-}
-
-#[cfg(test)]
-mod test_support_tests {
-    use super::test_support::setup_test_db;
-    use common::entities::novels;
-    use sea_orm::{ActiveModelTrait, EntityTrait, ActiveValue::Set};
-
-    #[tokio::test]
-    async fn setup_test_db_runs_migrations() {
-        let db = setup_test_db().await;
-        let now = chrono::Utc::now().timestamp();
-        let am = novels::ActiveModel {
-            id: Set("n_test_smoke".into()),
-            user_id: Set("u".into()),
-            folder_id: Set(None),
-            title: Set("t".into()),
-            author: Set(None),
-            format: Set("epub".into()),
-            source_filename: Set("t.epub".into()),
-            storage_path: Set("t".into()),
-            cover_path: Set(None),
-            filesize_bytes: Set(0),
-            source_language: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-            series_id: Set(None),
-        };
-        am.insert(&db).await.expect("insert novel");
-        let one = novels::Entity::find_by_id("n_test_smoke").one(&db).await.unwrap();
-        assert!(one.is_some(), "novel 应能查回，说明 migration 已跑通");
-    }
-
-    #[test]
-    fn clean_stale_removes_old_test_dbs_keeps_others() {
-        use super::test_support::clean_stale_test_dbs_in;
-        use std::time::SystemTime;
-        // 独立子目录，避免干扰并发测试目录
-        let dir = std::env::temp_dir().join(format!(
-            "elab-clean-test-{}",
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let dir = dir.to_string_lossy().to_string();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(format!("{dir}/test_old.db"), b"").unwrap();
-        std::fs::write(format!("{dir}/test_old.db-wal"), b"").unwrap();
-        std::fs::write(format!("{dir}/premium_test.db"), b"").unwrap();
-        std::fs::write(format!("{dir}/keep.json"), b"").unwrap();
-        std::fs::write(format!("{dir}/other.txt"), b"").unwrap();
-
-        // cutoff = now → mtime ≤ now 的 test_*/premium_test 库被删；非 db 文件保留
-        clean_stale_test_dbs_in(&dir, SystemTime::now());
-
-        let remaining: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        assert!(!remaining.iter().any(|s| s == "test_old.db"), "旧 test db 应删");
-        assert!(!remaining.iter().any(|s| s == "test_old.db-wal"), "旧 db-wal 应删");
-        assert!(!remaining.iter().any(|s| s == "premium_test.db"), "premium_test.db 应删");
-        assert!(remaining.iter().any(|s| s == "keep.json"), "非 db 文件应保留");
-        assert!(remaining.iter().any(|s| s == "other.txt"), "非 test_ 前缀文件应保留");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-}
-
-#[cfg(test)]
 mod resume_helpers_tests {
-    use super::test_support::setup_test_db;
+    use crate::test_support::setup_test_db;
     use super::{
         all_chapters_settled, ensure_story_chapter_sections, mark_job_done, reset_failed_sections,
         sync_novel_job_progress,
@@ -1339,7 +1150,7 @@ mod resume_helpers_tests {
 
     #[tokio::test]
     async fn cancelled_pipeline_run_and_mark_job_done_preserve_cancelled_status() {
-        use super::test_support::dummy_llm_and_config;
+        use crate::test_support::dummy_llm_and_config;
         use super::BootstrapQaPipeline;
         use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
         use crate::pipelines::bootstrap_qa::bootstrap::CheckpointState;
@@ -1471,7 +1282,7 @@ mod resume_helpers_tests {
 
     #[tokio::test]
     async fn bootstrap_qa_pipeline_run_lazily_initializes_sections_and_reports_progress() {
-        use super::test_support::dummy_llm_and_config;
+        use crate::test_support::dummy_llm_and_config;
         use super::BootstrapQaPipeline;
         use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
         use crate::pipelines::bootstrap_qa::bootstrap::CheckpointState;

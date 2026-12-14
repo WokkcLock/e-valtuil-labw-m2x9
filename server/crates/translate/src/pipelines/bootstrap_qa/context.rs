@@ -96,7 +96,7 @@ mod tests {
         glossary_term_type,
     };
     use common::entities::glossary_entries as OrmGlossaryEntry;
-    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
+    use crate::test_support::setup_test_db;
     use common::utils::uuid::new_glossary_entry_id;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 

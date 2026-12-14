@@ -542,7 +542,7 @@ mod tests {
     use super::{finalize_chapter_status, load_pending_sections, mark_segment_failed, persist_segment};
     use common::constants::{chapter_kind, chapter_section_status, chapter_status};
     use common::entities::{chapter_sections, chapters, novels};
-    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
+    use crate::test_support::setup_test_db;
     use crate::pipelines::bootstrap_qa::types::{TranslationOutput, TranslatedSection};
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, ActiveValue::Set};
 
@@ -1132,7 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn resume_selected_chapters_skips_illustration_meta_and_skipped_chapters() {
         use super::Orchestrator;
-        use crate::pipelines::bootstrap_qa::test_support::dummy_llm_and_config;
+        use crate::test_support::dummy_llm_and_config;
         use tokio_util::sync::CancellationToken;
 
         let db = setup_test_db().await;

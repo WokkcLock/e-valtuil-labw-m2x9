@@ -5,3 +5,6 @@ pub mod pipelines;
 pub mod providers;
 pub mod rate_limiter;
 pub mod worker;
+
+#[cfg(test)]
+mod test_support;

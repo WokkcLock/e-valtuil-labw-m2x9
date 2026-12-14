@@ -26,8 +26,11 @@ use crate::state::AppState;
 
 /// POST /tasks：建 job(queued) + enqueue + 去重。
 ///
-/// 去重规则：同 novel 已有 status 处于 queued/running/bootstrap/translating 的 premium job，
-/// 直接返回该 job_id，避免重复入队。
+/// 流水线：请求里的 `pipeline_name` 必须是已注册的名称；不传或留空时用配置的 `active_pipeline`。
+///
+/// 去重规则：同 novel 已有**同一流水线**的活跃 job（queued/running/bootstrap/translating）时，
+/// 直接返回该 job_id，避免重复入队；已有别的流水线的活跃 job 时返回 BadRequest——
+/// 两条流水线会同时改写同一批章节的译文，不能并行。
 #[utoipa::path(
     post,
     summary = "触发任务",
@@ -51,8 +54,23 @@ pub async fn start(
         return Err(AppError::Forbidden("novel_not_owned".into()));
     }
 
+    // 请求显式指定的流水线必须已注册；未指定时沿用配置的 active_pipeline（历史行为，原样记录）
+    let pipeline_name = match body.pipeline_name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            if !translate::pipeline::is_registered(name) {
+                return Err(AppError::BadRequest(format!("unknown_pipeline: {name}")));
+            }
+            name.to_owned()
+        }
+        _ => match state.config.active_pipeline.trim() {
+            "" => "bootstrap_qa".to_string(),
+            name => name.to_owned(),
+        },
+    };
+
     // 去重：查同 novel 的活跃 premium job
-    let existing = J::Entity::find()
+    let active_pipeline = state.config.active_pipeline.trim();
+    let active_jobs = J::Entity::find()
         .filter(J::Column::NovelId.eq(&body.novel_id))
         .filter(J::Column::JobKind.eq("premium"))
         .filter(J::Column::Status.is_in(vec![
@@ -62,20 +80,25 @@ pub async fn start(
             premium_job_status::TRANSLATING,
         ]))
         .order_by_desc(J::Column::CreatedAt)
-        .one(&state.db)
+        .all(&state.db)
         .await?;
 
-    let job_id = if let Some(j) = existing {
-        // 已有活跃 job → 复用，不再新建
-        j.id
+    let job_id = if let Some(j) = active_jobs
+        .iter()
+        .find(|j| job_runs_pipeline(j, active_pipeline) == pipeline_name)
+    {
+        // 同一流水线已有活跃 job → 复用，不再新建
+        j.id.clone()
+    } else if let Some(j) = active_jobs.first() {
+        // 别的流水线正在翻译这本小说 → 不能并行
+        return Err(AppError::BadRequest(format!(
+            "novel_busy: pipeline '{}' is already running on this novel",
+            job_runs_pipeline(j, active_pipeline)
+        )));
     } else {
         // 逐字段构造（translation_jobs ActiveModel 不支持 ..Default::default()）
         let id = common::utils::uuid::new_translation_job_id();
         let now = chrono::Utc::now().timestamp();
-        let pipeline_name = match state.config.active_pipeline.trim() {
-            "" => "bootstrap_qa".to_string(),
-            name => name.to_string(),
-        };
         J::ActiveModel {
             id: Set(id.clone()),
             user_id: Set(auth_user.user.id.clone()),
@@ -102,6 +125,16 @@ pub async fn start(
         "job_id": job_id,
         "status": premium_job_status::QUEUED,
     })))
+}
+
+/// 任务实际会执行的流水线名称：登记为空的历史任务按配置的 `active_pipeline` 计。
+fn job_runs_pipeline<'a>(job: &'a J::Model, active_pipeline: &'a str) -> &'a str {
+    let name = translate::pipeline::effective_pipeline_name(&job.pipeline_name, active_pipeline);
+    if name.is_empty() {
+        "bootstrap_qa"
+    } else {
+        name
+    }
 }
 
 /// GET /tasks/{id}：job 详情 + 章节 section 粒度翻译进度。

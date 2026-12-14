@@ -1,24 +1,30 @@
 //! 翻译流水线统一契约与注册表。
 //!
 //! 任何新的翻译流水线（如两阶段润色、多 Agent 反思审校、整章直翻等）只需：
-//! 1. 在 `crates/translate/src/` 下新增模块并实现 [`TranslationPipeline`]；
+//! 1. 在 `crates/translate/src/pipelines/<name>/` 下新增模块并实现 [`TranslationPipeline`]；
 //! 2. 在 [`default_registry`] 中注册唯一名称（如 `"my_pipeline"`）；
 //! 3. 在 `crates/bench/profiles/*.toml` 里写 `pipeline = "my_pipeline"` 即可直接参与评测。
 //!
-//! ## 数据库读写契约（供 `bench` 评测与 `api` 阅读器统一消费）
-//! - **输入**（均已在 `ctx.db` 就绪）：
-//!   - `novels`（小说元信息）
-//!   - `chapters`（每章原文 `source_text` / 归一化文本 `normalized_text` / `chapter_idx`）
-//!   - `chapter_sections`（按句切分好的最小原子段 `source_text` / `section_idx`）
-//! - **输出约定**：
-//!   - **必写**：整章译文写入 `chapters.translation_text` 与 `chapters.translation_status`
-//!     （`"translated"` / `"qa_failed"`）。
-//!   - **推荐（section 粒度流水线）**：同步写入 `chapter_sections.translation_text` 与
-//!     `chapter_sections.translation_status`（`"translated"` / `"failed"`），`bench` 将按段逐一对照；
-//!     若你的流水线是整章直翻不走 section 切分，只写 `chapters.translation_text` 也可正常生成报告。
-//!   - **可选（预分析/术语）**：写入 `novels.source_language` 与 `glossary_entries`
-//!     （`scope_type = "novel"`, `scope_id = ctx.novel_id`），`bench` 会自动展示并统计术语命中率。
-//! - **取消协作**：在关键检查点检查 `ctx.cancel.is_cancelled()`，被取消时尽快安全退出。
+//! ## 目录约定
+//! - crate 根目录放契约与基础设施（[`contract`](crate::contract)、
+//!   [`llm_client`](crate::llm_client)、[`worker`](crate::worker) 等），
+//!   `pipelines/` 下每个目录是一条独立流水线。
+//! - 流水线可以依赖根目录模块；根目录模块不得依赖具体流水线（注册表除外）；流水线之间不得互相依赖。
+//!
+//! ## 输入输出契约（详见 [`crate::contract`]）
+//! - **前向**：`contract::load_pending_story_chapters` 取待翻译章节，
+//!   `contract::resolve_chapter_source_doc` + `ChapterTranslationInput::from_doc` 得到块粒度输入。
+//! - **后向**：最终译文经 `contract::persist_chapter_translation` 清洗后写入
+//!   `chapters.translation_text` / `translation_doc_json` / `translation_status`
+//!   （`"translated"` / `"qa_failed"`），`bench` 按 `translation_doc_json` 的 span 对齐评测。
+//! - **私有状态**：中间态只写 `pipeline_states`（`common::pipeline_state::PipelineStateStore`），
+//!   不得借用其他流水线的表（`chapter_sections` 归 `bootstrap_qa` 私有）。
+//! - **可选（预分析/术语）**：可写入 `novels.source_language` 与 `glossary_entries`
+//!   （`scope_type = "novel"`, `scope_id = ctx.novel_id`），`bench` 会自动展示并统计术语命中率。
+//! - **任务**：进度走 `contract::report_job_progress`，全部结算后调用 `contract::mark_job_done`。
+//! - **按任务选流水线**：`worker::run_job` 用 `translation_jobs.pipeline_name` 从注册表解析执行器
+//!   （为空 → `config.active_pipeline`；未注册 → 告警并回退）。`POST /tasks` 可选传 `pipeline_name`。
+//! - **取消协作**：在关键检查点检查 `ctx.cancel.is_cancelled()`，被取消时提交已完成部分后尽快安全退出。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,7 +36,7 @@ use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm_client::LlmClient;
-use crate::pipelines::BootstrapQaPipeline;
+use crate::pipelines::{BootstrapQaPipeline, JsonlWindowPipeline};
 
 /// 控制单次流水线运行的范围与可选参数。
 #[derive(Debug, Clone)]
@@ -39,7 +45,7 @@ pub struct PipelineRunOptions {
     pub retry_failed: bool,
     /// `None` = 翻译全书（生产默认）；`Some(vec)` = 仅翻译指定的 0-based 章节索引（bench 切片快跑）
     pub target_chapters: Option<Vec<usize>>,
-    /// true = 若流水线包含预分析（Bootstrap）阶段，跑完该阶段即返回；无预分析阶段可直接返回 Ok
+    /// true = 若流水线包含预分析阶段（Bootstrap、术语提取等），跑完该阶段即返回；无预分析阶段可直接返回 Ok
     pub bootstrap_only: bool,
     /// 透传给具体流水线的自定义实验参数（由 profile TOML 的 `[pipeline_params]` 转换而来）
     pub params: serde_json::Value,
@@ -107,6 +113,20 @@ impl PipelineRegistry {
         })
     }
 
+    /// 已注册则返回实例；名称不会自动去除首尾空白。
+    pub fn get_if_registered(&self, name: &str) -> Option<Arc<dyn TranslationPipeline>> {
+        self.pipelines.get(name).cloned()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.pipelines.contains_key(name)
+    }
+
+    /// 已注册的名称，按字典序。
+    pub fn names(&self) -> Vec<&'static str> {
+        self.pipelines.keys().copied().collect()
+    }
+
     pub fn list(&self) -> Vec<(&'static str, &'static str)> {
         self.pipelines
             .values()
@@ -125,6 +145,7 @@ impl Default for PipelineRegistry {
 pub fn default_registry() -> PipelineRegistry {
     let mut reg = PipelineRegistry::new();
     reg.register(BootstrapQaPipeline);
+    reg.register(JsonlWindowPipeline);
     reg
 }
 
@@ -133,12 +154,29 @@ pub fn build_pipeline(name: &str) -> anyhow::Result<Arc<dyn TranslationPipeline>
     default_registry().get(name)
 }
 
+/// `name`（去除首尾空白后）是否为默认注册表里的流水线。
+pub fn is_registered(name: &str) -> bool {
+    default_registry().contains(name.trim())
+}
+
+/// 任务 / 请求实际使用的流水线名称：登记了名称就用登记的，否则沿用配置的 `active_pipeline`。
+///
+/// 返回的字符串借用自两个入参之一；两者都为空白时返回空串，由调用方决定兜底值。
+pub fn effective_pipeline_name<'a>(stored: &'a str, active: &'a str) -> &'a str {
+    let stored = stored.trim();
+    if !stored.is_empty() {
+        stored
+    } else {
+        active.trim()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn registry_contains_bootstrap_qa_and_rejects_unknown() {
+    fn registry_lists_builtin_pipelines_and_rejects_unknown() {
         let reg = default_registry();
         let p = reg
             .get("bootstrap_qa")
@@ -146,9 +184,63 @@ mod tests {
         assert_eq!(p.name(), "bootstrap_qa");
         assert!(!p.description().is_empty());
 
+        let p = reg
+            .get("jsonl_window")
+            .expect("jsonl_window should be registered");
+        assert_eq!(p.name(), "jsonl_window");
+        assert!(!p.description().is_empty());
+
+        let listed: Vec<(&str, &str)> = reg.list();
+        assert_eq!(
+            listed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            vec!["bootstrap_qa", "jsonl_window"],
+            "按名称排序"
+        );
+
         let err = reg.get("nonexistent_pipeline").err().unwrap();
         let msg = err.to_string();
         assert!(msg.contains("nonexistent_pipeline"));
         assert!(msg.contains("bootstrap_qa"));
+        assert!(msg.contains("jsonl_window"));
+
+        assert_eq!(
+            build_pipeline("jsonl_window").unwrap().name(),
+            "jsonl_window"
+        );
+    }
+
+    #[test]
+    fn lookup_helpers_trim_only_where_documented() {
+        assert!(is_registered(" jsonl_window "));
+        assert!(!is_registered("nonexistent_pipeline"));
+        assert_eq!(
+            default_registry().names(),
+            vec!["bootstrap_qa", "jsonl_window"]
+        );
+        assert!(
+            default_registry()
+                .get_if_registered("bootstrap_qa")
+                .is_some()
+        );
+        assert!(
+            default_registry()
+                .get_if_registered(" bootstrap_qa ")
+                .is_none(),
+            "精确匹配，不替调用方修剪名称"
+        );
+
+        assert_eq!(
+            effective_pipeline_name(" jsonl_window ", "bootstrap_qa"),
+            "jsonl_window"
+        );
+        assert_eq!(
+            effective_pipeline_name("   ", " bootstrap_qa "),
+            "bootstrap_qa"
+        );
+        assert_eq!(
+            effective_pipeline_name("", ""),
+            "",
+            "都为空时交给调用方兜底"
+        );
     }
 }

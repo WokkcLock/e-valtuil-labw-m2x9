@@ -254,6 +254,46 @@ mod tests {
         assert!(count >= 4, "expected bundled profiles + example.toml");
     }
 
+    /// 自带的 profile 必须指向已注册的流水线，`[pipeline_params]` 也必须是该流水线认得的键。
+    #[test]
+    fn bundled_profiles_name_registered_pipelines_and_ship_valid_params() {
+        let root = bench_root();
+        let registry = translate::pipeline::default_registry();
+        let mut seen_jsonl_window = false;
+        for entry in std::fs::read_dir(root.join("profiles")).expect("read profiles dir") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let (profile, _) =
+                ProfileConfig::load(&root, path.to_str().unwrap()).expect("parse profile");
+            assert!(
+                registry.contains(&profile.pipeline),
+                "{} names an unregistered pipeline {:?}",
+                path.display(),
+                profile.pipeline
+            );
+            if profile.pipeline == "jsonl_window" {
+                let params =
+                    translate::pipelines::jsonl_window::params::JsonlWindowParams::from_value(
+                        &profile.pipeline_params_json(),
+                    )
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{} has [pipeline_params] rejected by jsonl_window: {err:?}",
+                            path.display()
+                        )
+                    });
+                seen_jsonl_window = true;
+                let _ = params;
+            }
+        }
+        assert!(
+            seen_jsonl_window,
+            "a jsonl_window example profile should ship"
+        );
+    }
+
     #[test]
     fn judge_config_defaults_concurrency_cache_and_ref_pairwise() {
         let cfg = JudgeConfig::default();

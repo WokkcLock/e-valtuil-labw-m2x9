@@ -528,7 +528,7 @@ mod tests {
     use common::entities::{glossary_entries as OrmGlossaryEntry, novels as OrmNovel,
         translation_jobs as OrmTranslationJob};
     use crate::pipelines::bootstrap_qa::bootstrap::BootstrapState;
-    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
+    use crate::test_support::setup_test_db;
     // bootstrap_agent 是 bootstrap mod 的私有子模块，tests 同属 bootstrap，
     // 可通过 super:: 相对路径访问其 pub 项。
     use super::bootstrap_agent::CharacterEntry;
@@ -820,7 +820,7 @@ mod tests {
     #[tokio::test]
     async fn do_bootstrap_leaves_illustration_and_meta_chapters_skipped_and_excludes_from_sampling() {
         use super::{BootStrapNode, mark_story_chapters_bootstrap_running};
-        use crate::pipelines::bootstrap_qa::test_support::dummy_llm_and_config;
+        use crate::test_support::dummy_llm_and_config;
         use common::constants::{chapter_kind, chapter_status};
         use common::entities::chapters as OrmChapter;
         use tokio_util::sync::CancellationToken;
@@ -934,7 +934,7 @@ mod tests {
     #[tokio::test]
     async fn do_bootstrap_on_illustration_only_novel_finishes_without_llm_and_keeps_skipped() {
         use super::{BootStrapNode, parse_checkpoint_json_str};
-        use crate::pipelines::bootstrap_qa::test_support::dummy_llm_and_config;
+        use crate::test_support::dummy_llm_and_config;
         use common::constants::{chapter_kind, chapter_status};
         use common::entities::chapters as OrmChapter;
         use tokio_util::sync::CancellationToken;

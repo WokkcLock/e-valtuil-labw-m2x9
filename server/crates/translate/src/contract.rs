@@ -1,13 +1,34 @@
 //! 翻译流水线统一输入/输出契约与守门落库器。
 //!
-//! 所有 `TranslationPipeline` 实现、评测器（`bench`）与阅读器消费端共享此契约：
-//! - 输入：[`ChapterTranslationInput`] 将 [`ChapterDocument`] 按结构锚点（标题、场景分隔、插画、引文组）
-//!   划分为多个 [`AnchorGroup`]，同组内允许自由合段/拆段，跨组禁止合并。
-//! - 输出：[`ChapterTranslationOutput`] 通过有序不重叠的 [`TranslationSpan`] 描述译文块映射，
-//!   并在 [`validate_and_sanitize_output`] / [`persist_chapter_translation`] 落库前强制校验与清洗行内微标记。
+//! `translate` crate 的根目录放契约与基础设施，`pipelines/` 下每个目录是一条独立流水线。
+//! 任何 [`TranslationPipeline`](crate::pipeline::TranslationPipeline) 实现、评测器（`bench`）与
+//! 阅读器消费端共享此文件：
+//!
+//! # 前向契约（原文 → 流水线输入）
+//! - [`resolve_chapter_source_doc`]：把 `chapters` 行还原为 [`ChapterDocument`]（无 `source_doc_json`
+//!   的老章节走纯文本兼容解析）。
+//! - [`load_story_chapters`] / [`load_pending_story_chapters`]：按 `chapter_idx` 升序列出 story 章节，
+//!   后者再排除 `skipped` / `translated`。
+//! - [`ChapterTranslationInput::from_doc`]：把文档按结构锚点（标题、场景分隔、插画、引文组）划分为
+//!   [`AnchorGroup`]，同组内允许自由合段/拆段，跨组禁止合并；
+//!   [`ChapterTranslationInput::iter_blocks`] 给出块粒度的可译单元。
+//!
+//! # 后向契约（流水线输出 → 数据库）
+//! - [`ChapterTranslationOutput`] 通过有序不重叠的 [`TranslationSpan`] 描述译文块映射，
+//!   [`validate_and_sanitize_output`] / [`persist_chapter_translation`] 在落库前强制校验并清洗行内微标记，
+//!   写入 `chapters.translated_title` / `translation_doc_json` / `translation_text` / `translation_status`。
+//! - 流水线私有中间态只写 `pipeline_states`（见 `common::pipeline_state::PipelineStateStore`），
+//!   按 `(pipeline_name, scope_type, scope_id, state_key)` 隔离；最终译文一律经 `chapters` 落库。
+//! - `chapter_sections` 是 `bootstrap_qa` 的私有表，其他流水线不得读写。
+//!
+//! # 任务契约
+//! - [`report_job_progress`]：把进度写到 `translation_jobs`（job 不存在时安全 no-op）。
+//! - [`mark_job_done`]：全部章节结算后把 job 标为 `done`（不覆盖已 `cancelled` / `failed` 的任务）。
+//! - 取消协作：在关键检查点检查 `ctx.cancel.is_cancelled()`，被取消时提交已完成部分后尽快安全退出。
 
 use std::collections::BTreeMap;
 
+use common::constants::{chapter_kind, chapter_status, premium_job_status};
 use common::doc_ir::{
     ChapterDocument, DOC_IR_SCHEMA_VERSION, DocBlock, is_safe_fn_id, sanitize_micro_markup,
     strip_micro_markup,
@@ -15,7 +36,10 @@ use common::doc_ir::{
 use common::entities::{chapters, translation_jobs};
 use common::error::{AppError, AppResult};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,10 +481,69 @@ pub async fn report_job_progress(
     Ok(())
 }
 
+/// 列出 novel 下全部 `story` 章节（按 `chapter_idx` 升序），供流水线做前向投影。
+///
+/// 不过滤翻译状态：已 `skipped` / `translated` 的章节仍是上下文参考、全书术语统计等分析的语料来源。
+/// 只取待翻译章节请用 [`load_pending_story_chapters`]。
+pub async fn load_story_chapters(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> AppResult<Vec<chapters::Model>> {
+    chapters::Entity::find()
+        .filter(chapters::Column::NovelId.eq(novel_id))
+        .filter(chapters::Column::ChapterKind.eq(chapter_kind::STORY))
+        .order_by_asc(chapters::Column::ChapterIdx)
+        .all(db)
+        .await
+        .map_err(AppError::from)
+}
+
+/// 列出 novel 下待翻译的 `story` 章节（按 `chapter_idx` 升序）。
+///
+/// 排除 `skipped` 与 `translated`；`no_translate` / `translating` / `qa_failed` 等都算待翻译，
+/// 流水线据自己的私有状态决定哪些块真正需要送入模型。
+pub async fn load_pending_story_chapters(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> AppResult<Vec<chapters::Model>> {
+    chapters::Entity::find()
+        .filter(chapters::Column::NovelId.eq(novel_id))
+        .filter(chapters::Column::ChapterKind.eq(chapter_kind::STORY))
+        .filter(chapters::Column::TranslationStatus.ne(chapter_status::SKIPPED))
+        .filter(chapters::Column::TranslationStatus.ne(chapter_status::TRANSLATED))
+        .order_by_asc(chapters::Column::ChapterIdx)
+        .all(db)
+        .await
+        .map_err(AppError::from)
+}
+
+/// 把归属 `novel_id` 的指定 premium job 标记为 `done`。
+///
+/// 不覆盖已 `cancelled` / `failed` 的任务；流水线仅在全部章节结算且未被取消时调用。
+pub async fn mark_job_done(db: &DatabaseConnection, novel_id: &str, job_id: &str) -> AppResult<()> {
+    let now = chrono::Utc::now().timestamp();
+    translation_jobs::Entity::update_many()
+        .col_expr(
+            translation_jobs::Column::Status,
+            Expr::value(premium_job_status::DONE),
+        )
+        .col_expr(translation_jobs::Column::UpdatedAt, Expr::value(now))
+        .filter(translation_jobs::Column::Id.eq(job_id))
+        .filter(translation_jobs::Column::NovelId.eq(novel_id))
+        .filter(translation_jobs::Column::JobKind.eq("premium"))
+        .filter(
+            translation_jobs::Column::Status
+                .is_not_in([premium_job_status::CANCELLED, premium_job_status::FAILED]),
+        )
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
+    use crate::test_support::setup_test_db;
     use common::constants::{chapter_kind, chapter_status, premium_job_status};
     use common::doc_ir::{ChapterKind, IllustrationLayout, SceneBreakStyle};
     use uuid::Uuid;
@@ -1650,5 +1733,152 @@ mod tests {
         report_job_progress(&db, "bench_nonexistent_job", 3, 10, "chapter")
             .await
             .expect("missing job row should be a no-op");
+    }
+
+    async fn insert_bare_chapter(
+        db: &DatabaseConnection,
+        id: &str,
+        novel_id: &str,
+        idx: i64,
+        kind: &str,
+        status: &str,
+    ) {
+        chapters::ActiveModel {
+            id: Set(id.into()),
+            novel_id: Set(novel_id.into()),
+            chapter_idx: Set(idx),
+            title: Set(Some("t".into())),
+            translated_title: Set(None),
+            chapter_kind: Set(kind.into()),
+            source_text: Set("src".into()),
+            normalized_text: Set("src".into()),
+            source_doc_json: Set(String::new()),
+            source_text_scalar_count: Set(3),
+            summary: Set(None),
+            translation_text: Set(String::new()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(status.into()),
+        }
+        .insert(db)
+        .await
+        .expect("insert chapter");
+    }
+
+    #[tokio::test]
+    async fn load_story_chapters_orders_by_idx_and_pending_excludes_settled() {
+        let db = setup_test_db().await;
+        let novel_id = uid("novel");
+        let other_novel = uid("novel_other");
+
+        insert_bare_chapter(&db, &uid("ch"), &novel_id, 3, chapter_kind::STORY, chapter_status::NO_TRANSLATE).await;
+        insert_bare_chapter(&db, &uid("ch"), &novel_id, 1, chapter_kind::STORY, chapter_status::TRANSLATED).await;
+        insert_bare_chapter(&db, &uid("ch"), &novel_id, 2, chapter_kind::STORY, chapter_status::QA_FAILED).await;
+        insert_bare_chapter(&db, &uid("ch"), &novel_id, 0, chapter_kind::STORY, chapter_status::SKIPPED).await;
+        insert_bare_chapter(&db, &uid("ch"), &novel_id, 4, chapter_kind::ILLUSTRATION, chapter_status::NO_TRANSLATE).await;
+        insert_bare_chapter(&db, &uid("ch"), &other_novel, 0, chapter_kind::STORY, chapter_status::NO_TRANSLATE).await;
+
+        let all = load_story_chapters(&db, &novel_id)
+            .await
+            .expect("load story chapters");
+        let idxs: Vec<i64> = all.iter().map(|c| c.chapter_idx).collect();
+        assert_eq!(
+            idxs,
+            vec![0, 1, 2, 3],
+            "non-story chapters and other novels are excluded, ordered by chapter_idx"
+        );
+
+        let pending = load_pending_story_chapters(&db, &novel_id)
+            .await
+            .expect("load pending chapters");
+        let pending_idxs: Vec<i64> = pending.iter().map(|c| c.chapter_idx).collect();
+        let pending_statuses: Vec<&str> = pending
+            .iter()
+            .map(|c| c.translation_status.as_str())
+            .collect();
+        assert_eq!(
+            pending_idxs,
+            vec![2, 3],
+            "skipped and translated chapters are excluded"
+        );
+        assert_eq!(
+            pending_statuses,
+            vec![chapter_status::QA_FAILED, chapter_status::NO_TRANSLATE],
+            "qa_failed / no_translate still count as pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_job_done_skips_cancelled_failed_and_foreign_jobs() {
+        let db = setup_test_db().await;
+        let novel_id = uid("novel");
+        let other_novel = uid("novel_other");
+        let running_id = uid("job_running");
+        let cancelled_id = uid("job_cancelled");
+        let failed_id = uid("job_failed");
+        let foreign_id = uid("job_foreign");
+        let base = 1000;
+
+        for (id, novel, status) in [
+            (&running_id, &novel_id, premium_job_status::RUNNING),
+            (&cancelled_id, &novel_id, premium_job_status::CANCELLED),
+            (&failed_id, &novel_id, premium_job_status::FAILED),
+            (&foreign_id, &other_novel, premium_job_status::RUNNING),
+        ] {
+            translation_jobs::ActiveModel {
+                id: Set(id.clone()),
+                user_id: Set("u_1".into()),
+                novel_id: Set(novel.clone()),
+                status: Set(status.into()),
+                created_at: Set(base),
+                updated_at: Set(base),
+                job_kind: Set("premium".into()),
+                checkpoint_json: Set(String::new()),
+                pipeline_name: Set("bootstrap_qa".into()),
+                progress_total: Set(0),
+                progress_done: Set(0),
+                progress_unit: Set("block".into()),
+            }
+            .insert(&db)
+            .await
+            .expect("insert job");
+        }
+
+        async fn job_row(db: &DatabaseConnection, id: &str) -> translation_jobs::Model {
+            translation_jobs::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .expect("query job")
+                .expect("job exists")
+        }
+
+        mark_job_done(&db, &novel_id, &running_id).await.expect("mark running job");
+        mark_job_done(&db, &novel_id, &cancelled_id)
+            .await
+            .expect("cancelled job is a no-op");
+        mark_job_done(&db, &novel_id, &failed_id)
+            .await
+            .expect("failed job is a no-op");
+        mark_job_done(&db, &novel_id, &foreign_id)
+            .await
+            .expect("job of another novel is a no-op");
+        mark_job_done(&db, &novel_id, "job_missing")
+            .await
+            .expect("missing job is a no-op");
+
+        let running = job_row(&db, &running_id).await;
+        assert_eq!(running.status, premium_job_status::DONE);
+        assert!(running.updated_at > base, "updated_at should refresh");
+
+        let cancelled = job_row(&db, &cancelled_id).await;
+        assert_eq!(cancelled.status, premium_job_status::CANCELLED);
+        assert_eq!(cancelled.updated_at, base, "cancelled job must stay untouched");
+
+        let failed = job_row(&db, &failed_id).await;
+        assert_eq!(failed.status, premium_job_status::FAILED);
+        assert_eq!(failed.updated_at, base, "failed job must stay untouched");
+
+        let foreign = job_row(&db, &foreign_id).await;
+        assert_eq!(foreign.status, premium_job_status::RUNNING);
+        assert_eq!(foreign.updated_at, base, "foreign novel job must stay untouched");
     }
 }

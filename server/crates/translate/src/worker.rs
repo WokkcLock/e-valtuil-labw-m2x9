@@ -83,35 +83,71 @@ impl JobQueue {
 /// - 外层 `Arc<RwLock<...>>` 让多 worker 与 HTTP handler 跨线程共享。
 pub type CancelRegistry = Arc<RwLock<HashMap<String, CancellationToken>>>;
 
-/// 处理单个 premium job 的 worker handler：claim → resume → 更新 status。
+/// 处理单个 premium job 的 worker handler：claim → 按任务登记的流水线解析执行器 → resume → 更新 status。
 ///
 /// 关键点：
 /// 1. **atomic claim**：`UPDATE ... WHERE id=? AND status='queued'`，`rows_affected==0`
 ///    表示已被别的 worker 抢走或状态已变（如被 cancel），直接退出。
-/// 2. **catch_unwind 兜 panic**：`AssertUnwindSafe` 包裹 resume future，panic 时不让
+/// 2. **按任务选流水线**：用 `translation_jobs.pipeline_name` 解析执行器（见 [`resolve_job_pipeline`]），
+///    所以同一个 worker 池可以服务多条流水线。
+/// 3. **catch_unwind 兜 panic**：`AssertUnwindSafe` 包裹 resume future，panic 时不让
 ///    worker task 死掉（仅本 job 标 FAILED）。审查：resume 内部状态虽非 `UnwindSafe`，
 ///    但 panic 后我们不再访问这些状态（直接落库 FAILED 并清理 registry），可接受。
-/// 3. **不覆盖 cancelled**：cancel 接口会直接写 DB 为 `cancelled`；本函数结束时若发现
+/// 4. **不覆盖 cancelled**：cancel 接口会直接写 DB 为 `cancelled`；本函数结束时若发现
 ///    已是 `cancelled`，则不再覆盖（避免把用户取消的 job 错改成 FAILED/DONE）。
 pub async fn run_job(
     db: DatabaseConnection,
     config: Arc<Config>,
     llm_client: Arc<LlmClient>,
-    pipeline: Arc<dyn TranslationPipeline>,
+    registry: Arc<crate::pipeline::PipelineRegistry>,
     job_id: String,
     cancel_registry: CancelRegistry,
 ) {
-    let span = tracing::info_span!("task", task_id = %job_id, pipeline = pipeline.name());
-    run_job_inner(db, config, llm_client, pipeline, job_id, cancel_registry)
+    let span = tracing::info_span!("task", task_id = %job_id);
+    run_job_inner(db, config, llm_client, registry, job_id, cancel_registry)
         .instrument(span)
         .await;
+}
+
+/// 按任务登记的名称找出执行器。
+///
+/// 名称非空但未注册时告警并回退；名称为空、或回退之后仍拿不到执行器时，用配置的
+/// `active_pipeline` 兜底。两者都不可用返回 `None`——这种任务只能标为失败。
+pub fn resolve_job_pipeline(
+    registry: &crate::pipeline::PipelineRegistry,
+    job_pipeline_name: &str,
+    active_pipeline: &str,
+) -> Option<Arc<dyn TranslationPipeline>> {
+    let requested = job_pipeline_name.trim();
+    if !requested.is_empty() {
+        if let Some(pipeline) = registry.get_if_registered(requested) {
+            return Some(pipeline);
+        }
+        tracing::warn!(
+            pipeline = requested,
+            available = ?registry.names(),
+            "unknown pipeline on job, falling back to the active pipeline"
+        );
+    }
+    let active = active_pipeline.trim();
+    if !active.is_empty() {
+        if let Some(pipeline) = registry.get_if_registered(active) {
+            return Some(pipeline);
+        }
+        tracing::warn!(
+            pipeline = active,
+            available = ?registry.names(),
+            "active pipeline is not registered"
+        );
+    }
+    None
 }
 
 async fn run_job_inner(
     db: DatabaseConnection,
     config: Arc<Config>,
     llm_client: Arc<LlmClient>,
-    pipeline: Arc<dyn TranslationPipeline>,
+    registry: Arc<crate::pipeline::PipelineRegistry>,
     job_id: String,
     cancel_registry: CancelRegistry,
 ) {
@@ -138,20 +174,70 @@ async fn run_job_inner(
         return;
     }
 
-    // 查 novel_id（claim 成功但 job 可能极罕见地被删 → 退出）
-    let novel_id = match J::Entity::find_by_id(&job_id).one(&db).await {
-        Ok(Some(j)) => j.novel_id,
+    // 查 job（claim 成功但 job 可能极罕见地被删 → 退出）
+    let job = match J::Entity::find_by_id(&job_id).one(&db).await {
+        Ok(Some(j)) => j,
         _ => {
             cancel_registry.write().await.remove(&job_id);
             return;
         }
     };
 
+    // 按任务登记的流水线解析执行器
+    let Some(pipeline) =
+        resolve_job_pipeline(&registry, &job.pipeline_name, &config.active_pipeline)
+    else {
+        tracing::error!(
+            job_id,
+            pipeline = %job.pipeline_name,
+            active_pipeline = %config.active_pipeline,
+            "no usable pipeline for job, marking it failed"
+        );
+        let now = chrono::Utc::now().timestamp();
+        let _ = J::Entity::update_many()
+            .col_expr(J::Column::Status, Expr::value(premium_job_status::FAILED))
+            .col_expr(J::Column::UpdatedAt, Expr::value(now))
+            .filter(J::Column::Id.eq(&job_id))
+            .exec(&db)
+            .await;
+        cancel_registry.write().await.remove(&job_id);
+        return;
+    };
+
+    let span = tracing::info_span!(
+        "task",
+        task_id = %job_id,
+        pipeline = pipeline.name()
+    );
+    run_claimed_job(
+        db,
+        config,
+        llm_client,
+        pipeline,
+        job,
+        cancel,
+        cancel_registry,
+    )
+    .instrument(span)
+    .await;
+}
+
+/// 跑一个已 claim 的 job，并根据结果落最终状态。
+async fn run_claimed_job(
+    db: DatabaseConnection,
+    config: Arc<Config>,
+    llm_client: Arc<LlmClient>,
+    pipeline: Arc<dyn TranslationPipeline>,
+    job: J::Model,
+    cancel: CancellationToken,
+    cancel_registry: CancelRegistry,
+) {
+    let job_id = job.id.clone();
     let ctx = PipelineRunContext {
         db: db.clone(),
         config,
         llm_client,
-        novel_id,
+        novel_id: job.novel_id,
         job_id: job_id.clone(),
         options: PipelineRunOptions::default(),
         cancel,
@@ -271,7 +357,7 @@ mod recover_tests {
     use super::recover_incomplete_jobs;
     use common::constants::premium_job_status;
     use common::entities::{novels, translation_jobs as J};
-    use crate::pipelines::bootstrap_qa::test_support::setup_test_db;
+    use crate::test_support::setup_test_db;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
     use uuid::Uuid;
 
@@ -393,5 +479,305 @@ mod recover_tests {
 
         let ids = recover_incomplete_jobs(&db).await.unwrap();
         assert!(ids.is_empty(), "done/queued/非 premium 都应被跳过");
+    }
+}
+
+#[cfg(test)]
+mod run_job_tests {
+    use super::*;
+    use crate::pipeline::{PipelineRegistry, PipelineRunContext, TranslationPipeline};
+    use crate::test_support::{
+        dummy_llm_and_config, insert_novel, insert_premium_job, setup_test_db,
+    };
+    use async_trait::async_trait;
+    use common::error::AppResult;
+    use tokio::sync::Mutex;
+    use uuid::Uuid;
+
+    type Calls = Arc<Mutex<Vec<(String, String)>>>;
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Ok,
+        Err,
+        Panic,
+    }
+
+    /// 把每次运行记下来的桩流水线：不发任何模型请求，只登记它拿到的 novel / job。
+    struct RecordingPipeline {
+        name: &'static str,
+        calls: Calls,
+        outcome: Outcome,
+    }
+
+    #[async_trait]
+    impl TranslationPipeline for RecordingPipeline {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "records every run"
+        }
+
+        async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()> {
+            self.calls
+                .lock()
+                .await
+                .push((ctx.novel_id.clone(), ctx.job_id.clone()));
+            match self.outcome {
+                Outcome::Ok => Ok(()),
+                Outcome::Err => Err(common::error::AppError::Internal(anyhow::anyhow!("boom"))),
+                Outcome::Panic => panic!("pipeline panicked"),
+            }
+        }
+    }
+
+    /// 模拟「运行途中用户在别处取消了任务」：跑的时候直接把任务行改成 cancelled。
+    struct CancelledElsewherePipeline {
+        db: DatabaseConnection,
+    }
+
+    #[async_trait]
+    impl TranslationPipeline for CancelledElsewherePipeline {
+        fn name(&self) -> &'static str {
+            "jsonl_window"
+        }
+
+        fn description(&self) -> &'static str {
+            "marks its own job cancelled while running"
+        }
+
+        async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()> {
+            J::Entity::update_many()
+                .col_expr(
+                    J::Column::Status,
+                    Expr::value(premium_job_status::CANCELLED),
+                )
+                .filter(J::Column::Id.eq(&ctx.job_id))
+                .exec(&self.db)
+                .await?;
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        db: DatabaseConnection,
+        novel_id: String,
+        config: Arc<Config>,
+        llm: Arc<LlmClient>,
+        registry: Arc<PipelineRegistry>,
+        bootstrap_calls: Calls,
+        window_calls: Calls,
+    }
+
+    impl Fixture {
+        /// 注册表里有 `bootstrap_qa` 桩，`with_window` 决定是否再注册 `jsonl_window` 桩。
+        async fn new(active_pipeline: &str, with_window: bool, window_outcome: Outcome) -> Self {
+            let db = setup_test_db().await;
+            let novel_id = format!("n_{}", Uuid::now_v7());
+            insert_novel(&db, &novel_id).await;
+            let (llm, config) = dummy_llm_and_config();
+            let mut config = (*config).clone();
+            config.active_pipeline = active_pipeline.to_owned();
+
+            let bootstrap_calls: Calls = Arc::default();
+            let window_calls: Calls = Arc::default();
+            let mut registry = PipelineRegistry::new();
+            registry.register(RecordingPipeline {
+                name: "bootstrap_qa",
+                calls: Arc::clone(&bootstrap_calls),
+                outcome: Outcome::Ok,
+            });
+            if with_window {
+                registry.register(RecordingPipeline {
+                    name: "jsonl_window",
+                    calls: Arc::clone(&window_calls),
+                    outcome: window_outcome,
+                });
+            }
+            Self {
+                db,
+                novel_id,
+                config: Arc::new(config),
+                llm,
+                registry: Arc::new(registry),
+                bootstrap_calls,
+                window_calls,
+            }
+        }
+
+        async fn job(&self, pipeline_name: &str) -> String {
+            let job_id = format!("j_{}", Uuid::now_v7());
+            insert_premium_job(
+                &self.db,
+                &job_id,
+                &self.novel_id,
+                pipeline_name,
+                premium_job_status::QUEUED,
+            )
+            .await;
+            job_id
+        }
+
+        async fn status(&self, job_id: &str) -> String {
+            J::Entity::find_by_id(job_id)
+                .one(&self.db)
+                .await
+                .expect("query job")
+                .expect("job exists")
+                .status
+        }
+
+        async fn run(&self, job_id: &str) -> CancelRegistry {
+            let cancel_registry: CancelRegistry = Arc::default();
+            run_job(
+                self.db.clone(),
+                Arc::clone(&self.config),
+                Arc::clone(&self.llm),
+                Arc::clone(&self.registry),
+                job_id.to_owned(),
+                Arc::clone(&cancel_registry),
+            )
+            .await;
+            assert!(
+                cancel_registry.read().await.is_empty(),
+                "任务结束后要清理取消令牌注册表"
+            );
+            cancel_registry
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_runs_the_pipeline_registered_on_it() {
+        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let job_id = fixture.job("jsonl_window").await;
+
+        fixture.run(&job_id).await;
+
+        assert_eq!(
+            fixture.window_calls.lock().await.as_slice(),
+            [(fixture.novel_id.clone(), job_id.clone())],
+            "流水线拿到的是任务所属的 novel 与任务 id"
+        );
+        assert!(fixture.bootstrap_calls.lock().await.is_empty());
+        assert_eq!(fixture.status(&job_id).await, premium_job_status::DONE);
+    }
+
+    #[tokio::test]
+    async fn empty_or_unknown_names_fall_back_to_the_active_pipeline() {
+        let fixture = Fixture::new("jsonl_window", true, Outcome::Ok).await;
+
+        let blank = fixture.job("  ").await;
+        fixture.run(&blank).await;
+        assert_eq!(fixture.status(&blank).await, premium_job_status::DONE);
+
+        let retired = fixture.job("retired_pipeline").await;
+        fixture.run(&retired).await;
+        assert_eq!(fixture.status(&retired).await, premium_job_status::DONE);
+
+        assert_eq!(
+            fixture.window_calls.lock().await.len(),
+            2,
+            "两个任务都由 active_pipeline 兜底执行"
+        );
+        assert!(fixture.bootstrap_calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_without_any_usable_pipeline_is_marked_failed() {
+        // 配置指向一个没有注册的流水线，注册表里也没有 jsonl_window
+        let fixture = Fixture::new("custom_pipe_v2", false, Outcome::Ok).await;
+
+        let named = fixture.job("custom_pipe_v2").await;
+        fixture.run(&named).await;
+        assert_eq!(fixture.status(&named).await, premium_job_status::FAILED);
+
+        let blank = fixture.job("").await;
+        fixture.run(&blank).await;
+        assert_eq!(fixture.status(&blank).await, premium_job_status::FAILED);
+
+        assert!(
+            fixture.bootstrap_calls.lock().await.is_empty(),
+            "没有兜底可用时不应该乱跑别的流水线"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_is_not_queued_is_left_alone() {
+        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let job_id = format!("j_{}", Uuid::now_v7());
+        insert_premium_job(
+            &fixture.db,
+            &job_id,
+            &fixture.novel_id,
+            "jsonl_window",
+            premium_job_status::RUNNING,
+        )
+        .await;
+
+        fixture.run(&job_id).await;
+
+        assert!(
+            fixture.window_calls.lock().await.is_empty(),
+            "抢不到就不执行"
+        );
+        assert_eq!(fixture.status(&job_id).await, premium_job_status::RUNNING);
+    }
+
+    #[tokio::test]
+    async fn failing_and_panicking_runs_mark_the_job_failed_without_killing_the_worker() {
+        let failing = Fixture::new("bootstrap_qa", true, Outcome::Err).await;
+        let job_id = failing.job("jsonl_window").await;
+        failing.run(&job_id).await;
+        assert_eq!(failing.status(&job_id).await, premium_job_status::FAILED);
+
+        let panicking = Fixture::new("bootstrap_qa", true, Outcome::Panic).await;
+        let job_id = panicking.job("jsonl_window").await;
+        panicking.run(&job_id).await;
+        assert_eq!(panicking.status(&job_id).await, premium_job_status::FAILED);
+    }
+
+    #[tokio::test]
+    async fn a_job_cancelled_while_running_is_not_overwritten() {
+        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let mut registry = PipelineRegistry::new();
+        registry.register(CancelledElsewherePipeline {
+            db: fixture.db.clone(),
+        });
+        fixture.registry = Arc::new(registry);
+        let job_id = fixture.job("jsonl_window").await;
+
+        fixture.run(&job_id).await;
+
+        assert_eq!(
+            fixture.status(&job_id).await,
+            premium_job_status::CANCELLED,
+            "运行正常返回也不把用户取消的任务改成 done"
+        );
+    }
+
+    #[test]
+    fn resolve_job_pipeline_prefers_the_registered_name_then_the_active_one() {
+        let empty = PipelineRegistry::new();
+        assert!(
+            resolve_job_pipeline(&empty, "", "").is_none(),
+            "空注册表、空配置：没有可用的执行器"
+        );
+
+        let registry = crate::pipeline::default_registry();
+        let picked = |job: &str, active: &str| {
+            resolve_job_pipeline(&registry, job, active).map(|pipeline| pipeline.name())
+        };
+        assert_eq!(picked("jsonl_window", "bootstrap_qa"), Some("jsonl_window"));
+        assert_eq!(
+            picked("  jsonl_window  ", "bootstrap_qa"),
+            Some("jsonl_window")
+        );
+        assert_eq!(picked("", "jsonl_window"), Some("jsonl_window"));
+        assert_eq!(picked("   ", " jsonl_window "), Some("jsonl_window"));
+        assert_eq!(picked("retired", "bootstrap_qa"), Some("bootstrap_qa"));
+        assert_eq!(picked("retired", "also-retired"), None);
+        assert_eq!(picked("retired", ""), None);
     }
 }

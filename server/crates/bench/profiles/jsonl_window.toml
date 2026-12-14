@@ -1,0 +1,64 @@
+# ==============================================================================
+# jsonl_window 流水线评测示例
+#
+# 与 bootstrap_qa 的区别：全书先按 token 预算切块，各块只带少量原文参考、互不依赖，
+# 因此可以并发直译；没有逐章的 QA / Repair，失败块只做有限的对半重试。
+# 翻译前做固定轮次的术语提取（逐轮把账本写进 pipeline_states，可续跑）。
+#
+# 用法：复制本文件或在 ../bench.toml 的 profiles 里直接引用本文件名。
+# ==============================================================================
+
+# [必填] 关联的小说案例名，对应 `cases/<case>.toml` 中的 `name`
+case = "shoshimin"
+
+# [可选] 本次评测标签，用于输出目录名、报告标题与排行榜展示
+tag = "jsonl-window-v1"
+
+# [必填] 指定要执行的翻译流水线
+pipeline = "jsonl_window"
+
+# [可选] 运行模式（默认 "live"）：
+#   - "live"           : 导入或复用 DB -> 执行流水线翻译指定章节 -> 裁判打分 & 出报告
+#   - "bootstrap_only" : 只跑到术语提取为止（产出术语账本，不发翻译请求）
+#   - "from_db"        : 零翻译 Token，只读已有 SQLite 导出对照报告
+mode = "live"
+
+# [可选] 要翻译的章节索引列表（0-based）；留空 [] 时 live 用 case.default_chapters
+chapters = [0]
+
+# [可选] 从模型池中按名选择本实验使用的翻译 Provider / Model
+# provider = "ark"
+# model = "doubao-seed-2-0-pro-260215"
+
+# 注意：术语提取面向整本书，不受 chapters 切片限制；只评测切片时可以关掉它来省 token。
+[pipeline_params]
+# 单块输入 token 预算（按 o200k 计）；加入某条会超出预算就封块，0 表示一条一块
+input_token_limit = 768
+
+# 每块前后各带几条同章原文作参考；默认 0（各块完全独立）
+preceding_context_items = 0
+following_context_items = 0
+
+# 单个任务内的并发请求数；全局上限仍由 provider 的 max_concurrency / rate_limit_per_min 约束
+concurrency = 4
+
+# 是否在 system 提示词里要求模型先输出一段结构化思考
+prompt_enhancement = true
+
+# token 计数口径："o200k"（tiktoken，与切块预算一致）或 "estimate"（字符估算，不依赖分词表）
+token_counter = "o200k"
+
+# 目标语言名；不写则取 llm 配置里的 translation_target_language
+# target_language = "中文"
+
+# 术语提取：最多 max_rounds 轮（入口轮从 sample_regions 个互不相连的区域采样，
+# 之后每轮处理至多 seeds_per_round 条未消耗的种子），结束后再做一次关系裁决
+glossary_extract = true
+glossary_max_rounds = 4
+glossary_sample_regions = 3
+glossary_region_chars = 4000
+glossary_seeds_per_round = 4
+glossary_max_entries = 300
+
+# true 时忽略已存的术语结果强制重新提取（默认 false：原文指纹不变就复用）
+glossary_force = false
