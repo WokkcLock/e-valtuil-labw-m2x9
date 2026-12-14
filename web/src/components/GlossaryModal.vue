@@ -3,7 +3,7 @@
     <div class="gloss-bar">
       <input v-model="query" placeholder="搜索原文、译文或说明" />
       <select v-if="pipelines.selectable" :value="pipeline" @change="onPick">
-        <option v-for="p in pipelines.items" :key="p.name" :value="p.name">{{ pipelines.pipelineLabel(p.name) }}</option>
+        <option v-for="p in pipelines.items" :key="p.name" :value="p.name">{{ pipelineLabel(p.name) }}</option>
       </select>
     </div>
 

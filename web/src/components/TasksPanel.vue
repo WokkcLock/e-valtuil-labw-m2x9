@@ -20,7 +20,8 @@
             <span class="tag">{{ modeLabel(job.mode) }}</span>
             <span class="tag">{{ pipelineLabel(job.pipeline_name) }}</span>
           </div>
-          <div class="prog"><div :style="{ width: pctOf(job) + '%' }"></div></div>
+          <!-- 已完成的任务进度条补满；其余照任务自己上报的数字 -->
+          <div class="prog"><div :style="{ width: (job.status === 'done' ? 100 : progressPct(job.progress)) + '%' }"></div></div>
           <div class="job-sub">
             <template v-if="job.status !== 'done' && stageProgressText(job)">{{ stageProgressText(job) }} · </template>
             开始于 {{ formatTime(job.created_at) }} ·
@@ -82,11 +83,6 @@ async function load() {
   } finally {
     if (seq === requestSeq) loading.value = false
   }
-}
-
-// 已完成的任务进度条补满；其余照任务自己上报的数字
-function pctOf(job: TaskListItem): number {
-  return job.status === 'done' ? 100 : progressPct(job.progress)
 }
 
 // 走 tasks store 取消：书卡上这条任务的状态会立刻跟着变

@@ -42,9 +42,6 @@ export const useTasksStore = defineStore('tasks', () => {
   function statusOf(novelId: string): TaskStatus | undefined {
     return jobOf(novelId)?.status
   }
-  function progressOf(novelId: string): TaskDetail['progress'] | undefined {
-    return jobOf(novelId)?.progress
-  }
   function pipelineOf(novelId: string): string | undefined {
     return translatedBy.value.get(novelId)
   }
@@ -77,14 +74,14 @@ export const useTasksStore = defineStore('tasks', () => {
       apply({
         job_id: job.job_id,
         novel_id: novelId,
-        status: job.status as TaskStatus,
+        status: job.status,
         pipeline_name: job.pipeline_name,
         mode: job.mode,
         progress: { done: 0, total: 0, unit: 'block' },
         created_at: nowSec(),
         updated_at: nowSec(),
       })
-      if (isActive(job.status as TaskStatus)) schedulePoll(novelId, job.job_id)
+      if (isActive(job.status)) schedulePoll(novelId, job.job_id)
       return job
     } finally {
       starting.value.delete(novelId)
@@ -169,9 +166,10 @@ export const useTasksStore = defineStore('tasks', () => {
     }
   }
 
+  // starting / timers 只在 store 内部用，不对外暴露
   return {
-    byNovel, translatedBy, starting,
-    jobOf, statusOf, progressOf, pipelineOf, isStarting,
+    byNovel, translatedBy,
+    jobOf, statusOf, pipelineOf, isStarting,
     start, cancel, pollOnce, stopAllPolling, reset, bootstrap,
   }
 })

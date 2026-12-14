@@ -6,9 +6,8 @@ import apiClient from '../src/api/client'
 import BookCard from '../src/components/BookCard.vue'
 import { usePipelinesStore } from '../src/stores/pipelines'
 import { useTasksStore, type JobState } from '../src/stores/tasks'
-import type { NovelItem, PipelineInfo, StartTaskResult } from '../src/types'
-
-const envelope = (data: unknown) => [200, { code: 0, message: 'ok', data }] as const
+import type { NovelItem, PipelineInfo } from '../src/types'
+import { envelope, job, started } from './factories'
 
 // 新版 Node 自带一个全局 localStorage（没给 --localstorage-file 时取出来是 undefined），
 // vitest 的 jsdom 环境不覆盖已存在的全局，所以这里自己放一个内存版
@@ -32,17 +31,6 @@ function novel(over: Partial<NovelItem> = {}): NovelItem {
     folder_id: null, created_at: 0, chapter_total: 10, chapter_translated: 0, chapter_pending: 10, ...over,
   }
 }
-
-function job(over: Partial<JobState> = {}): JobState {
-  return {
-    job_id: 'j1', novel_id: 'n1', status: 'translating', pipeline_name: 'jsonl_window', mode: 'translate',
-    created_at: 0, updated_at: 0, progress: { unit: 'block', done: 5, total: 10 }, ...over,
-  }
-}
-
-const started = (over: Partial<StartTaskResult> = {}): StartTaskResult => ({
-  job_id: 'j1', status: 'queued', pipeline_name: 'bootstrap_qa', mode: 'translate', reused: false, ...over,
-})
 
 let wrapper: VueWrapper | null = null
 afterEach(() => {

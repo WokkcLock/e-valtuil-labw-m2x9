@@ -62,7 +62,7 @@ export interface TaskListItem extends TaskDetail {
 }
 export interface TaskList { page: number; per_page: number; total: number; items: TaskListItem[] }
 export interface StartTaskResult {
-  job_id: string; status: string; pipeline_name: string; mode: TaskMode
+  job_id: string; status: TaskStatus; pipeline_name: string; mode: TaskMode
   // true：返回的是已有的活跃任务，没有新建
   reused: boolean
 }

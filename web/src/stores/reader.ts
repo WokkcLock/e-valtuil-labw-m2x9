@@ -16,8 +16,7 @@ export const useReaderStore = defineStore('reader', () => {
 
   async function loadToc(id: string, t: string) {
     novelId.value = id; title.value = t
-    const res = await readerApi.getToc(id)
-    toc.value = res.data.items
+    await reloadToc()
   }
 
   // 翻译还在进行时刷新各章状态；章节 id 不变，所以不影响正在读的那一章

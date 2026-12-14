@@ -4,12 +4,7 @@ import {
   type ChapterProgress,
 } from '../src/composables/useTranslationStatus'
 import { formatElapsed, modeLabel, pipelineLabel, pipelineShort, progressPct, progressText, stageProgressText, statusLabel } from '../src/composables/useTaskDisplay'
-import type { JobState } from '../src/stores/tasks'
-
-const job = (over: Partial<JobState> = {}): JobState => ({
-  job_id: 'j1', novel_id: 'n1', status: 'translating', pipeline_name: 'jsonl_window', mode: 'translate',
-  created_at: 0, updated_at: 0, progress: { unit: 'block', done: 5, total: 10 }, ...over,
-})
+import { job } from './factories'
 
 const summary = (over: Partial<ChapterProgress> = {}): ChapterProgress => ({
   chapter_total: 10, chapter_translated: 0, chapter_pending: 10, ...over,

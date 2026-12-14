@@ -2,23 +2,16 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import MockAdapter from 'axios-mock-adapter'
 import apiClient from '../src/api/client'
-import type { StartTaskResult, TaskDetail, TaskListItem } from '../src/types'
+import type { TaskDetail, TaskListItem } from '../src/types'
+import { envelope, job, started } from './factories'
 
 vi.useFakeTimers()
 
-const envelope = (data: unknown) => [200, { code: 0, message: 'ok', data }] as const
-
-const detail = (over: Partial<TaskDetail> = {}): TaskDetail => ({
-  job_id: 'j1', novel_id: 'n1', status: 'translating', pipeline_name: 'jsonl_window', mode: 'translate',
-  created_at: 100, updated_at: 100, progress: { unit: 'block', done: 5, total: 10 }, ...over,
-})
+const detail = (over: Partial<TaskDetail> = {}): TaskDetail =>
+  job({ created_at: 100, updated_at: 100, ...over })
 
 const item = (over: Partial<TaskListItem>): TaskListItem => ({
   novel_title: null, ...detail({ created_at: 0, updated_at: 0, progress: { unit: 'block', done: 0, total: 0 } }), ...over,
-})
-
-const started = (over: Partial<StartTaskResult> = {}): StartTaskResult => ({
-  job_id: 'j1', status: 'queued', pipeline_name: 'jsonl_window', mode: 'translate', reused: false, ...over,
 })
 
 const nowSec = () => Math.floor(Date.now() / 1000)
@@ -33,7 +26,7 @@ describe('tasks store：发起任务与轮询', () => {
 
   it('start 带上模式与流水线；之后开始轮询，任务结束就停', async () => {
     const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
-    mock.onPost('/tasks').reply(() => envelope(started()))
+    mock.onPost('/tasks').reply(() => envelope(started({ pipeline_name: 'jsonl_window' })))
     let calls = 0
     mock.onGet('/tasks/j1').reply(() => {
       calls++
@@ -48,7 +41,6 @@ describe('tasks store：发起任务与轮询', () => {
 
     await vi.advanceTimersByTimeAsync(3001) // 第1次轮询 → translating，带回了进度
     expect(tasks.statusOf('n1')).toBe('translating')
-    expect(tasks.progressOf('n1')).toEqual({ unit: 'block', done: 5, total: 10 })
 
     await vi.advanceTimersByTimeAsync(3001) // 第2次轮询 → done
     expect(tasks.statusOf('n1')).toBe('done')
@@ -140,7 +132,6 @@ describe('tasks store：恢复已有任务', () => {
     expect(tasks.jobOf('n1')?.job_id).toBe('j4')
     expect(tasks.statusOf('n1')).toBe('done')
     expect(tasks.pipelineOf('n1')).toBe('bootstrap_qa', '训练任务不算，取最新那条翻译任务的流水线')
-    expect(tasks.progressOf('n2')).toEqual({ unit: 'round', done: 1, total: 4 })
 
     await vi.advanceTimersByTimeAsync(3001)
     const urls = mock.history.get.map(h => h.url)

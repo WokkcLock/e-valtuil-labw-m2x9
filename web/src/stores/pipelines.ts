@@ -2,7 +2,6 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { pipelinesApi } from '../api/pipelines'
 import type { PipelineInfo } from '../types'
-import { pipelineLabel } from '../composables/useTaskDisplay'
 
 const CHOICE_KEY = 'elab.pipeline'
 
@@ -74,5 +73,6 @@ export const usePipelinesStore = defineStore('pipelines', () => {
     return inflight
   }
 
-  return { items, active, loaded, choice, selectable, selected, pick, markUsed, load, supportsAnalysis, pipelineLabel }
+  // active / loaded / choice 只在 store 内部用，不对外暴露
+  return { items, selectable, selected, pick, markUsed, load, supportsAnalysis }
 })

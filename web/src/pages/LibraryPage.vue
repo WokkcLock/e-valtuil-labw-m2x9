@@ -88,7 +88,7 @@ function onGlossaryFromTasks(novelId: string, pipeline: string) {
 
 async function onLogout() {
   await auth.logout()
-  tasks.reset()
+  // 任务轮询与状态由 App.vue 在路由变成 /login 时统一 reset，这里不用重复
   router.push('/login')
 }
 

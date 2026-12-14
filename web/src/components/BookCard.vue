@@ -10,7 +10,7 @@
     <div class="meta">
       <span class="badge" :class="badge.cls">{{ badge.text }}</span>
       <!-- 任务进行中 translatedBy 已经指向正在跑的那条流水线，不是现有译文的出处，这时不显示 -->
-      <span v-if="!active && translatedBy && translatedChapters(summary) > 0" class="src" :title="`现有译文来自 ${translatedBy}`">{{ pipelines.pipelineLabel(translatedBy) }}</span>
+      <span v-if="!active && translatedBy && translatedChapters(summary) > 0" class="src" :title="`现有译文来自 ${translatedBy}`">{{ pipelineLabel(translatedBy) }}</span>
     </div>
     <div v-if="showBar" class="prog"><div :style="{ width: pct + '%' }"></div></div>
     <div v-if="active && job" class="job-line">{{ jobLine }}</div>
@@ -19,14 +19,14 @@
       <span>流水线</span>
       <select :value="pipeline" :disabled="active" @change="onPick">
         <option v-for="p in pipelines.items" :key="p.name" :value="p.name" :title="p.description">
-          {{ pipelines.pipelineLabel(p.name) }}
+          {{ pipelineLabel(p.name) }}
         </option>
       </select>
     </label>
 
     <div class="actions">
       <template v-if="active">
-        <button class="btn-ghost sm" :disabled="!canCancel" @click="onCancel">取消任务</button>
+        <button class="btn-ghost sm" @click="onCancel">取消任务</button>
         <button v-if="canRead" class="btn-primary sm" @click="emit('open', novel.id)">阅读</button>
       </template>
       <template v-else>
@@ -50,7 +50,7 @@
 
     <ModalDialog :open="confirming" title="重新翻译" width="420px" @close="confirming = false">
       <p class="confirm-text">
-        将用「{{ pipelines.pipelineLabel(pipeline) }}」重新翻译《{{ novel.title }}》。
+        将用「{{ pipelineLabel(pipeline) }}」重新翻译《{{ novel.title }}》。
       </p>
       <p class="confirm-text">
         现有的 {{ translatedChapters(summary) }} 章译文会被清空，然后整本重译；已经提取的术语会保留。
@@ -103,7 +103,6 @@ const pct = computed(() => progressPercentOf(state.value, job.value, summary.val
 const showBar = computed(() => active.value || translatedChapters(summary.value) > 0)
 const canRead = computed(() => hasTranslation(summary.value))
 const busy = computed(() => tasks.isStarting(props.novel.id))
-const canCancel = computed(() => !!job.value && isActive(job.value.status))
 
 // 现有译文出自哪条流水线；这本书现在选的是哪条。
 // 没在这张卡上另选时，默认就跟着现有译文走：读和续译都不该逼人重译

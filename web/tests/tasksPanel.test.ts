@@ -5,8 +5,7 @@ import MockAdapter from 'axios-mock-adapter'
 import apiClient from '../src/api/client'
 import TasksPanel from '../src/components/TasksPanel.vue'
 import type { TaskListItem } from '../src/types'
-
-const envelope = (data: unknown) => [200, { code: 0, message: 'ok', data }] as const
+import { envelope } from './factories'
 
 const item = (over: Partial<TaskListItem> = {}): TaskListItem => ({
   job_id: 'j1', novel_id: 'n1', novel_title: '测试小说', status: 'translating', pipeline_name: 'jsonl_window',

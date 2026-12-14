@@ -19,6 +19,7 @@
 import { computed } from 'vue'
 import { useReaderStore } from '../stores/reader'
 import { isActive, useTasksStore } from '../stores/tasks'
+import { isAnalysisPhase } from '../composables/useTranslationStatus'
 import { modeLabel, pipelineLabel, stageProgressText } from '../composables/useTaskDisplay'
 
 const reader = useReaderStore()
@@ -47,7 +48,7 @@ const jobLine = computed(() => {
   const j = job.value
   if (!j || !isActive(j.status)) return ''
   if (j.status === 'queued') return '排队中'
-  const what = j.mode === 'analyze' || j.status === 'bootstrap' ? '预分析' : '翻译'
+  const what = isAnalysisPhase(j) ? '预分析' : '翻译'
   const progress = stageProgressText(j)
   return `${what}中 · ${pipelineLabel(j.pipeline_name)}${j.mode === 'analyze' ? `（${modeLabel(j.mode)}）` : ''}${progress ? ` · ${progress}` : ''}`
 })

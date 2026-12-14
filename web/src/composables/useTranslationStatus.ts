@@ -16,7 +16,7 @@ export interface ChapterProgress {
   chapter_pending: number
 }
 
-export interface BadgeStyle { text: string; cls: string }
+interface BadgeStyle { text: string; cls: string }
 
 // 这些状态的章节已经有整章译文可以阅读；qa_failed 的译文可能有问题，但仍然可读
 export function isReadableStatus(status: string | undefined): boolean {
@@ -37,11 +37,16 @@ export function isFullyTranslated(summary?: ChapterProgress): boolean {
   return !!summary && summary.chapter_total > 0 && summary.chapter_pending === 0
 }
 
+// 任务处于预分析阶段：训练任务不管跑到哪个状态，或翻译任务进入了 bootstrap 阶段
+export function isAnalysisPhase(job: Pick<JobState, 'mode' | 'status'>): boolean {
+  return job.mode === 'analyze' || job.status === 'bootstrap'
+}
+
 // 由最新任务 + 章节概况推导书卡展示态：进行中的任务优先，它正在动笔；其余看这本书实际译到哪了
 export function deriveBookState(job: JobState | undefined, summary?: ChapterProgress): BookState {
   if (job && isActive(job.status)) {
     if (job.status === 'queued') return 'queued'
-    if (job.mode === 'analyze' || job.status === 'bootstrap') return 'analyzing'
+    if (isAnalysisPhase(job)) return 'analyzing'
     return 'translating'
   }
   if (isFullyTranslated(summary)) return 'done'
