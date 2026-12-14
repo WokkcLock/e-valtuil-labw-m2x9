@@ -38,27 +38,26 @@ impl std::fmt::Display for SourceLanguage {
     }
 }
 
-/// Phase 1（strict）用：任务 + 字段说明，不含 JSON Schema 文本、不含防御文案。
-/// strict 由 response_format 在解码层强制合规，无需 prompt 提示 schema/防御。
-fn build_system_prompt_strict(target_language: &str) -> String {
+/// 两种系统提示词共用的开头：角色、输入说明、任务（含 target_language）。
+fn prompt_intro(target_language: &str) -> String {
     format!(
         r#"You are a literary analyst running an incremental analysis pipeline.
 You will receive:
 1. The current analysis state (JSON), or a notice that this is the first section.
 2. A new section of text to analyze.
 
-target_language: {target_lang}
-Your task: merge findings from the new section into the existing state and output the COMPLETE updated JSON.
+target_language: {target_language}
+Your task: merge findings from the new section into the existing state and output the COMPLETE updated JSON."#
+    )
+}
 
-# Output format
-
-Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
+/// 顶层字段说明：两种提示词都在「输出格式」标题下原样给出。
+const TOP_LEVEL_FIELDS: &str = "Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
   source_language, genre, tone, narration, characters, terminology,
-  worldbuilding, style_notes, chapter_summary, open_questions, motifs
+  worldbuilding, style_notes, chapter_summary, open_questions, motifs";
 
-# Rules
-
-- source_language MUST be one of: Japanese, English, Chinese, Other.
+/// 规则段：两种提示词完全相同。
+const RULES: &str = r#"- source_language MUST be one of: Japanese, English, Chinese, Other.
 - For every character, provide voice: a brief description of that character's speech style / tone / register, written in target_language.
 - For every terminology entry's target_term: translate non-English proper nouns; KEEP English proper nouns as-is when there is no natural Chinese rendering (e.g. a magazine name like ORCA); ALWAYS translate character names into Chinese.
 - For every terminology entry, provide target_term: a translation of the term into target_language. Prefer official/common Chinese translations; otherwise transliterate or translate by meaning. Never leave the original form (e.g. katakana) as the target_term.
@@ -70,8 +69,28 @@ Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
 - Extract only what the text evidences. Do not fabricate.
 - Keep characters ≤ 20 entries, terminology ≤ 30 entries.
 - Be concise. This JSON will be injected as translation context; every token counts.
-- No markdown fences, no commentary outside the JSON object."#,
-        target_lang = target_language,
+- No markdown fences, no commentary outside the JSON object."#;
+
+/// fallback 专属的防御文案：防止模型把 schema 结构回显进输出。
+const FORBIDDEN_KEYS: &str = r#"FORBIDDEN top-level keys (these belong to the schema, NOT to your output):
+  `$schema`, `title`, `description`, `type`, `properties`, `required`,
+  `additionalProperties`, `$id`, `$ref`
+
+DO NOT wrap your values inside a `properties` object — values must live at the
+TOP LEVEL of the JSON, not nested under any wrapper key.
+
+If your previous response was rejected, it is almost always because you echoed
+the schema structure instead of producing an instance. Fix by flattening all
+fields to the top level."#;
+
+/// Phase 1（strict）用：任务 + 字段说明，不含 JSON Schema 文本、不含防御文案。
+/// strict 由 response_format 在解码层强制合规，无需 prompt 提示 schema/防御。
+fn build_system_prompt_strict(target_language: &str) -> String {
+    format!(
+        "{intro}\n\n# Output format\n\n{fields}\n\n# Rules\n\n{rules}",
+        intro = prompt_intro(target_language),
+        fields = TOP_LEVEL_FIELDS,
+        rules = RULES,
     )
 }
 
@@ -84,52 +103,12 @@ fn build_system_prompt_fallback(target_language: &str, schema: &serde_json::Valu
         String::new()
     });
     format!(
-        r#"You are a literary analyst running an incremental analysis pipeline.
-You will receive:
-1. The current analysis state (JSON), or a notice that this is the first section.
-2. A new section of text to analyze.
-
-target_language: {target_lang}
-Your task: merge findings from the new section into the existing state and output the COMPLETE updated JSON.
-
-# JSON Schema (for reference only — do NOT echo this in your output)
-
-{schema}
-
-# Critical: output format
-
-Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
-  source_language, genre, tone, narration, characters, terminology,
-  worldbuilding, style_notes, chapter_summary, open_questions, motifs
-
-FORBIDDEN top-level keys (these belong to the schema, NOT to your output):
-  `$schema`, `title`, `description`, `type`, `properties`, `required`,
-  `additionalProperties`, `$id`, `$ref`
-
-DO NOT wrap your values inside a `properties` object — values must live at the
-TOP LEVEL of the JSON, not nested under any wrapper key.
-
-If your previous response was rejected, it is almost always because you echoed
-the schema structure instead of producing an instance. Fix by flattening all
-fields to the top level.
-
-# Rules
-
-- source_language MUST be one of: Japanese, English, Chinese, Other.
-- For every character, provide voice: a brief description of that character's speech style / tone / register, written in target_language.
-- For every terminology entry's target_term: translate non-English proper nouns; KEEP English proper nouns as-is when there is no natural Chinese rendering (e.g. a magazine name like ORCA); ALWAYS translate character names into Chinese.
-- For every terminology entry, provide target_term: a translation of the term into target_language. Prefer official/common Chinese translations; otherwise transliterate or translate by meaning. Never leave the original form (e.g. katakana) as the target_term.
-- style_notes describes tone/register/narrative voice ONLY. It MUST NOT contain translation directives such as "keep original" or "preserve katakana".
-- Output the FULL updated JSON every time. Merge, do not diff.
-- Refine earlier entries as you gain more evidence. Correct earlier mistakes.
-- Deduplicate characters and terms that refer to the same entity.
-- Update `chapter_summary` to reflect the cumulative narrative so far.
-- Extract only what the text evidences. Do not fabricate.
-- Keep characters ≤ 20 entries, terminology ≤ 30 entries.
-- Be concise. This JSON will be injected as translation context; every token counts.
-- No markdown fences, no commentary outside the JSON object."#,
-        target_lang = target_language,
+        "{intro}\n\n# JSON Schema (for reference only — do NOT echo this in your output)\n\n{schema}\n\n# Critical: output format\n\n{fields}\n\n{forbidden}\n\n# Rules\n\n{rules}",
+        intro = prompt_intro(target_language),
         schema = schema_json,
+        fields = TOP_LEVEL_FIELDS,
+        forbidden = FORBIDDEN_KEYS,
+        rules = RULES,
     )
 }
 
