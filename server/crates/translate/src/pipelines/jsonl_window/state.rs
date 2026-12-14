@@ -267,13 +267,13 @@ pub async fn delete_chapter_items(
     novel_id: &str,
     chapter_id: &str,
 ) -> AppResult<()> {
-    PipelineStateStore::delete_one(
+    PipelineStateStore::delete_scopes(
         db,
         novel_id,
         PIPELINE_NAME,
         SCOPE_CHAPTER,
-        chapter_id,
         STATE_KEY_ITEMS,
+        &[chapter_id.to_owned()],
     )
     .await
     .map(|_| ())

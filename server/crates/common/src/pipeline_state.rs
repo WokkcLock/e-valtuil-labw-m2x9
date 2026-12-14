@@ -113,26 +113,6 @@ impl PipelineStateStore {
         Ok(res.rows_affected)
     }
 
-    /// 删除单个状态行（按完整的五元组唯一键），供流水线在某个作用域结算后回收自己的状态。
-    pub async fn delete_one(
-        db: &DatabaseConnection,
-        novel_id: &str,
-        pipeline_name: &str,
-        scope_type: &str,
-        scope_id: &str,
-        state_key: &str,
-    ) -> AppResult<u64> {
-        let res = pipeline_states::Entity::delete_many()
-            .filter(pipeline_states::Column::NovelId.eq(novel_id))
-            .filter(pipeline_states::Column::PipelineName.eq(pipeline_name))
-            .filter(pipeline_states::Column::ScopeType.eq(scope_type))
-            .filter(pipeline_states::Column::ScopeId.eq(scope_id))
-            .filter(pipeline_states::Column::StateKey.eq(state_key))
-            .exec(db)
-            .await?;
-        Ok(res.rows_affected)
-    }
-
     /// 列出某小说、某流水线、某作用域类型与状态键下已有状态的作用域 id（顺序不定）。
     pub async fn list_scope_ids(
         db: &DatabaseConnection,
@@ -504,75 +484,6 @@ mod tests {
             .unwrap(),
             Some(payload)
         );
-    }
-
-    #[tokio::test]
-    async fn delete_one_removes_only_the_exact_state_key() {
-        let tmp = TempDb::new().await;
-        let db = tmp.conn();
-
-        let payload = SampleState {
-            step: 1,
-            items: vec!["x".into()],
-        };
-        PipelineStateStore::put_json(db, "n1", "pipe_a", "chapter", "ch_1", "items", &payload)
-            .await
-            .unwrap();
-        PipelineStateStore::put_json(db, "n1", "pipe_a", "chapter", "ch_1", "warnings", &payload)
-            .await
-            .unwrap();
-        PipelineStateStore::put_json(db, "n1", "pipe_a", "chapter", "ch_2", "items", &payload)
-            .await
-            .unwrap();
-        PipelineStateStore::put_json(db, "n1", "pipe_b", "chapter", "ch_1", "items", &payload)
-            .await
-            .unwrap();
-
-        let deleted =
-            PipelineStateStore::delete_one(db, "n1", "pipe_a", "chapter", "ch_1", "items")
-                .await
-                .unwrap();
-        assert_eq!(deleted, 1);
-
-        assert_eq!(
-            PipelineStateStore::get_json::<SampleState>(
-                db, "n1", "pipe_a", "chapter", "ch_1", "items"
-            )
-            .await
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            PipelineStateStore::get_json::<SampleState>(
-                db, "n1", "pipe_a", "chapter", "ch_1", "warnings"
-            )
-            .await
-            .unwrap(),
-            Some(payload.clone())
-        );
-        assert_eq!(
-            PipelineStateStore::get_json::<SampleState>(
-                db, "n1", "pipe_a", "chapter", "ch_2", "items"
-            )
-            .await
-            .unwrap(),
-            Some(payload.clone())
-        );
-        assert_eq!(
-            PipelineStateStore::get_json::<SampleState>(
-                db, "n1", "pipe_b", "chapter", "ch_1", "items"
-            )
-            .await
-            .unwrap(),
-            Some(payload)
-        );
-
-        // 键不存在（或已删除）时安全返回 0
-        let deleted_again =
-            PipelineStateStore::delete_one(db, "n1", "pipe_a", "chapter", "ch_1", "items")
-                .await
-                .unwrap();
-        assert_eq!(deleted_again, 0);
     }
 
     #[tokio::test]
