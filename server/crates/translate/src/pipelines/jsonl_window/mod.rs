@@ -48,15 +48,14 @@ use crate::pipelines::jsonl_window::glossary::extract::{
     GlossarySink, extract_glossary, is_extraction_finished,
 };
 use crate::pipelines::jsonl_window::glossary::{
-    CompiledGlossary, GlossaryEntry, GlossaryState, STATE_VERSION as GLOSSARY_STATE_VERSION,
-    load_user_entries, merge_runtime,
+    CompiledGlossary, GlossaryEntry, GlossaryState, load_user_entries, merge_runtime,
 };
 use crate::pipelines::jsonl_window::params::JsonlWindowParams;
 use crate::pipelines::jsonl_window::planner::{Chunk, ItemMetric, measure_chapter, plan};
 use crate::pipelines::jsonl_window::runner::{Completer, PromptTemplates, WaveSink, run_waves};
 use crate::pipelines::jsonl_window::state::{
     ChapterRun, ItemKey, PIPELINE_NAME, STATE_KEY_GLOSSARY, clear_chapter_states,
-    delete_chapter_items, load_chapter_items, load_novel_state, prune_stale_chapter_states,
+    delete_chapter_items, load_chapter_items, load_glossary_state, prune_stale_chapter_states,
     save_chapter_items, save_novel_state,
 };
 use crate::pipelines::jsonl_window::token_count::build_token_counter;
@@ -105,10 +104,7 @@ impl TranslationPipeline for JsonlWindowPipeline {
         novel_id: &str,
     ) -> AppResult<Vec<AnalysisTerm>> {
         // 没提取过、或状态版本对不上时就是没有术语，交给界面显示空态
-        let Some(state) = load_novel_state::<GlossaryState>(db, novel_id, STATE_KEY_GLOSSARY)
-            .await
-            .filter(|state| state.v == GLOSSARY_STATE_VERSION)
-        else {
+        let Some(state) = load_glossary_state(db, novel_id).await else {
             return Ok(Vec::new());
         };
         Ok(state
@@ -362,9 +358,7 @@ async fn build_glossary(
         }
         let source_fp = corpus_fingerprint(&ordered);
 
-        let stored = load_novel_state::<GlossaryState>(db, &ctx.novel_id, STATE_KEY_GLOSSARY)
-            .await
-            .filter(|state| state.v == GLOSSARY_STATE_VERSION);
+        let stored = load_glossary_state(db, &ctx.novel_id).await;
         let up_to_date = stored
             .as_ref()
             .is_some_and(|state| state.source_fp == source_fp);
@@ -573,7 +567,7 @@ mod tests {
         FakeCompleter, echo_response, parse_request,
     };
     use crate::pipelines::jsonl_window::state::{
-        ChapterItems, ItemState, ItemStatus, STATE_VERSION,
+        ChapterItems, ItemState, ItemStatus, STATE_VERSION, load_novel_state,
     };
     use crate::test_support::{
         dummy_llm_and_config, insert_chapter, insert_novel, insert_premium_job, setup_test_db, uid,

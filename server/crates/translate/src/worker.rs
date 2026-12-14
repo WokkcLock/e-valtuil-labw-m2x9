@@ -105,10 +105,7 @@ pub async fn run_job(
     job_id: String,
     cancel_registry: CancelRegistry,
 ) {
-    let span = tracing::info_span!("task", task_id = %job_id);
-    run_job_inner(db, config, llm_client, registry, job_id, cancel_registry)
-        .instrument(span)
-        .await;
+    run_job_inner(db, config, llm_client, registry, job_id, cancel_registry).await;
 }
 
 /// 按任务登记的名称找出执行器。

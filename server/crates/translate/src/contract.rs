@@ -95,7 +95,8 @@ pub struct ChapterTranslationOutput {
     pub footnotes: BTreeMap<String, String>,
 }
 
-fn has_visible_text(text: &str) -> bool {
+/// 去掉行内标记后还有没有可见文字。空白译文在两条流水线里都算「没有译文」。
+pub(crate) fn has_visible_text(text: &str) -> bool {
     !strip_micro_markup(text).trim().is_empty()
 }
 

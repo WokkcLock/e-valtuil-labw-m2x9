@@ -2,6 +2,7 @@
 //!
 //! 预算只约束「单次请求送进去的原文」，参考上下文不计入。各块彼此独立，可以并发。
 
+use super::decoder::normalize_newlines;
 use crate::pipelines::jsonl_window::params::{HALVING_ROUNDS, SINGLE_RETRY_LIMIT};
 use crate::pipelines::jsonl_window::state::ChapterRun;
 use crate::pipelines::jsonl_window::token_count::TokenCounter;
@@ -36,12 +37,7 @@ pub fn line_limit(input_token_limit: usize) -> usize {
 
 /// 原文里的非空行数；`\r\n` / `\r` 先归一成 `\n`。
 pub fn count_non_empty_lines(text: &str) -> usize {
-    let normalized = if text.contains('\r') {
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        text.to_owned()
-    };
-    normalized
+    normalize_newlines(text)
         .split('\n')
         .filter(|line| !line.trim().is_empty())
         .count()
@@ -190,21 +186,10 @@ pub fn plan_retry(chunk: &Chunk, pending_positions: &[usize]) -> Vec<Chunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipelines::jsonl_window::runner::test_support::plan_queue;
     use crate::pipelines::jsonl_window::state::ItemStatus;
     use crate::pipelines::jsonl_window::state::test_support::chapter_run;
-
-    /// 测试用计数器：每个字符 1 token，便于直接用文本长度表达预算。
-    struct CharCounter;
-
-    impl TokenCounter for CharCounter {
-        fn name(&self) -> &'static str {
-            "char"
-        }
-
-        fn count(&self, text: &str) -> usize {
-            text.chars().count()
-        }
-    }
+    use crate::pipelines::jsonl_window::token_count::CharCounter;
 
     /// 把每章的待译条目装块，返回每块的章内条目下标。
     fn plan_texts(texts_per_chapter: &[&[&str]], limit: usize) -> Vec<Vec<usize>> {
@@ -212,13 +197,7 @@ mod tests {
             .iter()
             .map(|texts| chapter_run(texts))
             .collect();
-        let metrics: Vec<ItemMetric> = runs
-            .iter()
-            .enumerate()
-            .flat_map(|(chapter_index, run)| measure_chapter(run, chapter_index, &CharCounter))
-            .collect();
-        let counts: Vec<usize> = runs.iter().map(|run| run.items.len()).collect();
-        plan(&metrics, &counts, limit, 0, 0)
+        plan_queue(&runs, limit)
             .into_iter()
             .map(|chunk| chunk.item_indexes)
             .collect()

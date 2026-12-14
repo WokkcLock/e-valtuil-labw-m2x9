@@ -14,7 +14,7 @@ use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::contract::{ChapterTranslationInput, resolve_chapter_source_doc};
+use crate::contract::{ChapterTranslationInput, has_visible_text, resolve_chapter_source_doc};
 
 pub const PIPELINE_NAME: &str = "jsonl_window";
 
@@ -97,10 +97,6 @@ pub struct ChapterRun {
     /// 与 `items` 一一对应的去标记纯文本，供术语匹配与术语取证使用。
     pub plain: Vec<String>,
     pub src_fp: String,
-}
-
-fn has_visible_text(text: &str) -> bool {
-    !strip_micro_markup(text).trim().is_empty()
 }
 
 impl ChapterRun {
@@ -380,6 +376,18 @@ pub async fn save_novel_state<T: serde::Serialize>(
         value,
     )
     .await
+}
+
+/// 读全书域术语状态；没提取过、损坏或结构版本对不上时返回 `None`，由调用方从零开始。
+pub async fn load_glossary_state(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> Option<crate::pipelines::jsonl_window::glossary::GlossaryState> {
+    use crate::pipelines::jsonl_window::glossary::{GlossaryState, STATE_VERSION};
+
+    load_novel_state::<GlossaryState>(db, novel_id, STATE_KEY_GLOSSARY)
+        .await
+        .filter(|state| state.v == STATE_VERSION)
 }
 
 #[cfg(test)]

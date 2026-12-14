@@ -3,7 +3,7 @@
 //! 协议：每条请求对应一行 `{"id":<序号>,"text":"<译文>"}`。解码只做「读得出就读」的容错，
 //! 译文是否可用（重复 id、空白、只剩标记）在 [`align_decoded`] 里统一判定。
 
-use common::doc_ir::strip_micro_markup;
+use crate::contract::has_visible_text;
 
 /// 结构化思考块的首尾标签，匹配时不区分大小写。
 pub const ANALYSIS_OPEN: &str = "<analysis>";
@@ -87,7 +87,8 @@ pub fn decode_jsonl(body: &str) -> Vec<DecodedItem> {
     parse_item(whole).into_iter().collect()
 }
 
-fn normalize_newlines(text: &str) -> String {
+/// 把 `\r\n` / `\r` 统一成 `\n`；不含回车时只做一次复制。
+pub(super) fn normalize_newlines(text: &str) -> String {
     if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -254,7 +255,7 @@ pub fn align_decoded(decoded: Vec<DecodedItem>, request_count: usize) -> Vec<Opt
         } else {
             text.take()
                 .map(|text| text.trim().to_owned())
-                .filter(|text| !strip_micro_markup(text).trim().is_empty())
+                .filter(|text| has_visible_text(text))
         };
     }
     slots

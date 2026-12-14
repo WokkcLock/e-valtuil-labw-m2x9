@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 
+use super::decoder::normalize_newlines;
 use crate::pipelines::jsonl_window::params::JsonlWindowParams;
 
 /// 「原样保留」一段最多列出多少种标记。
@@ -123,12 +124,7 @@ pub fn build_user(parts: &UserPromptParts<'_>) -> String {
 fn join_context_lines(texts: &[&str]) -> String {
     texts
         .iter()
-        .map(|text| {
-            text.trim()
-                .replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .replace('\n', "\\n")
-        })
+        .map(|text| normalize_newlines(text.trim()).replace('\n', "\\n"))
         .collect::<Vec<_>>()
         .join("\n")
 }
