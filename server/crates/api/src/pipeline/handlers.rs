@@ -5,13 +5,12 @@
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::Response;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use super::models::*;
 use crate::auth::middleware::AuthUser;
 use crate::state::AppState;
-use common::constants::{glossary_origin, glossary_scope_type, glossary_status};
-use common::entities::{glossary_entries, novels};
+use common::entities::novels;
 use common::error::{ApiResponse, AppError, AppResult};
 use translate::pipeline::{default_registry, pipeline_name_for_job};
 
@@ -109,26 +108,8 @@ pub async fn glossary(
         None => Vec::new(),
     };
 
-    // 与各流水线运行时读取用户术语的范围一致：全局或本小说，来源为 user / manual，未被驳回或取代
-    let user_rows = glossary_entries::Entity::find()
-        .filter(
-            glossary_entries::Column::Origin
-                .is_in([glossary_origin::USER, glossary_origin::MANUAL]),
-        )
-        .filter(
-            glossary_entries::Column::Status
-                .is_not_in([glossary_status::REJECTED, glossary_status::SUPERSEDED]),
-        )
-        .filter(
-            glossary_entries::Column::ScopeType
-                .eq(glossary_scope_type::GLOBAL)
-                .or(glossary_entries::Column::ScopeType
-                    .eq(glossary_scope_type::NOVEL)
-                    .and(glossary_entries::Column::ScopeId.eq(&novel_id))),
-        )
-        .order_by_desc(glossary_entries::Column::Priority)
-        .all(&state.db)
-        .await?;
+    // 用户术语的范围规则统一在 load_user_glossary_rows：术语表接口与各流水线运行时共用，避免各处不一致
+    let user_rows = translate::contract::load_user_glossary_rows(&state.db, &novel_id).await?;
     let user_terms = user_rows
         .into_iter()
         .map(|row| GlossaryTerm {

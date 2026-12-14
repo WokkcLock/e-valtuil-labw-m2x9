@@ -12,6 +12,7 @@
 //! - [`ChapterTranslationInput::from_doc`]：把文档按结构锚点（标题、场景分隔、插画、引文组）划分为
 //!   [`AnchorGroup`]，同组内允许自由合段/拆段，跨组禁止合并；
 //!   [`ChapterTranslationInput::iter_blocks`] 给出块粒度的可译单元。
+//! - [`load_user_glossary_rows`]：读取用户手工维护的术语行，术语表接口与各流水线共用同一范围规则。
 //!
 //! # 后向契约（流水线输出 → 数据库）
 //! - [`ChapterTranslationOutput`] 通过有序不重叠的 [`TranslationSpan`] 描述译文块映射，
@@ -30,12 +31,15 @@
 
 use std::collections::BTreeMap;
 
-use common::constants::{chapter_kind, chapter_status, premium_job_status};
+use common::constants::{
+    chapter_kind, chapter_status, glossary_origin, glossary_scope_type, glossary_status,
+    premium_job_status,
+};
 use common::doc_ir::{
     ChapterDocument, DOC_IR_SCHEMA_VERSION, DocBlock, is_safe_fn_id, sanitize_micro_markup,
     strip_micro_markup,
 };
-use common::entities::{chapters, translation_jobs};
+use common::entities::{chapters, glossary_entries, translation_jobs};
 use common::error::{AppError, AppResult};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -564,6 +568,34 @@ pub async fn load_pending_story_chapters(
         .filter(chapters::Column::TranslationStatus.ne(chapter_status::SKIPPED))
         .filter(chapters::Column::TranslationStatus.ne(chapter_status::TRANSLATED))
         .order_by_asc(chapters::Column::ChapterIdx)
+        .all(db)
+        .await
+        .map_err(AppError::from)
+}
+
+/// 用户手工维护的术语：来源为 `user` / `manual`，未被驳回或取代，作用域为全局或本小说。
+/// 术语表接口和各流水线的运行时共用这一条规则，避免各处范围不一致。
+pub async fn load_user_glossary_rows(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> AppResult<Vec<glossary_entries::Model>> {
+    glossary_entries::Entity::find()
+        .filter(
+            glossary_entries::Column::Origin
+                .is_in([glossary_origin::USER, glossary_origin::MANUAL]),
+        )
+        .filter(
+            glossary_entries::Column::Status
+                .is_not_in([glossary_status::REJECTED, glossary_status::SUPERSEDED]),
+        )
+        .filter(
+            glossary_entries::Column::ScopeType
+                .eq(glossary_scope_type::GLOBAL)
+                .or(glossary_entries::Column::ScopeType
+                    .eq(glossary_scope_type::NOVEL)
+                    .and(glossary_entries::Column::ScopeId.eq(novel_id))),
+        )
+        .order_by_desc(glossary_entries::Column::Priority)
         .all(db)
         .await
         .map_err(AppError::from)

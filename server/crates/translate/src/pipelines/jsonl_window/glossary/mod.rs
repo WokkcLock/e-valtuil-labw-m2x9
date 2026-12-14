@@ -13,10 +13,8 @@ pub mod prompts;
 use std::collections::BTreeMap;
 
 use aho_corasick::AhoCorasick;
-use common::constants::{glossary_origin, glossary_scope_type, glossary_status};
-use common::entities::glossary_entries;
 use common::error::AppResult;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -297,31 +295,13 @@ pub fn merge_runtime(user: Vec<GlossaryEntry>, extracted: &[GlossaryEntry]) -> V
     merged
 }
 
-/// 读取 `glossary_entries` 里用户手工维护的约束：来源为 `user` / `manual`、未被驳回或取代，
-/// 作用域为全局或本小说。原文为空的行忽略。
+/// 读取用户手工维护的约束行（范围规则统一见 [`crate::contract::load_user_glossary_rows`]），
+/// 映射成运行时条目。原文为空的行忽略。
 pub async fn load_user_entries(
     db: &DatabaseConnection,
     novel_id: &str,
 ) -> AppResult<Vec<GlossaryEntry>> {
-    let rows = glossary_entries::Entity::find()
-        .filter(
-            glossary_entries::Column::Origin
-                .is_in([glossary_origin::USER, glossary_origin::MANUAL]),
-        )
-        .filter(
-            glossary_entries::Column::Status
-                .is_not_in([glossary_status::REJECTED, glossary_status::SUPERSEDED]),
-        )
-        .filter(
-            glossary_entries::Column::ScopeType
-                .eq(glossary_scope_type::GLOBAL)
-                .or(glossary_entries::Column::ScopeType
-                    .eq(glossary_scope_type::NOVEL)
-                    .and(glossary_entries::Column::ScopeId.eq(novel_id))),
-        )
-        .order_by_desc(glossary_entries::Column::Priority)
-        .all(db)
-        .await?;
+    let rows = crate::contract::load_user_glossary_rows(db, novel_id).await?;
 
     Ok(rows
         .into_iter()
@@ -348,6 +328,7 @@ pub async fn load_user_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::entities::glossary_entries;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
 
     fn entry(src: &str, dst: &str, info: &str) -> GlossaryEntry {
