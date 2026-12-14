@@ -595,14 +595,9 @@ pub async fn mark_job_done(db: &DatabaseConnection, novel_id: &str, job_id: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::setup_test_db;
+    use crate::test_support::{setup_test_db, uid};
     use common::constants::{chapter_kind, chapter_status, premium_job_status};
     use common::doc_ir::{ChapterKind, IllustrationLayout, SceneBreakStyle};
-    use uuid::Uuid;
-
-    fn uid(prefix: &str) -> String {
-        format!("{}_{}", prefix, Uuid::now_v7())
-    }
 
     fn make_chapter_model(
         id: &str,

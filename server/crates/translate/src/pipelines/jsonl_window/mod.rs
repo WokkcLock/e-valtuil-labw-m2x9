@@ -576,7 +576,7 @@ mod tests {
         ChapterItems, ItemState, ItemStatus, STATE_VERSION,
     };
     use crate::test_support::{
-        dummy_llm_and_config, insert_chapter, insert_novel, insert_premium_job, setup_test_db,
+        dummy_llm_and_config, insert_chapter, insert_novel, insert_premium_job, setup_test_db, uid,
     };
     use common::constants::{chapter_kind, chapter_status, premium_job_status};
     use common::doc_ir::strip_micro_markup;
@@ -592,7 +592,6 @@ mod tests {
         QuerySelect,
     };
     use tokio_util::sync::CancellationToken;
-    use uuid::Uuid;
 
     /// 术语提取每一轮的固定回复：一条确实出现在测试语料里的术语，不再派生种子。
     const GLOSSARY_REPLY: &str = r#"{"terms":[{"op":"upsert","src":"セラ","dst":"赛拉","info":"女性角色","case_sensitive":false}],"seeds":[]}"#;
@@ -632,10 +631,6 @@ mod tests {
             .filter(|(_, user)| user.contains("```jsonline"))
             .map(|(_, user)| user.clone())
             .collect()
-    }
-
-    fn uid(prefix: &str) -> String {
-        format!("{}_{}", prefix, Uuid::now_v7())
     }
 
     struct Harness {

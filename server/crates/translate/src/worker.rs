@@ -400,61 +400,10 @@ mod tests {
 #[cfg(test)]
 mod recover_tests {
     use super::recover_incomplete_jobs;
+    use crate::test_support::{insert_novel, insert_premium_job, setup_test_db, uid};
     use common::constants::premium_job_status;
-    use common::entities::{novels, translation_jobs as J};
-    use crate::test_support::setup_test_db;
+    use common::entities::translation_jobs as J;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
-    use uuid::Uuid;
-
-    fn uid(prefix: &str) -> String {
-        format!("{}_{}", prefix, Uuid::now_v7())
-    }
-
-    /// 插一条 novel（novels ActiveModel 不支持 ..Default::default()，逐字段填）
-    async fn insert_novel(db: &sea_orm::DatabaseConnection, novel_id: &str) {
-        let now = chrono::Utc::now().timestamp();
-        novels::ActiveModel {
-            id: Set(novel_id.into()),
-            user_id: Set("u".into()),
-            folder_id: Set(None),
-            title: Set("t".into()),
-            author: Set(None),
-            format: Set("epub".into()),
-            source_filename: Set("t.epub".into()),
-            storage_path: Set("t".into()),
-            cover_path: Set(None),
-            filesize_bytes: Set(0),
-            source_language: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-            series_id: Set(None),
-        }
-        .insert(db)
-        .await
-        .unwrap();
-    }
-
-    async fn insert_job(db: &sea_orm::DatabaseConnection, job_id: &str, novel_id: &str, status: &str) {
-        let now = chrono::Utc::now().timestamp();
-        J::ActiveModel {
-            id: Set(job_id.into()),
-            user_id: Set("u".into()),
-            novel_id: Set(novel_id.into()),
-            status: Set(status.into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            job_kind: Set("premium".into()),
-            checkpoint_json: Set(String::new()),
-            pipeline_name: Set("bootstrap_qa".into()),
-            mode: Set("translate".into()),
-            progress_total: Set(0),
-            progress_done: Set(0),
-            progress_unit: Set("block".into()),
-        }
-        .insert(db)
-        .await
-        .unwrap();
-    }
 
     #[tokio::test]
     async fn recover_resets_running_to_queued() {
@@ -462,7 +411,14 @@ mod recover_tests {
         let novel_id = uid("n");
         insert_novel(&db, &novel_id).await;
         let job_id = uid("j");
-        insert_job(&db, &job_id, &novel_id, premium_job_status::RUNNING).await;
+        insert_premium_job(
+            &db,
+            &job_id,
+            &novel_id,
+            "bootstrap_qa",
+            premium_job_status::RUNNING,
+        )
+        .await;
 
         let ids = recover_incomplete_jobs(&db).await.unwrap();
         assert_eq!(ids.len(), 1, "应恢复 1 条 running 的 premium job");
@@ -483,8 +439,22 @@ mod recover_tests {
         insert_novel(&db, &novel_id).await;
         let j1 = uid("j");
         let j2 = uid("j");
-        insert_job(&db, &j1, &novel_id, premium_job_status::BOOTSRAP).await;
-        insert_job(&db, &j2, &novel_id, premium_job_status::TRANSLATING).await;
+        insert_premium_job(
+            &db,
+            &j1,
+            &novel_id,
+            "bootstrap_qa",
+            premium_job_status::BOOTSRAP,
+        )
+        .await;
+        insert_premium_job(
+            &db,
+            &j2,
+            &novel_id,
+            "bootstrap_qa",
+            premium_job_status::TRANSLATING,
+        )
+        .await;
 
         let ids = recover_incomplete_jobs(&db).await.unwrap();
         assert_eq!(ids.len(), 2, "bootstrap 和 translating 都应被恢复");
@@ -500,9 +470,23 @@ mod recover_tests {
         let novel_id = uid("n");
         insert_novel(&db, &novel_id).await;
         // done 状态：不应被恢复
-        insert_job(&db, &uid("j"), &novel_id, premium_job_status::DONE).await;
+        insert_premium_job(
+            &db,
+            &uid("j"),
+            &novel_id,
+            "bootstrap_qa",
+            premium_job_status::DONE,
+        )
+        .await;
         // queued 状态：不应被恢复（已经在队列）
-        insert_job(&db, &uid("j"), &novel_id, premium_job_status::QUEUED).await;
+        insert_premium_job(
+            &db,
+            &uid("j"),
+            &novel_id,
+            "bootstrap_qa",
+            premium_job_status::QUEUED,
+        )
+        .await;
         // 非 premium kind 的 running：不应被恢复
         let now = chrono::Utc::now().timestamp();
         J::ActiveModel {

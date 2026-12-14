@@ -457,51 +457,25 @@ async fn all_chapters_settled(db: &DatabaseConnection, novel_id: &str) -> AppRes
 
 #[cfg(test)]
 mod resume_helpers_tests {
-    use crate::test_support::setup_test_db;
     use super::{
         all_chapters_settled, ensure_story_chapter_sections, reset_failed_sections,
         sync_novel_job_progress,
     };
-    use common::constants::{chapter_kind, chapter_section_status, chapter_status, premium_job_status};
+    use crate::test_support::{insert_novel, insert_premium_job, setup_test_db, uid};
+    use common::constants::{
+        chapter_kind, chapter_section_status, chapter_status, premium_job_status,
+    };
     use common::doc_ir::{
         ChapterDocument, ChapterKind, DocBlock, IllustrationLayout, SceneBreakStyle,
         strip_micro_markup,
     };
-    use common::entities::{chapter_sections, chapters, novels, translation_jobs};
+    use common::entities::{chapter_sections, chapters, translation_jobs};
     use common::splitter::slice_by_scalar_range;
     use sea_orm::{
         ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, ActiveValue::Set,
         sea_query::Expr,
     };
     use std::collections::BTreeMap;
-    use uuid::Uuid;
-
-    fn uid(prefix: &str) -> String {
-        format!("{}_{}", prefix, Uuid::now_v7())
-    }
-
-    async fn insert_novel(db: &sea_orm::DatabaseConnection, novel_id: &str) {
-        let now = chrono::Utc::now().timestamp();
-        novels::ActiveModel {
-            id: Set(novel_id.into()),
-            user_id: Set("u".into()),
-            folder_id: Set(None),
-            title: Set("t".into()),
-            author: Set(None),
-            format: Set("epub".into()),
-            source_filename: Set("t.epub".into()),
-            storage_path: Set("t".into()),
-            cover_path: Set(None),
-            filesize_bytes: Set(0),
-            source_language: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-            series_id: Set(None),
-        }
-        .insert(db)
-        .await
-        .unwrap();
-    }
 
     async fn insert_chapter(
         db: &sea_orm::DatabaseConnection,
@@ -894,28 +868,21 @@ mod resume_helpers_tests {
     async fn sync_novel_job_progress_updates_translation_job_blocks() {
         let db = setup_test_db().await;
         let novel_id = uid("n");
-        let now = chrono::Utc::now().timestamp();
         insert_novel(&db, &novel_id).await;
 
+        // 夹具默认按 block 计进度；这里特意从 chapter 单位起步，验证同步会改写成 block
         let job_id = uid("j");
-        translation_jobs::ActiveModel {
-            id: Set(job_id.clone()),
-            user_id: Set("u".into()),
-            novel_id: Set(novel_id.clone()),
-            status: Set(premium_job_status::TRANSLATING.into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            job_kind: Set("premium".into()),
-            checkpoint_json: Set(String::new()),
-            pipeline_name: Set("bootstrap_qa".into()),
-            mode: Set("translate".into()),
-            progress_total: Set(0),
-            progress_done: Set(0),
-            progress_unit: Set("chapter".into()),
-        }
-        .insert(&db)
+        let mut row: translation_jobs::ActiveModel = insert_premium_job(
+            &db,
+            &job_id,
+            &novel_id,
+            "bootstrap_qa",
+            premium_job_status::TRANSLATING,
+        )
         .await
-        .unwrap();
+        .into();
+        row.progress_unit = Set("chapter".into());
+        row.update(&db).await.unwrap();
 
         let ch_id = uid("ch");
         insert_chapter(&db, &ch_id, &novel_id, 0, chapter_status::TRANSLATING).await;
@@ -1175,7 +1142,6 @@ mod resume_helpers_tests {
 
         let db = setup_test_db().await;
         let novel_id = uid("n");
-        let now = chrono::Utc::now().timestamp();
         insert_novel(&db, &novel_id).await;
 
         // Already-settled chapter so all_chapters_settled == true
@@ -1196,24 +1162,13 @@ mod resume_helpers_tests {
             (&job_failed, premium_job_status::FAILED),
             (&job_active, premium_job_status::TRANSLATING),
         ] {
-            translation_jobs::ActiveModel {
-                id: Set(jid.clone()),
-                user_id: Set("u".into()),
-                novel_id: Set(novel_id.clone()),
-                status: Set(status.into()),
-                created_at: Set(now),
-                updated_at: Set(now),
-                job_kind: Set("premium".into()),
-                checkpoint_json: Set(completed_ck.clone()),
-                pipeline_name: Set("bootstrap_qa".into()),
-                mode: Set("translate".into()),
-                progress_total: Set(0),
-                progress_done: Set(0),
-                progress_unit: Set("block".into()),
-            }
-            .insert(&db)
-            .await
-            .unwrap();
+            // 夹具插的是空 checkpoint；这里补成「bootstrap 已完成」，后续运行不应再动它
+            let mut row: translation_jobs::ActiveModel =
+                insert_premium_job(&db, jid, &novel_id, "bootstrap_qa", status)
+                    .await
+                    .into();
+            row.checkpoint_json = Set(completed_ck.clone());
+            row.update(&db).await.unwrap();
         }
 
         let (llm_client, config) = dummy_llm_and_config();

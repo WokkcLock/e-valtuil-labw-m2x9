@@ -876,52 +876,17 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
 /// `pipeline_name` 可选但必须是已注册的名称；去重按流水线区分。
 #[tokio::test]
 async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
-    use axum::http::header::COOKIE;
     use common::constants::premium_job_status;
-    use common::entities::{novels, translation_jobs as J};
-    use sea_orm::{
-        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    };
-
-    async fn start(server: &TestServer, cookie: &str, body: Value) -> (u16, Value) {
-        let resp = server
-            .post("/api/v1/tasks")
-            .add_header(COOKIE, cookie)
-            .json(&body)
-            .await;
-        let status = resp.status_code().as_u16();
-        (status, resp.json())
-    }
+    use common::entities::translation_jobs as J;
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
     let harness = spawn_isolated_harness("bootstrap_qa").await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "owner@example.com").await;
-    let now = chrono::Utc::now().timestamp();
-    let novel_id = common::utils::uuid::new_novel_id();
-    novels::ActiveModel {
-        id: Set(novel_id.clone()),
-        user_id: Set(owner_id.clone()),
-        folder_id: Set(None),
-        title: Set("t".into()),
-        author: Set(None),
-        format: Set("epub".into()),
-        source_filename: Set("t.epub".into()),
-        storage_path: Set("t".into()),
-        cover_path: Set(None),
-        filesize_bytes: Set(0),
-        source_language: Set(None),
-        created_at: Set(now),
-        updated_at: Set(now),
-        series_id: Set(None),
-    }
-    .insert(harness.db())
-    .await
-    .expect("insert novel");
-
-    let message = |body: &Value| body["message"].as_str().unwrap_or_default().to_string();
+    let novel_id = pipeline_ui::insert_owned_novel(harness.db(), &owner_id, "t").await;
 
     // 1. 不指定：沿用配置的 active_pipeline，照原样登记
-    let (status, body) = start(
+    let (status, body) = pipeline_ui::start_task(
         harness.server(),
         &owner_cookie,
         serde_json::json!({ "novel_id": novel_id }),
@@ -931,7 +896,7 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     let first = body["data"]["job_id"].as_str().expect("job_id").to_string();
 
     // 2. 同一流水线已有活跃任务 → 复用
-    let (status, body) = start(
+    let (status, body) = pipeline_ui::start_task(
         harness.server(),
         &owner_cookie,
         serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa" }),
@@ -941,7 +906,7 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     assert_eq!(body["data"]["job_id"], first, "同一流水线复用已有任务");
 
     // 3. 别的流水线正在翻译这本小说 → 400
-    let (status, body) = start(
+    let (status, body) = pipeline_ui::start_task(
         harness.server(),
         &owner_cookie,
         serde_json::json!({ "novel_id": novel_id, "pipeline_name": "jsonl_window" }),
@@ -949,10 +914,14 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], 40000);
-    assert!(message(&body).contains("novel_busy"), "{}", message(&body));
+    assert!(
+        pipeline_ui::message_of(&body).contains("novel_busy"),
+        "{}",
+        pipeline_ui::message_of(&body)
+    );
 
     // 4. 未注册的名称 → 400
-    let (status, body) = start(
+    let (status, body) = pipeline_ui::start_task(
         harness.server(),
         &owner_cookie,
         serde_json::json!({ "novel_id": novel_id, "pipeline_name": "nope" }),
@@ -960,9 +929,9 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert!(
-        message(&body).contains("unknown_pipeline"),
+        pipeline_ui::message_of(&body).contains("unknown_pipeline"),
         "{}",
-        message(&body)
+        pipeline_ui::message_of(&body)
     );
 
     let job_count = J::Entity::find()
@@ -982,7 +951,7 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
         .exec(harness.db())
         .await
         .expect("cancel first job");
-    let (status, body) = start(
+    let (status, body) = pipeline_ui::start_task(
         harness.server(),
         &owner_cookie,
         serde_json::json!({ "novel_id": novel_id, "pipeline_name": " jsonl_window " }),
@@ -1000,14 +969,14 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     assert_eq!(created.status, premium_job_status::QUEUED);
 
     // 6. 留空等价于不指定：此时默认流水线与正在跑的 jsonl_window 不是同一条
-    let (status, body) = start(
+    let (status, body) = pipeline_ui::start_task(
         harness.server(),
         &owner_cookie,
         serde_json::json!({ "novel_id": novel_id, "pipeline_name": "" }),
     )
     .await;
     assert_eq!(status, 400, "{body}");
-    let (status, body) = start(
+    let (status, body) = pipeline_ui::start_task(
         harness.server(),
         &owner_cookie,
         serde_json::json!({ "novel_id": novel_id, "pipeline_name": "jsonl_window" }),

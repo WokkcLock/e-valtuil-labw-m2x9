@@ -8,7 +8,7 @@ use super::*;
 use axum::http::header::COOKIE;
 
 /// 给用户插一本最小的小说行，返回 novel_id。
-async fn insert_owned_novel(
+pub(super) async fn insert_owned_novel(
     db: &sea_orm::DatabaseConnection,
     user_id: &str,
     title: &str,
@@ -113,7 +113,7 @@ async fn insert_chapter_row(
     chapter_id
 }
 
-async fn start_task(server: &TestServer, cookie: &str, body: Value) -> (u16, Value) {
+pub(super) async fn start_task(server: &TestServer, cookie: &str, body: Value) -> (u16, Value) {
     let resp = server
         .post("/api/v1/tasks")
         .add_header(COOKIE, cookie)
@@ -135,7 +135,7 @@ async fn get_json(server: &TestServer, url: &str, cookie: &str) -> (u16, Value) 
     (resp.status_code().as_u16(), resp.json())
 }
 
-fn message_of(body: &Value) -> String {
+pub(super) fn message_of(body: &Value) -> String {
     body["message"].as_str().unwrap_or_default().to_string()
 }
 

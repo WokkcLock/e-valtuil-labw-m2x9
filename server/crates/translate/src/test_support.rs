@@ -103,6 +103,11 @@ timeout_seconds = 1
     (std::sync::Arc::new(client), std::sync::Arc::new(config))
 }
 
+/// 测试 id：`前缀_uuidv7`，各测试并行插入互不冲突。
+pub fn uid(prefix: &str) -> String {
+    format!("{}_{}", prefix, uuid::Uuid::now_v7())
+}
+
 /// 插一条小说行（章节、任务、术语等表对它有外键约束）。
 pub async fn insert_novel(db: &DatabaseConnection, novel_id: &str) {
     let now = chrono::Utc::now().timestamp();
