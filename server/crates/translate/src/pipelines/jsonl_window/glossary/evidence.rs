@@ -1,4 +1,4 @@
-//! 术语取证：对全书语料做字面命中统计、取邻近语境、枚举公共词根、分析条目关系。
+//! 术语取证：对全书语料做字面命中统计、分析条目关系。
 //!
 //! 全部是确定性的机械计算，不调用模型。它们给提取循环提供「可核对的证据」：
 //! 挡住模型凭空编造的术语，也提示可能的合并与冲突。
@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use aho_corasick::AhoCorasick;
 
 use super::{GlossaryEntry, normalize_literal};
-use crate::pipelines::jsonl_window::state::ChapterRun;
 
 /// 语料里的一个条目定位：第几章、章内第几条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -24,22 +23,9 @@ pub struct Corpus<'a> {
 }
 
 impl<'a> Corpus<'a> {
-    pub fn from_runs(runs: &'a [ChapterRun]) -> Self {
-        Self {
-            chapters: runs
-                .iter()
-                .map(|run| run.plain.iter().map(String::as_str).collect())
-                .collect(),
-        }
-    }
-
-    /// 测试或裁剪时直接由文本构造。
+    /// 直接由各章文本构造；提取循环（见 `glossary/mod.rs`）和测试都用它。
     pub fn from_texts(chapters: Vec<Vec<&'a str>>) -> Self {
         Self { chapters }
-    }
-
-    pub fn chapter_count(&self) -> usize {
-        self.chapters.len()
     }
 
     pub fn item_count(&self) -> usize {
@@ -95,10 +81,6 @@ pub struct PatternEvidence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiteralEvidence {
-    /// 扫描过的条目总数。
-    pub scanned_item_count: usize,
-    /// 至少命中一个检索词的条目数。
-    pub matched_item_count: usize,
     /// 与输入的检索词一一对应、顺序一致。
     pub patterns: Vec<PatternEvidence>,
 }
@@ -112,8 +94,6 @@ pub fn match_literals(
     max_samples: usize,
 ) -> LiteralEvidence {
     let mut evidence = LiteralEvidence {
-        scanned_item_count: 0,
-        matched_item_count: 0,
         patterns: patterns
             .iter()
             .map(|pattern| PatternEvidence {
@@ -147,7 +127,6 @@ pub fn match_literals(
 
     let mut seen = vec![false; patterns.len()];
     for (item, text) in corpus.iter() {
-        evidence.scanned_item_count += 1;
         seen.fill(false);
         for bucket in buckets.iter().flatten() {
             let haystack: std::borrow::Cow<'_, str> = if bucket.case_sensitive {
@@ -172,9 +151,6 @@ pub fn match_literals(
                     stats.samples_complete = false;
                 }
             }
-        }
-        if seen.iter().any(|&hit| hit) {
-            evidence.matched_item_count += 1;
         }
     }
     evidence
@@ -202,92 +178,6 @@ fn build_bucket(patterns: Vec<(String, usize)>, case_sensitive: bool) -> Option<
             None
         }
     }
-}
-
-/// 每个目标条目的语境：同章内前后各至多 `neighbors` 条（连自己在内）。
-///
-/// 返回目标 → 语境条目列表（含自身，按原文顺序）；越界的目标被忽略。
-pub fn item_contexts(
-    corpus: &Corpus<'_>,
-    targets: &[ItemRef],
-    neighbors: usize,
-) -> BTreeMap<ItemRef, Vec<ItemRef>> {
-    let mut contexts = BTreeMap::new();
-    for target in targets {
-        let Some(count) = corpus.chapters.get(target.chapter_index).map(Vec::len) else {
-            continue;
-        };
-        if target.item_index >= count {
-            continue;
-        }
-        let start = target.item_index.saturating_sub(neighbors);
-        let end = (target.item_index + neighbors + 1).min(count);
-        contexts.insert(
-            *target,
-            (start..end)
-                .map(|item_index| ItemRef {
-                    chapter_index: target.chapter_index,
-                    item_index,
-                })
-                .collect(),
-        );
-    }
-    contexts
-}
-
-/// 公共词根候选：保留首个词形的原始写法。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootCandidate {
-    pub root: String,
-    pub char_len: usize,
-}
-
-/// 枚举若干相关词形的公共连续片段，按可见长度升序，等长时保持发现顺序。
-///
-/// 归一化后不足两种不同写法时没有「公共」可言，返回空。
-pub fn derive_common_literal_roots(forms: &[String]) -> Vec<RootCandidate> {
-    let normalized: Vec<String> = forms
-        .iter()
-        .map(|form| normalize_literal(form.trim(), false))
-        .collect();
-    let distinct: BTreeSet<&str> = normalized.iter().map(String::as_str).collect();
-    if distinct.len() < 2 {
-        return Vec::new();
-    }
-
-    let base: Vec<char> = forms[0].trim().chars().collect();
-    let others: Vec<Vec<char>> = normalized[1..]
-        .iter()
-        .map(|form| form.chars().collect())
-        .collect();
-    let mut candidates: Vec<RootCandidate> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for start in 0..base.len() {
-        for end in start + 1..=base.len() {
-            let root: String = base[start..end].iter().collect();
-            let key = normalize_literal(&root, false);
-            if key.trim().is_empty() || !seen.insert(key.clone()) {
-                continue;
-            }
-            let key_chars: Vec<char> = key.chars().collect();
-            if others
-                .iter()
-                .all(|form| contains_sequence(form, &key_chars))
-            {
-                candidates.push(RootCandidate {
-                    root,
-                    char_len: end - start,
-                });
-            }
-        }
-    }
-    // 稳定排序：等长候选保持发现顺序
-    candidates.sort_by_key(|candidate| candidate.char_len);
-    candidates
-}
-
-fn contains_sequence(form: &[char], part: &[char]) -> bool {
-    !part.is_empty() && form.windows(part.len()).any(|window| window == part)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,7 +345,6 @@ mod tests {
     #[test]
     fn corpus_flattens_chapters_in_order() {
         let corpus = corpus();
-        assert_eq!(corpus.chapter_count(), 2);
         assert_eq!(corpus.item_count(), 5);
         assert_eq!(
             corpus.iter().map(|(item, _)| item).collect::<Vec<_>>(),
@@ -488,8 +377,6 @@ mod tests {
             ],
             10,
         );
-        assert_eq!(evidence.scanned_item_count, 5);
-        assert_eq!(evidence.matched_item_count, 2, "两条不同的条目命中");
 
         let sera = &evidence.patterns[0];
         assert_eq!(sera.key, "sera");
@@ -550,95 +437,6 @@ mod tests {
             "半角片假名经 NFKC 归一后同样命中"
         );
         assert!(match_literals(&corpus(), &[], 4).patterns.is_empty());
-    }
-
-    #[test]
-    fn item_contexts_clips_windows_at_chapter_bounds_and_skips_unknown_targets() {
-        let contexts = item_contexts(
-            &corpus(),
-            &refs(&[(0, 0), (0, 1), (1, 1), (5, 0), (0, 9)]),
-            2,
-        );
-        assert_eq!(contexts.len(), 3, "越界的目标被忽略");
-        assert_eq!(
-            contexts[&ItemRef {
-                chapter_index: 0,
-                item_index: 0
-            }],
-            refs(&[(0, 0), (0, 1), (0, 2)])
-        );
-        assert_eq!(
-            contexts[&ItemRef {
-                chapter_index: 0,
-                item_index: 1
-            }],
-            refs(&[(0, 0), (0, 1), (0, 2)]),
-            "窗口不会伸到别的章"
-        );
-        assert_eq!(
-            contexts[&ItemRef {
-                chapter_index: 1,
-                item_index: 1
-            }],
-            refs(&[(1, 0), (1, 1)])
-        );
-        assert!(
-            item_contexts(&corpus(), &refs(&[(0, 1)]), 0).contains_key(&ItemRef {
-                chapter_index: 0,
-                item_index: 1
-            })
-        );
-    }
-
-    fn forms(list: &[&str]) -> Vec<String> {
-        list.iter().map(|form| form.to_string()).collect()
-    }
-
-    #[test]
-    fn common_roots_are_shortest_first_and_keep_the_first_forms_spelling() {
-        let roots = derive_common_literal_roots(&forms(&["ドトール家", "ドトール領"]));
-        assert_eq!(
-            roots
-                .iter()
-                .map(|root| root.root.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "ド",
-                "ト",
-                "ー",
-                "ル",
-                "ドト",
-                "トー",
-                "ール",
-                "ドトー",
-                "トール",
-                "ドトール"
-            ],
-            "不包含只属于某一个词形的「家」「領」"
-        );
-        assert!(
-            roots
-                .iter()
-                .all(|root| root.char_len == root.root.chars().count())
-        );
-    }
-
-    #[test]
-    fn common_roots_compare_case_insensitively_and_need_two_distinct_forms() {
-        let roots = derive_common_literal_roots(&forms(&["Sera", "sera"]));
-        assert!(roots.is_empty(), "归一化后只有一种写法");
-
-        let roots = derive_common_literal_roots(&forms(&["Arc Knight", "arc"]));
-        assert_eq!(
-            roots
-                .iter()
-                .map(|root| root.root.as_str())
-                .collect::<Vec<_>>(),
-            vec!["A", "r", "c", "Ar", "rc", "Arc"],
-            "按首个词形的原始大小写返回"
-        );
-        assert!(derive_common_literal_roots(&forms(&["唯一"])).is_empty());
-        assert!(derive_common_literal_roots(&[]).is_empty());
     }
 
     #[test]

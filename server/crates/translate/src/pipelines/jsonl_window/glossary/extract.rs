@@ -84,10 +84,6 @@ impl RegionSampler {
         }
     }
 
-    pub fn region_count(&self) -> usize {
-        self.zones.len()
-    }
-
     /// 每个区域取一段连续的条目，直到达到目标字符数或区域取尽。
     pub fn sample(&mut self, corpus: &Corpus<'_>) -> Vec<SampledRegion> {
         let flat: Vec<(usize, &str)> = corpus
@@ -521,7 +517,6 @@ mod tests {
     #[test]
     fn sampler_handles_tiny_and_empty_corpora() {
         let mut empty_sampler = RegionSampler::new(0, 3, 100);
-        assert_eq!(empty_sampler.region_count(), 1);
         assert!(
             empty_sampler
                 .sample(&Corpus::from_texts(vec![vec![]]))
@@ -530,7 +525,6 @@ mod tests {
 
         let tiny = Corpus::from_texts(vec![vec!["唯一の文。"]]);
         let mut sampler = RegionSampler::new(1, 3, 4000);
-        assert_eq!(sampler.region_count(), 1, "区域数不超过条目数");
         assert_eq!(sampler.sample(&tiny)[0].text, "唯一の文。");
     }
 
