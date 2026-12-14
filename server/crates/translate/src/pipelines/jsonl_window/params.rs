@@ -98,11 +98,6 @@ impl JsonlWindowParams {
         self.glossary_region_chars = self.glossary_region_chars.max(200);
         self.glossary_max_entries = self.glossary_max_entries.max(1);
     }
-
-    /// 每块允许的非空行数上限，避免大量很短的条目把块撑得过大。
-    pub fn line_limit(&self) -> usize {
-        (self.input_token_limit / 16).max(8)
-    }
 }
 
 #[cfg(test)]
@@ -134,7 +129,6 @@ mod tests {
         assert_eq!(params.concurrency, 8);
         assert_eq!(params.target_language.as_deref(), Some("简体中文"));
         assert_eq!(params.glossary_max_rounds, 4);
-        assert_eq!(params.line_limit(), 32);
     }
 
     #[test]
@@ -157,13 +151,5 @@ mod tests {
         assert_eq!(params.concurrency, 1);
         assert_eq!(params.glossary_sample_regions, 1);
         assert_eq!(params.glossary_seeds_per_round, 1);
-    }
-
-    #[test]
-    fn line_limit_has_floor_of_eight() {
-        let mut params = JsonlWindowParams::default();
-        assert_eq!(params.line_limit(), 48);
-        params.input_token_limit = 0;
-        assert_eq!(params.line_limit(), 8);
     }
 }
