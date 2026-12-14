@@ -180,7 +180,7 @@ pub struct CompiledGlossary {
 #[derive(Debug, Clone)]
 struct Bucket {
     matcher: AhoCorasick,
-    /// 匹配器的 pattern 下标 → `entries` 下标
+    /// 匹配器的 pattern 下标 → 使用方的下标（术语表条目或检索词）
     entry_indexes: Vec<usize>,
 }
 

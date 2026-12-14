@@ -5,9 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aho_corasick::AhoCorasick;
-
-use super::{GlossaryEntry, normalize_literal};
+use super::{GlossaryEntry, build_bucket, normalize_literal};
 
 /// 语料里的一个条目定位：第几章、章内第几条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -120,22 +118,23 @@ pub fn match_literals(
             insensitive.push((normalized, index));
         }
     }
+    // 共享桶只存下标映射，大小写策略随桶带上：敏感桶直接匹配原文，不敏感桶先归一
     let buckets = [
-        build_bucket(sensitive, true),
-        build_bucket(insensitive, false),
+        build_bucket(sensitive).map(|bucket| (bucket, true)),
+        build_bucket(insensitive).map(|bucket| (bucket, false)),
     ];
 
     let mut seen = vec![false; patterns.len()];
     for (item, text) in corpus.iter() {
         seen.fill(false);
-        for bucket in buckets.iter().flatten() {
-            let haystack: std::borrow::Cow<'_, str> = if bucket.case_sensitive {
+        for (bucket, case_sensitive) in buckets.iter().flatten() {
+            let haystack: std::borrow::Cow<'_, str> = if *case_sensitive {
                 std::borrow::Cow::Borrowed(text)
             } else {
                 std::borrow::Cow::Owned(normalize_literal(text, false))
             };
             for found in bucket.matcher.find_overlapping_iter(haystack.as_ref()) {
-                let Some(&index) = bucket.pattern_indexes.get(found.pattern().as_usize()) else {
+                let Some(&index) = bucket.entry_indexes.get(found.pattern().as_usize()) else {
                     continue;
                 };
                 let stats = &mut evidence.patterns[index];
@@ -154,30 +153,6 @@ pub fn match_literals(
         }
     }
     evidence
-}
-
-struct Bucket {
-    matcher: AhoCorasick,
-    pattern_indexes: Vec<usize>,
-    case_sensitive: bool,
-}
-
-fn build_bucket(patterns: Vec<(String, usize)>, case_sensitive: bool) -> Option<Bucket> {
-    if patterns.is_empty() {
-        return None;
-    }
-    let pattern_indexes = patterns.iter().map(|(_, index)| *index).collect();
-    match AhoCorasick::new(patterns.iter().map(|(pattern, _)| pattern.as_str())) {
-        Ok(matcher) => Some(Bucket {
-            matcher,
-            pattern_indexes,
-            case_sensitive,
-        }),
-        Err(err) => {
-            tracing::warn!(error = %err, "jsonl_window: literal matcher build failed");
-            None
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
