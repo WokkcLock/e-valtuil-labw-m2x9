@@ -91,10 +91,14 @@ pub struct TranslatorAgent {
 
 impl TranslatorAgent {
     pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
+        // 序列化真失败时记告警、用空 schema 往下走，不让任务线程 panic
         let schema = serde_json::to_value(schemars::schema_for!(
             crate::pipelines::bootstrap_qa::types::TranslationOutput
         ))
-        .expect("TranslationOutput schema serialization failed");
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "TranslationOutput schema serialization failed");
+            serde_json::Value::Null
+        });
         Self { llm_client, config, schema }
     }
 

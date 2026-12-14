@@ -78,8 +78,11 @@ Output ONLY a JSON object whose TOP-LEVEL fields are EXACTLY:
 /// Phase 2（fallback）用：任务 + 字段说明 + 完整 JSON Schema + 防御文案。
 /// schema 由调用方传入（BootStrapAgent 缓存），不再内部 schema_for!。
 fn build_system_prompt_fallback(target_language: &str, schema: &serde_json::Value) -> String {
-    let schema_json =
-        serde_json::to_string_pretty(schema).expect("BootstrapState schema serialization failed");
+    // schema 一定能序列化；真失败了宁可少这一段文本，也不让任务线程 panic
+    let schema_json = serde_json::to_string_pretty(schema).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "BootstrapState schema serialization failed");
+        String::new()
+    });
     format!(
         r#"You are a literary analyst running an incremental analysis pipeline.
 You will receive:
@@ -282,9 +285,13 @@ pub struct BootStrapAgent {
 impl BootStrapAgent {
     /// 从已有的 BootstrapState 恢复（断点续传）
     pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
-        // schema_for! 只在此执行一次（运行时类型反射，昂贵）
-        let schema = serde_json::to_value(schemars::schema_for!(BootstrapState))
-            .expect("BootstrapState schema serialization failed");
+        // schema_for! 只在此执行一次（运行时类型反射，昂贵）。
+        // 序列化真失败时记告警、用空 schema 往下走：错误会以请求失败的形式暴露，而不是让任务线程 panic
+        let schema =
+            serde_json::to_value(schemars::schema_for!(BootstrapState)).unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "BootstrapState schema serialization failed");
+                serde_json::Value::Null
+            });
         Self {
             llm_client,
             config,
