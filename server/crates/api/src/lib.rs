@@ -2,6 +2,7 @@ pub mod auth;
 pub mod middleware;
 pub mod novel;
 pub mod openapi;
+pub mod pipeline;
 pub mod reader;
 pub mod router;
 pub mod state;

@@ -1,42 +1,51 @@
 //! 任务管理：premium 任务生命周期的 HTTP handlers。
 //!
 //! 5 个 handler 对应 premium job 的生命周期：
-//! - `start`：建 job(queued) + enqueue + 去重（同 novel 已有活跃 job 则返回已有）
-//! - `detail`：查询单个 job 详情 + 章节 section 粒度翻译进度
+//! - `start`：建 job(queued) + enqueue + 去重（同 novel 已有同流水线、模式兼容的活跃 job 则返回已有）
+//! - `detail`：查询单个 job 详情 + 流水线自己上报的进度
 //! - `list`：当前用户的 premium job 分页列表
 //! - `cancel`：触发 CancellationToken + 落库 cancelled
 //! - `delete`：仅删 job 记录（译文保留）
 //!
 //! 路由 RESTful 化为 /api/v1/tasks/*，注册见 `routes::task_man_routes`。
 
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
+use translate::pipeline::JobMode;
 
-use super::models::{ListQuery, StartBody};
+use super::models::{
+    ListQuery, StartBody, StartResponse, TaskDetail, TaskListItem, TaskListResponse, TaskProgress,
+};
+use crate::auth::middleware::AuthUser;
+use crate::pipeline::handlers::resolve_pipeline_name;
+use crate::state::AppState;
 use common::constants::{chapter_section_status, premium_job_status};
 use common::entities::{chapter_sections as S, novels, translation_jobs as J};
 use common::error::{ApiResponse, AppError, AppResult};
-use crate::auth::middleware::AuthUser;
-use crate::state::AppState;
 
 /// POST /tasks：建 job(queued) + enqueue + 去重。
 ///
 /// 流水线：请求里的 `pipeline_name` 必须是已注册的名称；不传或留空时用配置的 `active_pipeline`。
 ///
-/// 去重规则：同 novel 已有**同一流水线**的活跃 job（queued/running/bootstrap/translating）时，
-/// 直接返回该 job_id，避免重复入队；已有别的流水线的活跃 job 时返回 BadRequest——
-/// 两条流水线会同时改写同一批章节的译文，不能并行。
+/// 模式（`mode`，默认 `translate`）：`analyze` 只跑流水线的预分析阶段（所选流水线必须有这一阶段），
+/// `retranslate` 先清空这本书已有的译文再整本重译。
+///
+/// 去重规则：同 novel 已有**同一流水线**的活跃 job（queued/running/bootstrap/translating）且模式兼容时，
+/// 直接返回该 job_id，避免重复入队；模式不兼容（比如正在训练却要求重译），或已有别的流水线的活跃 job 时，
+/// 返回 BadRequest——两条流水线会同时改写同一批章节的译文，不能并行。
 #[utoipa::path(
     post,
     summary = "触发任务",
     path = "/api/v1/tasks",
     request_body = StartBody,
-    responses((status = 200, description = "job 已创建/复用并 enqueue，返回 job_id / status", body = serde_json::Value)),
+    responses((status = 200, description = "job 已创建/复用并 enqueue，返回 job_id / status / mode / pipeline_name / reused", body = StartResponse)),
     tag = "任务管理",
     security(("session" = [])),
 )]
@@ -55,20 +64,22 @@ pub async fn start(
     }
 
     // 请求显式指定的流水线必须已注册；未指定时沿用配置的 active_pipeline（历史行为，原样记录）
-    let pipeline_name = match body.pipeline_name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => {
-            if !translate::pipeline::is_registered(name) {
-                return Err(AppError::BadRequest(format!("unknown_pipeline: {name}")));
-            }
-            name.to_owned()
-        }
-        _ => match state.config.active_pipeline.trim() {
-            "" => "bootstrap_qa".to_string(),
-            name => name.to_owned(),
-        },
-    };
+    let pipeline_name =
+        resolve_pipeline_name(body.pipeline_name.as_deref(), &state.config.active_pipeline)?;
 
-    // 去重：查同 novel 的活跃 premium job
+    // 模式：不传按普通翻译；只做预分析的，所选流水线得有预分析阶段
+    let mode = match body.mode.as_deref().map(str::trim) {
+        None | Some("") => JobMode::Translate,
+        Some(raw) => JobMode::parse(raw)
+            .ok_or_else(|| AppError::BadRequest(format!("unknown_mode: {raw}")))?,
+    };
+    if mode == JobMode::Analyze && !translate::pipeline::supports_analysis(&pipeline_name) {
+        return Err(AppError::BadRequest(format!(
+            "pipeline_has_no_analysis: {pipeline_name}"
+        )));
+    }
+
+    // 去重：查同 novel 的活跃 premium job（最新的在前）
     let active_pipeline = state.config.active_pipeline.trim();
     let active_jobs = J::Entity::find()
         .filter(J::Column::NovelId.eq(&body.novel_id))
@@ -80,51 +91,69 @@ pub async fn start(
             premium_job_status::TRANSLATING,
         ]))
         .order_by_desc(J::Column::CreatedAt)
+        .order_by_desc(J::Column::Id)
         .all(&state.db)
         .await?;
 
-    let job_id = if let Some(j) = active_jobs
+    // (job_id, 任务当前状态, 任务实际的模式, 是否复用)
+    let (job_id, status, job_mode, reused) = match active_jobs
         .iter()
         .find(|j| job_runs_pipeline(j, active_pipeline) == pipeline_name)
     {
-        // 同一流水线已有活跃 job → 复用，不再新建
-        j.id.clone()
-    } else if let Some(j) = active_jobs.first() {
-        // 别的流水线正在翻译这本小说 → 不能并行
-        return Err(AppError::BadRequest(format!(
-            "novel_busy: pipeline '{}' is already running on this novel",
-            job_runs_pipeline(j, active_pipeline)
-        )));
-    } else {
-        // 逐字段构造（translation_jobs ActiveModel 不支持 ..Default::default()）
-        let id = common::utils::uuid::new_translation_job_id();
-        let now = chrono::Utc::now().timestamp();
-        J::ActiveModel {
-            id: Set(id.clone()),
-            user_id: Set(auth_user.user.id.clone()),
-            novel_id: Set(body.novel_id.clone()),
-            status: Set(premium_job_status::QUEUED.into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            job_kind: Set("premium".into()),
-            checkpoint_json: Set(String::new()),
-            pipeline_name: Set(pipeline_name),
-            progress_total: Set(0),
-            progress_done: Set(0),
-            progress_unit: Set("block".into()),
+        // 同一流水线已有活跃 job：模式兼容就复用，否则它正在做另一件事，不能搭便车
+        Some(j) => {
+            let active_mode = job_mode_of(j);
+            if !mode.is_satisfied_by(active_mode) {
+                return Err(AppError::BadRequest(format!(
+                    "novel_busy: pipeline '{}' is already running on this novel in '{}' mode",
+                    pipeline_name,
+                    active_mode.as_str()
+                )));
+            }
+            (j.id.clone(), j.status.clone(), active_mode, true)
         }
-        .insert(&state.db)
-        .await?
-        .id
+        // 别的流水线正在翻译这本小说 → 不能并行
+        None if !active_jobs.is_empty() => {
+            return Err(AppError::BadRequest(format!(
+                "novel_busy: pipeline '{}' is already running on this novel",
+                job_runs_pipeline(&active_jobs[0], active_pipeline)
+            )));
+        }
+        None => {
+            // 逐字段构造（translation_jobs ActiveModel 不支持 ..Default::default()）
+            let id = common::utils::uuid::new_translation_job_id();
+            let now = chrono::Utc::now().timestamp();
+            J::ActiveModel {
+                id: Set(id.clone()),
+                user_id: Set(auth_user.user.id.clone()),
+                novel_id: Set(body.novel_id.clone()),
+                status: Set(premium_job_status::QUEUED.into()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                job_kind: Set("premium".into()),
+                checkpoint_json: Set(String::new()),
+                pipeline_name: Set(pipeline_name.clone()),
+                mode: Set(mode.as_str().to_owned()),
+                progress_total: Set(0),
+                progress_done: Set(0),
+                progress_unit: Set("block".into()),
+            }
+            .insert(&state.db)
+            .await?;
+            (id, premium_job_status::QUEUED.to_owned(), mode, false)
+        }
     };
 
     // 入队（fire and forget）
     state.job_queue.enqueue(job_id.clone()).await;
 
-    Ok(ApiResponse::success_with(serde_json::json!({
-        "job_id": job_id,
-        "status": premium_job_status::QUEUED,
-    })))
+    Ok(ApiResponse::success_with(StartResponse {
+        job_id,
+        status,
+        pipeline_name,
+        mode: job_mode.as_str().to_owned(),
+        reused,
+    }))
 }
 
 /// 任务实际会执行的流水线名称：登记为空的历史任务按配置的 `active_pipeline` 计。
@@ -137,15 +166,79 @@ fn job_runs_pipeline<'a>(job: &'a J::Model, active_pipeline: &'a str) -> &'a str
     }
 }
 
-/// GET /tasks/{id}：job 详情 + 章节 section 粒度翻译进度。
+/// 任务登记的运行模式；老任务行或写坏的值一律按普通翻译展示。
+fn job_mode_of(job: &J::Model) -> JobMode {
+    JobMode::parse(&job.mode).unwrap_or(JobMode::Translate)
+}
+
+/// 任务行上流水线自己上报的进度（还没上报时为 0 / 0）。
+fn reported_progress(job: &J::Model) -> TaskProgress {
+    let total = job.progress_total.max(0);
+    TaskProgress {
+        unit: job.progress_unit.clone(),
+        done: job.progress_done.clamp(0, total),
+        total,
+    }
+}
+
+/// 详情页的进度：优先用流水线自己上报的数字。
 ///
-/// 进度统计：novel 下全部 section 数 vs 已 translated 数。
+/// 只有没登记流水线名称的老任务才回退去数 `chapter_sections`——那时只有 `bootstrap_qa` 一条流水线，
+/// 它的进度就是 section 的翻译数。新任务即使还没上报（0 / 0）也不去读别的流水线的私有表。
+async fn job_progress(db: &DatabaseConnection, job: &J::Model) -> AppResult<TaskProgress> {
+    if !job.pipeline_name.trim().is_empty() || job.progress_total > 0 {
+        return Ok(reported_progress(job));
+    }
+    let of_novel = S::Entity::find().filter(S::Column::NovelId.eq(&job.novel_id));
+    let total = i64::try_from(of_novel.clone().count(db).await?).unwrap_or(i64::MAX);
+    let translated = i64::try_from(
+        of_novel
+            .filter(S::Column::TranslationStatus.eq(chapter_section_status::TRANSLATED))
+            .count(db)
+            .await?,
+    )
+    .unwrap_or(i64::MAX);
+    Ok(TaskProgress {
+        unit: job.progress_unit.clone(),
+        done: translated,
+        total,
+    })
+}
+
+/// 取这批任务对应小说的标题（只查当前用户名下的，不读别人的书名）。
+async fn novel_titles(
+    db: &DatabaseConnection,
+    user_id: &str,
+    jobs: &[J::Model],
+) -> AppResult<HashMap<String, String>> {
+    let ids: Vec<String> = jobs
+        .iter()
+        .map(|job| job.novel_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String)> = novels::Entity::find()
+        .select_only()
+        .column(novels::Column::Id)
+        .column(novels::Column::Title)
+        .filter(novels::Column::Id.is_in(ids))
+        .filter(novels::Column::UserId.eq(user_id))
+        .into_tuple::<(String, String)>()
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// GET /tasks/{id}：job 详情 + 流水线自己上报的进度。
 #[utoipa::path(
     get,
     summary = "任务详情 + 进度",
     path = "/api/v1/tasks/{id}",
     params(("id" = String, Path, description = "job ID")),
-    responses((status = 200, description = "job 详情 + 章节 section 粒度翻译进度", body = serde_json::Value)),
+    responses((status = 200, description = "job 详情 + 进度（done / total / unit）", body = TaskDetail)),
     tag = "任务管理",
     security(("session" = [])),
 )]
@@ -162,48 +255,28 @@ pub async fn detail(
         return Err(AppError::Forbidden("job_not_owned".into()));
     }
 
-    let (total, translated) = if job.progress_total > 0 {
-        (
-            job.progress_total as u64,
-            job.progress_done.clamp(0, job.progress_total) as u64,
-        )
-    } else {
-        let total: u64 = S::Entity::find()
-            .filter(S::Column::NovelId.eq(&job.novel_id))
-            .count(&state.db)
-            .await
-            .unwrap_or(0);
-        let translated: u64 = S::Entity::find()
-            .filter(S::Column::NovelId.eq(&job.novel_id))
-            .filter(S::Column::TranslationStatus.eq(chapter_section_status::TRANSLATED))
-            .count(&state.db)
-            .await
-            .unwrap_or(0);
-        (total, translated)
-    };
-
-    Ok(ApiResponse::success_with(serde_json::json!({
-        "job_id": job.id,
-        "status": job.status,
-        "novel_id": job.novel_id,
-        "pipeline_name": job.pipeline_name,
-        "progress": {
-            "unit": job.progress_unit,
-            "sections": {
-                "total": total,
-                "translated": translated,
-            }
-        }
-    })))
+    let progress = job_progress(&state.db, &job).await?;
+    let pipeline_name = job_runs_pipeline(&job, state.config.active_pipeline.trim()).to_owned();
+    let mode = job_mode_of(&job).as_str().to_owned();
+    Ok(ApiResponse::success_with(TaskDetail {
+        job_id: job.id,
+        status: job.status,
+        novel_id: job.novel_id,
+        pipeline_name,
+        mode,
+        created_at: job.created_at,
+        updated_at: job.updated_at,
+        progress,
+    }))
 }
 
-/// GET /tasks/page：分页列表（仅当前用户的 premium job，可按 novel_id 过滤）。
+/// GET /tasks/page：分页列表（仅当前用户的 premium job，可按 novel_id 过滤，最新的在前）。
 #[utoipa::path(
     get,
     summary = "任务分页查询",
     path = "/api/v1/tasks/page",
     params(ListQuery),
-    responses((status = 200, description = "当前用户的 premium job 分页列表", body = serde_json::Value)),
+    responses((status = 200, description = "当前用户的 premium job 分页列表", body = TaskListResponse)),
     tag = "任务管理",
     security(("session" = [])),
 )]
@@ -221,24 +294,38 @@ pub async fn task_page_list(
     if let Some(novel_id) = &q.novel_id {
         query = query.filter(J::Column::NovelId.eq(novel_id));
     }
+    // 创建时间只精确到秒，同一秒内的任务按 id 再排一次，保证「最新在前」是稳定的
     let pager = query
         .order_by_desc(J::Column::CreatedAt)
+        .order_by_desc(J::Column::Id)
         .paginate(&state.db, per_page as u64);
 
-    let total = pager.num_items().await.unwrap_or(0);
-    let rows = pager.fetch_page((page - 1) as u64).await.unwrap_or_default();
+    let total = i64::try_from(pager.num_items().await?).unwrap_or(i64::MAX);
+    let rows = pager.fetch_page((page - 1) as u64).await?;
+    let titles = novel_titles(&state.db, &auth_user.user.id, &rows).await?;
+    let active_pipeline = state.config.active_pipeline.trim();
 
-    Ok(ApiResponse::success_with(serde_json::json!({
-        "page": page,
-        "per_page": per_page,
-        "total": total,
-        "items": rows.iter().map(|j| serde_json::json!({
-            "job_id": j.id,
-            "novel_id": j.novel_id,
-            "status": j.status,
-            "created_at": j.created_at,
-        })).collect::<Vec<_>>(),
-    })))
+    let items = rows
+        .iter()
+        .map(|job| TaskListItem {
+            job_id: job.id.clone(),
+            novel_id: job.novel_id.clone(),
+            novel_title: titles.get(&job.novel_id).cloned(),
+            status: job.status.clone(),
+            pipeline_name: job_runs_pipeline(job, active_pipeline).to_owned(),
+            mode: job_mode_of(job).as_str().to_owned(),
+            created_at: job.created_at,
+            updated_at: job.updated_at,
+            progress: reported_progress(job),
+        })
+        .collect();
+
+    Ok(ApiResponse::success_with(TaskListResponse {
+        page,
+        per_page,
+        total,
+        items,
+    }))
 }
 
 /// POST /tasks/{id}/cancel：触发 cancel + 落库 cancelled。

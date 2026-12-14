@@ -179,6 +179,7 @@ pub async fn insert_premium_job(
         job_kind: Set("premium".into()),
         checkpoint_json: Set(String::new()),
         pipeline_name: Set(pipeline_name.into()),
+        mode: Set("translate".into()),
         progress_total: Set(0),
         progress_done: Set(0),
         progress_unit: Set("block".into()),

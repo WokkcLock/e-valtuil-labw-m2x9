@@ -25,12 +25,50 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-ghost { background: transparent; color: var(--ink-soft); border: 1px solid var(--border); }
 .btn-ghost:hover:not(:disabled) { background: var(--paper-deep); }
 
-input, textarea {
+input, textarea, select {
   background: var(--paper-card); color: var(--ink);
   border: 1px solid var(--border); border-radius: 6px;
   padding: 8px 12px; font-size: 14px; font-family: inherit;
 }
-input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); }
+select { cursor: pointer; }
+select:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.btn-danger { background: var(--danger); color: var(--paper); }
+.btn-danger:hover:not(:disabled) { background: #883838; }
+
+/* 文字按钮：书卡、列表里的次要操作 */
+.btn-link { background: transparent; color: var(--ink-soft); padding: 2px 8px; font-size: 12px; font-weight: 400; }
+.btn-link:hover:not(:disabled) { background: var(--paper-deep); color: var(--ink); }
+.btn-link.danger:hover:not(:disabled) { color: var(--danger); }
+
+/* 状态角标：b-run 进行中 / b-done 完成 / b-part 部分完成 / b-fail 失败 / b-none 未开始 / b-info 已就绪 */
+.badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 4px; white-space: nowrap; }
+.b-done { background: #d9e7d0; color: var(--ok); }
+.b-run { background: #f0e0c0; color: var(--warn); }
+.b-none { background: var(--paper-deep); color: var(--muted); }
+.b-part { background: #e6dcc0; color: var(--warn); }
+.b-fail { background: #f0d4d4; color: var(--danger); }
+.b-info { background: #d8e2ea; color: #3f5a73; }
+
+/* 细进度条 */
+.prog { height: 3px; background: var(--paper-deep); border-radius: 2px; overflow: hidden; }
+.prog > div { height: 100%; background: var(--accent); transition: width .3s; }
+
+/* 弹窗 */
+.modal-mask { position: fixed; inset: 0; background: rgba(40, 30, 15, .45); display: flex;
+  align-items: center; justify-content: center; z-index: 1000; padding: 24px; }
+.modal { background: var(--paper-card); border: 1px solid var(--border); border-radius: 10px;
+  width: 560px; max-width: 100%; max-height: calc(100vh - 48px); display: flex; flex-direction: column;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .28); }
+.modal-head { display: flex; justify-content: space-between; align-items: center;
+  padding: 14px 18px; border-bottom: 1px solid var(--border); }
+.modal-head h3 { font-size: 16px; color: var(--ink); }
+.modal-x { background: transparent; border: none; padding: 0 6px; font-size: 20px; line-height: 1; color: var(--ink-soft); }
+.modal-body { padding: 16px 18px; overflow-y: auto; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); }
+.modal-enter-active, .modal-leave-active { transition: opacity .18s; }
+.modal-enter-from, .modal-leave-to { opacity: 0; }
 
 /* 阅读区排版 */
 .reader-text {

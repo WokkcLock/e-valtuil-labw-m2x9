@@ -1,9 +1,17 @@
 import apiClient from './client'
-import type { TaskDetail, TaskList } from '../types'
+import type { StartTaskResult, TaskDetail, TaskList, TaskMode } from '../types'
+
+export interface StartTaskBody {
+  novel_id: string
+  // 不传时由服务端用默认流水线
+  pipeline_name?: string
+  // 不传时为普通翻译
+  mode?: TaskMode
+}
 
 export const tasksApi = {
-  create(novelId: string) {
-    return apiClient.post<{ job_id: string; status: string }>('/tasks', { novel_id: novelId })
+  create(body: StartTaskBody) {
+    return apiClient.post<StartTaskResult>('/tasks', body)
   },
   detail(id: string) { return apiClient.get<TaskDetail>(`/tasks/${id}`) },
   list(page = 1, perPage = 50, novelId?: string) {

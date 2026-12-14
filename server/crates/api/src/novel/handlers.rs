@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -283,10 +285,59 @@ pub async fn list_novels(
         .map(Novel::from)
         .collect();
 
+    // 书卡要显示「译了几章 / 共几章」：一次分组查询取回这一页所有书的章节统计
+    let summaries = chapter_summaries(
+        &state.db,
+        &novels
+            .iter()
+            .map(|novel| novel.id.clone())
+            .collect::<Vec<_>>(),
+    )
+    .await?;
+
     Ok(ApiResponse::success_with(NovelListResponse {
-        novels: novels.into_iter().map(NovelListItem::from).collect(),
+        novels: novels
+            .into_iter()
+            .map(|novel| {
+                let summary = summaries.get(&novel.id).copied().unwrap_or_default();
+                NovelListItem::from(novel).with_summary(summary)
+            })
+            .collect(),
         total,
     }))
+}
+
+/// 每本书 story 章节的翻译概况，按小说 id 索引。只读状态列，不碰译文正文。
+///
+/// `translated` 是已有译文、可以阅读的章节（`translated` / `qa_failed`）；`pending` 是还没译的，
+/// 跳过的章节两边都不算。
+async fn chapter_summaries(
+    db: &sea_orm::DatabaseConnection,
+    novel_ids: &[String],
+) -> AppResult<HashMap<String, ChapterSummary>> {
+    let mut summaries: HashMap<String, ChapterSummary> = HashMap::new();
+    if novel_ids.is_empty() {
+        return Ok(summaries);
+    }
+    let rows: Vec<(String, String)> = entities::chapters::Entity::find()
+        .select_only()
+        .column(entities::chapters::Column::NovelId)
+        .column(entities::chapters::Column::TranslationStatus)
+        .filter(entities::chapters::Column::NovelId.is_in(novel_ids.to_vec()))
+        .filter(entities::chapters::Column::ChapterKind.eq(common::constants::chapter_kind::STORY))
+        .into_tuple::<(String, String)>()
+        .all(db)
+        .await?;
+    for (novel_id, status) in rows {
+        let summary = summaries.entry(novel_id).or_default();
+        summary.total += 1;
+        match status.as_str() {
+            chapter_status::TRANSLATED | chapter_status::QA_FAILED => summary.translated += 1,
+            chapter_status::SKIPPED => {}
+            _ => summary.pending += 1,
+        }
+    }
+    Ok(summaries)
 }
 
 #[utoipa::path(

@@ -39,6 +39,12 @@ pub mod premium_job_status {
     pub const FAILED: &str = "failed";
 }
 
+pub mod premium_job_mode {
+    pub const TRANSLATE: &str = "translate"; // 只译待翻译章节
+    pub const ANALYZE: &str = "analyze"; // 只跑预分析（Bootstrap / 术语提取）后结束
+    pub const RETRANSLATE: &str = "retranslate"; // 清空译文后整本重译
+}
+
 pub mod glossary_scope_type {
     pub const GLOBAL: &str = "global";
     pub const NOVEL: &str = "novel";

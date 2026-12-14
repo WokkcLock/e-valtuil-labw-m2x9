@@ -35,6 +35,10 @@ pub struct ChapterResponse {
     pub translation_text: String,
     /// 该小说的章节总数
     pub total_chapters: i64,
+    /// 翻译状态：no_translate / translating / premium_translate_running / translated / qa_failed / skipped
+    pub translation_status: String,
+    /// 产出这份译文的流水线名称（如 `bootstrap_qa`、`jsonl_window`）；还没有译文 IR 时为 null
+    pub pipeline_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

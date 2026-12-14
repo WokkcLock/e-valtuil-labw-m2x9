@@ -96,6 +96,12 @@ pub struct NovelListItem {
     pub folder_id: Option<String>,
     /// 创建时间（Unix 秒）
     pub created_at: i64,
+    /// 正文（story）章节总数
+    pub chapter_total: i64,
+    /// 已有译文的正文章节数（translated / qa_failed）
+    pub chapter_translated: i64,
+    /// 仍待翻译的正文章节数（不含跳过的）
+    pub chapter_pending: i64,
 }
 
 impl From<Novel> for NovelListItem {
@@ -109,7 +115,28 @@ impl From<Novel> for NovelListItem {
             filesize_bytes: n.filesize_bytes,
             folder_id: n.folder_id,
             created_at: n.created_at,
+            chapter_total: 0,
+            chapter_translated: 0,
+            chapter_pending: 0,
         }
+    }
+}
+
+/// 一本书正文章节的翻译概况。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ChapterSummary {
+    pub total: i64,
+    pub translated: i64,
+    pub pending: i64,
+}
+
+impl NovelListItem {
+    /// 填上章节统计。没有章节记录的书各项为 0。
+    pub fn with_summary(mut self, summary: ChapterSummary) -> Self {
+        self.chapter_total = summary.total;
+        self.chapter_translated = summary.translated;
+        self.chapter_pending = summary.pending;
+        self
     }
 }
 

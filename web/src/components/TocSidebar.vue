@@ -1,36 +1,74 @@
 <template>
   <aside class="toc-side">
-    <div class="toc-title">{{ reader.title }}</div>
+    <router-link to="/" class="back">‹ 返回书架</router-link>
+    <div class="toc-title" :title="reader.title">{{ reader.title }}</div>
+    <div v-if="job" class="toc-job" :title="jobLine">{{ jobLine }}</div>
     <div
       v-for="item in reader.toc" :key="item.id"
       class="ch" :class="{ act: item.chapter_idx === reader.currentIdx }"
+      :title="item.title ? `${item.title} · ${statusText(item.translation_status)}` : statusText(item.translation_status)"
       @click="emit('select', item.chapter_idx)"
     >
       <span class="ch-name">{{ item.title || `第 ${item.chapter_idx + 1} 章` }}</span>
-      <span class="dot" :class="{ on: isTranslated(item.translation_status) }"></span>
+      <span class="dot" :class="dotClass(item.translation_status)"></span>
     </div>
   </aside>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useReaderStore } from '../stores/reader'
+import { isActive, useTasksStore } from '../stores/tasks'
+import { modeLabel, pipelineLabel, stageProgressText } from '../composables/useTaskDisplay'
+
 const reader = useReaderStore()
+const tasks = useTasksStore()
 const emit = defineEmits<{ select: [idx: number] }>()
-function isTranslated(status: string) {
-  // 后端常量：translated/译完；保守判断非空且非 pending
-  return status && !['pending', 'none', ''].includes(status)
+
+// 圆点：绿 = 已有译文，黄 = 正在翻译，灰 = 还没有
+function dotClass(status: string): string {
+  if (status === 'qa_failed') return 'on warn'
+  if (status === 'translated') return 'on'
+  if (status === 'translating' || status === 'premium_translate_running') return 'run'
+  return ''
 }
+
+function statusText(status: string): string {
+  if (status === 'translated') return '已译'
+  if (status === 'qa_failed') return '已译（未通过质检）'
+  if (status === 'translating' || status === 'premium_translate_running') return '翻译中'
+  if (status === 'skipped') return '跳过'
+  return '未翻译'
+}
+
+// 这本书还有任务在跑时，在目录顶部显示它的进度
+const job = computed(() => tasks.jobOf(reader.novelId))
+const jobLine = computed(() => {
+  const j = job.value
+  if (!j || !isActive(j.status)) return ''
+  if (j.status === 'queued') return '排队中'
+  const what = j.mode === 'analyze' || j.status === 'bootstrap' ? '预分析' : '翻译'
+  const progress = stageProgressText(j)
+  return `${what}中 · ${pipelineLabel(j.pipeline_name)}${j.mode === 'analyze' ? `（${modeLabel(j.mode)}）` : ''}${progress ? ` · ${progress}` : ''}`
+})
 </script>
 
 <style scoped>
-.toc-side { width: 240px; background: var(--paper-deep); padding: 16px 12px; border-right: 1px solid var(--border);
+.toc-side { width: 250px; background: var(--paper-deep); padding: 16px 12px; border-right: 1px solid var(--border);
   /* 钉在视口左侧：滚动正文时目录不动；目录过长时内部独立滚动 */
   position: sticky; top: 0; align-self: flex-start; height: 100vh; overflow-y: auto; }
-.toc-title { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 12px; }
+.back { display: block; font-size: 13px; margin-bottom: 10px; }
+.toc-title { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 8px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toc-job { font-size: 12px; color: var(--warn); margin-bottom: 10px; padding: 6px 8px; background: rgba(240, 224, 192, .55);
+  border-radius: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--ink-soft); margin-bottom: 2px; }
 .ch:hover { background: var(--paper-card); }
 .ch.act { background: var(--accent); color: var(--paper); }
 .ch-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; margin-left: 8px; }
 .dot.on { background: var(--ok); }
+.dot.on.warn { background: #c98a2e; }
+.dot.run { background: #d9b25a; }
+.ch.act .dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, .7); }
 </style>

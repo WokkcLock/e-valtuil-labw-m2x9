@@ -12,6 +12,7 @@ use common::constants::glossary_origin;
 use common::constants::glossary_scope_type;
 use common::constants::glossary_status;
 use common::constants::glossary_term_type;
+use common::constants::premium_job_mode;
 use common::constants::premium_job_status;
 use common::entities;
 use common::entities::chapter_sections as OrmSection;
@@ -261,16 +262,20 @@ impl BootStrapNode {
         Ok(())
     }
 
-    /// 查同 novel 的 premium job；无则新建 status=bootstrap 的 job。
-    /// （不再 filter status=bootstrap——resume 已决定需要跑 bootstrap）
+    /// 取该 novel 下最早的 premium job，没有则新建一个。
+    ///
+    /// 这一行的 `checkpoint_json` 是 Bootstrap 的断点持有者：续跑、只做预分析、之后再次翻译都沿用它记录的
+    /// 进度与 `bootstrap_completed`，所以同一本书每次都取同一行。按 `created_at`、`id` 升序取最早的一条，
+    /// 结果不随查询计划变化（resume 场景下 bootstrap 可能已完成、需续跑 translating）。
     pub async fn get_or_create_job(
         &self,
         novel_id: &str,
     ) -> Result<OrmTranslationJob::Model> {
-        // 取该 novel 下任意状态的 premium job（resume 场景下 bootstrap 可能已完成、需续跑 translating）
         let existing_job = OrmTranslationJob::Entity::find()
             .filter(OrmTranslationJob::Column::NovelId.eq(novel_id))
             .filter(OrmTranslationJob::Column::JobKind.eq("premium"))
+            .order_by_asc(OrmTranslationJob::Column::CreatedAt)
+            .order_by_asc(OrmTranslationJob::Column::Id)
             .one(&self.db)
             .await?;
 
@@ -297,6 +302,7 @@ impl BootStrapNode {
             job_kind: Set("premium".to_string()),
             checkpoint_json: Set(String::new()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set(premium_job_mode::TRANSLATE.to_string()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
@@ -403,6 +409,7 @@ pub(super) async fn persist_bootstrap_result(
     let now = chrono::Utc::now().timestamp();
 
     // 1. job 状态置为 translating（进入正式翻译阶段）
+    //    断点持有者可能是更早那条已结束的任务行：已结束的不动，否则它会被卡在 translating
     OrmTranslationJob::Entity::update_many()
         .col_expr(
             OrmTranslationJob::Column::Status,
@@ -410,6 +417,11 @@ pub(super) async fn persist_bootstrap_result(
         )
         .col_expr(OrmTranslationJob::Column::UpdatedAt, Expr::value(now))
         .filter(OrmTranslationJob::Column::Id.eq(job_id))
+        .filter(OrmTranslationJob::Column::Status.is_not_in([
+            premium_job_status::CANCELLED,
+            premium_job_status::FAILED,
+            premium_job_status::DONE,
+        ]))
         .exec(db)
         .await?;
 
@@ -536,8 +548,9 @@ mod tests {
     use super::category_to_term_type;
     use common::constants::glossary_status;
     use common::constants::glossary_term_type;
-    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    use common::constants::premium_job_mode;
     use sea_orm::ActiveValue::Set;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
     /// 构造一条最小的 novels 行用于测试。
     async fn seed_novel(db: &sea_orm::DatabaseConnection, novel_id: &str) {
@@ -563,22 +576,41 @@ mod tests {
 
     /// 构造一条 translation_jobs 行（status=bootstrap）。
     async fn seed_job(db: &sea_orm::DatabaseConnection, job_id: &str, novel_id: &str) {
-        let now = chrono::Utc::now().timestamp();
+        seed_job_at(db, job_id, novel_id, chrono::Utc::now().timestamp()).await;
+    }
+
+    /// 同 [`seed_job`]，但指定创建时间——断点持有者按创建时间取最早的一条。
+    async fn seed_job_at(
+        db: &sea_orm::DatabaseConnection,
+        job_id: &str,
+        novel_id: &str,
+        created_at: i64,
+    ) {
         let am = OrmTranslationJob::ActiveModel {
             id: Set(job_id.into()),
             user_id: Set(String::new()),
             novel_id: Set(novel_id.into()),
             status: Set(premium_job_status::BOOTSRAP.into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            job_kind: Set("premium".into()),
+            created_at: Set(created_at),
+            updated_at: Set(created_at),
+            job_kind: Set("premium".to_string()),
             checkpoint_json: Set(String::new()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set(premium_job_mode::TRANSLATE.into()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
         };
         am.insert(db).await.expect("insert job");
+    }
+
+    async fn job_status(db: &sea_orm::DatabaseConnection, job_id: &str) -> String {
+        OrmTranslationJob::Entity::find_by_id(job_id)
+            .one(db)
+            .await
+            .expect("query job")
+            .expect("job exists")
+            .status
     }
 
     /// 构造一份带 1 个角色的 BootstrapState。
@@ -667,6 +699,79 @@ mod tests {
             job.status, premium_job_status::TRANSLATING,
             "job 状态应为 translating"
         );
+    }
+
+    /// 断点持有者固定是这本书最早的那条任务行，不随查询计划漂移。
+    #[tokio::test]
+    async fn get_or_create_job_always_picks_the_oldest_job_of_the_novel() {
+        use super::BootStrapNode;
+
+        let db = setup_test_db().await;
+        let novel_id = "n_holder";
+        seed_novel(&db, novel_id).await;
+        // 故意让 id 的字典序与创建顺序相反：只按 id 排序会选错
+        for (job_id, created_at) in [("c_late", 300), ("a_middle", 200), ("b_early", 100)] {
+            seed_job_at(&db, job_id, novel_id, created_at).await;
+        }
+        // 另一本书更早的任务不参与
+        seed_novel(&db, "n_other").await;
+        seed_job_at(&db, "z_other", "n_other", 50).await;
+
+        let (llm, cfg) = crate::test_support::dummy_llm_and_config();
+        let node = BootStrapNode::new(db.clone(), llm, cfg);
+
+        assert_eq!(
+            node.get_or_create_job(novel_id).await.expect("lookup").id,
+            "b_early"
+        );
+        assert_eq!(
+            node.get_or_create_job(novel_id)
+                .await
+                .expect("lookup again")
+                .id,
+            "b_early",
+            "重复取还是同一行"
+        );
+        let fresh = node.get_or_create_job("n_fresh").await.expect("create");
+        assert_eq!(fresh.status, premium_job_status::BOOTSRAP);
+        assert_eq!(fresh.mode, premium_job_mode::TRANSLATE);
+    }
+
+    /// 持有者若是早已结束的任务行，不能被拉回 translating（否则它会永远显示「进行中」）。
+    #[tokio::test]
+    async fn persist_bootstrap_result_leaves_finished_jobs_alone() {
+        use sea_orm::sea_query::Expr;
+
+        let db = setup_test_db().await;
+        let novel_id = "n_finished";
+        seed_novel(&db, novel_id).await;
+        let finished = [
+            ("j_done", premium_job_status::DONE),
+            ("j_failed", premium_job_status::FAILED),
+            ("j_cancelled", premium_job_status::CANCELLED),
+        ];
+        for (job_id, status) in finished {
+            seed_job(&db, job_id, novel_id).await;
+            OrmTranslationJob::Entity::update_many()
+                .col_expr(OrmTranslationJob::Column::Status, Expr::value(status))
+                .filter(OrmTranslationJob::Column::Id.eq(job_id))
+                .exec(&db)
+                .await
+                .expect("set status");
+        }
+
+        for (job_id, status) in finished {
+            persist_bootstrap_result(&db, job_id, &sample_analysis(), novel_id)
+                .await
+                .expect("persist");
+            assert_eq!(
+                job_status(&db, job_id).await,
+                status,
+                "{job_id} 已结束，不应被改写"
+            );
+        }
+        // 分析结果照常落库：每个任务各写一次，先删后插，最后仍是 2 条
+        assert_eq!(count_bootstrap_glossary(&db, novel_id).await, 2);
     }
 
     #[test]
@@ -766,6 +871,56 @@ mod tests {
             .find(|e| e.prompt_hint.as_deref().unwrap_or("").contains("文风翻译提示"))
             .expect("文风条目应存在");
         assert_eq!(style_entry.term_type, glossary_term_type::STYLE);
+    }
+
+    #[tokio::test]
+    async fn analysis_terms_hands_out_only_the_rows_that_have_a_source_term() {
+        use crate::pipeline::TranslationPipeline;
+        use crate::pipelines::bootstrap_qa::BootstrapQaPipeline;
+
+        // 落库的三种行里，文风提示与角色信息是没有原文的伪条目：术语表界面不该把它们当术语展示
+        let db = setup_test_db().await;
+        let novel_id = "n_terms";
+        let job_id = "j_terms";
+        seed_novel(&db, novel_id).await;
+        seed_job(&db, job_id, novel_id).await;
+        let mut analysis = analysis_with_terminology();
+        analysis.characters.push(CharacterEntry {
+            name: "リーラ".into(),
+            role: "protagonist".into(),
+            traits: "好奇心旺盛".into(),
+            aliases: vec![],
+            voice: "语气明快".into(),
+        });
+        persist_bootstrap_result(&db, job_id, &analysis, novel_id)
+            .await
+            .expect("persist");
+
+        let terms = BootstrapQaPipeline
+            .analysis_terms(&db, novel_id)
+            .await
+            .expect("analysis terms");
+        let sources: Vec<String> = {
+            let mut sources = terms.iter().map(|t| t.source.clone()).collect::<Vec<_>>();
+            sources.sort();
+            sources
+        };
+        assert_eq!(sources, ["タバスコ", "パティスリー・コギ"], "{terms:?}");
+        assert!(
+            terms
+                .iter()
+                .all(|t| !t.target.is_empty() && !t.note.is_empty()),
+            "{terms:?}"
+        );
+
+        // 别的书查不到这本书的术语
+        assert!(
+            BootstrapQaPipeline
+                .analysis_terms(&db, "n_other")
+                .await
+                .expect("other novel")
+                .is_empty()
+        );
     }
 
     fn analysis_with_voice_and_lang() -> BootstrapState {

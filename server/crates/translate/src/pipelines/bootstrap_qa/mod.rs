@@ -18,7 +18,7 @@ use common::constants::{
 };
 use common::error::AppResult;
 use crate::llm_client::LlmClient;
-use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
+use crate::pipeline::{AnalysisTerm, PipelineRunContext, PipelineRunOptions, TranslationPipeline};
 use crate::pipelines::bootstrap_qa::bootstrap::BootStrapNode;
 use crate::pipelines::bootstrap_qa::orchestrator::Orchestrator;
 
@@ -79,6 +79,11 @@ impl TranslationPipeline for BootstrapQaPipeline {
                 Arc::clone(&ctx.config),
             );
             let job = node.get_or_create_job(&ctx.novel_id).await?;
+            // 已经被取消的任务不再改阶段
+            if !ctx.cancel.is_cancelled() {
+                crate::contract::set_job_status(&ctx.db, &ctx.job_id, premium_job_status::BOOTSRAP)
+                    .await?;
+            }
             node.do_bootstrap(&job, &ctx.novel_id, ctx.cancel.clone())
                 .await?;
 
@@ -91,6 +96,9 @@ impl TranslationPipeline for BootstrapQaPipeline {
                 tracing::info!("bootstrap_qa: cancelled after bootstrap, exit");
                 return Ok(());
             }
+            // 本次运行的任务进入翻译阶段（Bootstrap 断点可能记在更早的那条任务行上）
+            crate::contract::set_job_status(&ctx.db, &ctx.job_id, premium_job_status::TRANSLATING)
+                .await?;
 
             // 3. 翻译续跑（支持 target_chapters 切片过滤，每章完成后同步进度）
             let orch = Orchestrator::new(
@@ -123,6 +131,72 @@ impl TranslationPipeline for BootstrapQaPipeline {
         }
         .instrument(span)
         .await
+    }
+
+    fn supports_analysis(&self) -> bool {
+        true
+    }
+
+    async fn analysis_terms(
+        &self,
+        db: &DatabaseConnection,
+        novel_id: &str,
+    ) -> AppResult<Vec<AnalysisTerm>> {
+        use common::constants::{glossary_origin, glossary_scope_type, glossary_status};
+        use common::entities::glossary_entries;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+
+        // Bootstrap 写进公共术语表的本小说条目有三种：术语行，以及把文风提示、角色信息整段塞在
+        // prompt_hint 里的伪条目。后两种没有原文，不是术语，不交给术语表界面。
+        let rows = glossary_entries::Entity::find()
+            .filter(glossary_entries::Column::ScopeType.eq(glossary_scope_type::NOVEL))
+            .filter(glossary_entries::Column::ScopeId.eq(novel_id))
+            .filter(glossary_entries::Column::Origin.is_in([
+                glossary_origin::BOOTSTRAP_AGENT,
+                glossary_origin::REVIEW_AGENT,
+            ]))
+            .filter(
+                glossary_entries::Column::Status
+                    .is_not_in([glossary_status::REJECTED, glossary_status::SUPERSEDED]),
+            )
+            .order_by_desc(glossary_entries::Column::Priority)
+            .all(db)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                row.source_term
+                    .as_deref()
+                    .is_some_and(|term| !term.trim().is_empty())
+            })
+            .map(|row| AnalysisTerm {
+                source: row.source_term.unwrap_or_default().trim().to_owned(),
+                target: row.target_term.unwrap_or_default().trim().to_owned(),
+                note: row
+                    .prompt_hint
+                    .or(row.description)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+            })
+            .collect())
+    }
+
+    async fn clear_translation_state(
+        &self,
+        db: &DatabaseConnection,
+        novel_id: &str,
+    ) -> AppResult<()> {
+        use common::entities::chapter_sections;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        // chapter_sections 是本流水线私有的块级中间态；删掉后下次运行按需重建。
+        // 任务行里的 Bootstrap 断点不动：预分析结果继续复用。
+        chapter_sections::Entity::delete_many()
+            .filter(chapter_sections::Column::NovelId.eq(novel_id))
+            .exec(db)
+            .await?;
+        Ok(())
     }
 }
 
@@ -586,6 +660,7 @@ mod resume_helpers_tests {
             job_kind: Set("premium".into()),
             checkpoint_json: Set("[]".into()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set("translate".into()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
@@ -892,6 +967,7 @@ mod resume_helpers_tests {
             job_kind: Set("premium".into()),
             checkpoint_json: Set(String::new()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set("translate".into()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("chapter".into()),
@@ -1189,6 +1265,7 @@ mod resume_helpers_tests {
                 job_kind: Set("premium".into()),
                 checkpoint_json: Set(completed_ck.clone()),
                 pipeline_name: Set("bootstrap_qa".into()),
+                mode: Set("translate".into()),
                 progress_total: Set(0),
                 progress_done: Set(0),
                 progress_unit: Set("block".into()),
@@ -1308,6 +1385,7 @@ mod resume_helpers_tests {
             job_kind: Set("premium".into()),
             checkpoint_json: Set(serde_json::to_string(&completed_ck).unwrap()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set("translate".into()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("chapter".into()),

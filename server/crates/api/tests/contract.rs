@@ -1,7 +1,15 @@
 //! 前端 API 契约守卫测试。
 //!
-//! 目的：保证重构/演进 `translate` 或 `common` 时，不会无意破坏与 `web/src/api/*` 约定的
+//! 目标：保证重构/演进 `translate` 或 `common` 时，不会无意破坏与 `web/src/api/*` 约定的
 //! HTTP 路径、方法、核心响应 DTO 字段与统一响应信封 `{ code, message, data }`。
+//!
+//! 前端操作流水线相关的契约（任务模式、流水线列表、术语表、章节概况）在子模块 `pipeline_ui` 里，
+//! 共用本文件的测试服务器与登录夹具。
+
+// `tests/` 下的顶层 .rs 都会被 Cargo 当成独立的集成测试；放进子目录并显式指定路径，
+// 让它只作为本 crate 的子模块参与编译。
+#[path = "contract/pipeline_ui.rs"]
+mod pipeline_ui;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -114,6 +122,8 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         ("/api/v1/folders", &["get", "post"]),
         ("/api/v1/folders/{folder_id}", &["delete"]),
         ("/api/v1/novels/{novel_id}/toc", &["get"]),
+        ("/api/v1/novels/{novel_id}/glossary", &["get"]),
+        ("/api/v1/pipelines", &["get"]),
         ("/api/v1/translation/chapter/{chapter_id}", &["get"]),
         ("/api/v1/novels/{novel_id}/progress", &["get", "put"]),
         ("/api/v1/tasks", &["post"]),
@@ -141,11 +151,77 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         .expect("components.schemas object");
 
     let required_fields: &[(&str, &[&str])] = &[
-        ("NovelListItem", &["id", "title", "author", "cover_path", "folder_id"]),
-        ("TocItem", &["id", "chapter_idx", "title", "translation_status"]),
-        ("ChapterResponse", &["id", "chapter_idx", "title", "translation_text", "total_chapters"]),
-        ("ProgressResponse", &["novel_id", "section_idx", "scroll_y", "updated_at"]),
-        ("StartBody", &["novel_id", "pipeline_name"]),
+        (
+            "NovelListItem",
+            &[
+                "id",
+                "title",
+                "author",
+                "cover_path",
+                "folder_id",
+                "chapter_total",
+                "chapter_translated",
+                "chapter_pending",
+            ],
+        ),
+        ("PipelineListResponse", &["active", "items"]),
+        (
+            "PipelineItem",
+            &["name", "description", "supports_analysis"],
+        ),
+        (
+            "GlossaryResponse",
+            &["novel_id", "pipeline", "terms", "user_terms"],
+        ),
+        ("GlossaryTerm", &["source", "target", "note", "origin"]),
+        (
+            "TocItem",
+            &["id", "chapter_idx", "title", "translation_status"],
+        ),
+        (
+            "ChapterResponse",
+            &[
+                "id",
+                "chapter_idx",
+                "title",
+                "translation_text",
+                "total_chapters",
+                "translation_status",
+                "pipeline_name",
+            ],
+        ),
+        (
+            "ProgressResponse",
+            &["novel_id", "section_idx", "scroll_y", "updated_at"],
+        ),
+        ("StartBody", &["novel_id", "pipeline_name", "mode"]),
+        (
+            "StartResponse",
+            &["job_id", "status", "pipeline_name", "mode", "reused"],
+        ),
+        ("TaskProgress", &["unit", "done", "total"]),
+        (
+            "TaskDetail",
+            &[
+                "job_id",
+                "status",
+                "novel_id",
+                "pipeline_name",
+                "mode",
+                "progress",
+            ],
+        ),
+        (
+            "TaskListItem",
+            &[
+                "job_id",
+                "novel_id",
+                "status",
+                "pipeline_name",
+                "mode",
+                "progress",
+            ],
+        ),
     ];
 
     for (schema_name, fields) in required_fields {
@@ -656,8 +732,11 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         .as_str()
         .expect("job_id in start response")
         .to_string();
+    assert_eq!(start_json["data"]["mode"], "translate");
+    assert_eq!(start_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(start_json["data"]["reused"], false);
 
-    // Seed 2 chapter_sections (1 translated, 1 untranslated) to verify fallback when progress_total == 0
+    // Seed 2 chapter_sections (1 translated, 1 untranslated). 只有没登记流水线名称的老任务才会去数它们。
     let now = chrono::Utc::now().timestamp();
     for (s_idx, st) in [
         (0i64, chapter_section_status::TRANSLATED),
@@ -682,7 +761,31 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         .expect("insert test section");
     }
 
-    // progress_total == 0 -> falls back to chapter_sections (total=2, translated=1)
+    // 登记了流水线名称的新任务：还没上报进度就是 0 / 0，不去读别的流水线留下的 chapter_sections
+    let detail_named = harness
+        .server()
+        .get(&format!("/api/v1/tasks/{job_id}"))
+        .add_header(COOKIE, owner_cookie.as_str())
+        .await;
+    detail_named.assert_status_ok();
+    let dn_json: Value = detail_named.json();
+    assert_eq!(dn_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(dn_json["data"]["mode"], "translate");
+    assert_eq!(
+        dn_json["data"]["progress"],
+        serde_json::json!({ "unit": "block", "done": 0, "total": 0 })
+    );
+
+    // 没登记流水线名称的老任务（progress_total == 0）→ 回退数 chapter_sections（total=2, translated=1）
+    translation_jobs::Entity::update_many()
+        .col_expr(
+            translation_jobs::Column::PipelineName,
+            sea_orm::sea_query::Expr::value(""),
+        )
+        .filter(translation_jobs::Column::Id.eq(&job_id))
+        .exec(harness.db())
+        .await
+        .expect("blank the pipeline name");
     let detail_fallback = harness
         .server()
         .get(&format!("/api/v1/tasks/{job_id}"))
@@ -690,12 +793,15 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         .await;
     detail_fallback.assert_status_ok();
     let df_json: Value = detail_fallback.json();
-    assert_eq!(df_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(
+        df_json["data"]["pipeline_name"], "custom_pipe_v2",
+        "展示时按配置的 active_pipeline 解析空名称"
+    );
     assert_eq!(df_json["data"]["progress"]["unit"], "block");
-    assert_eq!(df_json["data"]["progress"]["sections"]["total"], 2);
-    assert_eq!(df_json["data"]["progress"]["sections"]["translated"], 1);
+    assert_eq!(df_json["data"]["progress"]["total"], 2);
+    assert_eq!(df_json["data"]["progress"]["done"], 1);
 
-    // Update job progress_total > 0 -> detail prefers progress_total/progress_done over chapter_sections
+    // 流水线上报过进度（progress_total > 0）→ 以上报的为准
     let job_model = translation_jobs::Entity::find_by_id(&job_id)
         .one(harness.db())
         .await
@@ -718,9 +824,10 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
     detail_direct.assert_status_ok();
     let dd_json: Value = detail_direct.json();
     assert_eq!(dd_json["data"]["pipeline_name"], "custom_pipe_v2");
-    assert_eq!(dd_json["data"]["progress"]["unit"], "chapter");
-    assert_eq!(dd_json["data"]["progress"]["sections"]["total"], 10);
-    assert_eq!(dd_json["data"]["progress"]["sections"]["translated"], 7);
+    assert_eq!(
+        dd_json["data"]["progress"],
+        serde_json::json!({ "unit": "chapter", "done": 7, "total": 10 })
+    );
 
     // 4. Seed pipeline_states and verify DELETE /api/v1/novels/{id} removes pipeline_states and assets dir
     PipelineStateStore::put_json(

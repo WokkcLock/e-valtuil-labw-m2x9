@@ -2,15 +2,28 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import MockAdapter from 'axios-mock-adapter'
 import apiClient from '../src/api/client'
-import type { TaskDetail } from '../src/types'
+import type { StartTaskResult, TaskDetail, TaskListItem } from '../src/types'
 
 vi.useFakeTimers()
 
-const done = (jid: string, nid: string, t: number): TaskDetail => ({
-  job_id: jid, status: 'done', novel_id: nid, progress: { sections: { total: t, translated: t } },
+const envelope = (data: unknown) => [200, { code: 0, message: 'ok', data }] as const
+
+const detail = (over: Partial<TaskDetail> = {}): TaskDetail => ({
+  job_id: 'j1', novel_id: 'n1', status: 'translating', pipeline_name: 'jsonl_window', mode: 'translate',
+  created_at: 100, updated_at: 100, progress: { unit: 'block', done: 5, total: 10 }, ...over,
 })
 
-describe('tasks store 轮询状态机', () => {
+const item = (over: Partial<TaskListItem>): TaskListItem => ({
+  novel_title: null, ...detail({ created_at: 0, updated_at: 0, progress: { unit: 'block', done: 0, total: 0 } }), ...over,
+})
+
+const started = (over: Partial<StartTaskResult> = {}): StartTaskResult => ({
+  job_id: 'j1', status: 'queued', pipeline_name: 'jsonl_window', mode: 'translate', reused: false, ...over,
+})
+
+const nowSec = () => Math.floor(Date.now() / 1000)
+
+describe('tasks store：发起任务与轮询', () => {
   let mock: MockAdapter
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -18,68 +31,162 @@ describe('tasks store 轮询状态机', () => {
   })
   afterEach(() => { vi.clearAllTimers() })
 
-  it('startTranslation 后开始轮询，done 时停止', async () => {
-    const { useTasksStore } = await import('../src/stores/tasks')
-    const tasks = useTasksStore()
-    mock.onPost('/tasks').reply(200, { code: 0, message: 'ok', data: { job_id: 'j1', status: 'queued' } })
+  it('start 带上模式与流水线；之后开始轮询，任务结束就停', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onPost('/tasks').reply(() => envelope(started()))
     let calls = 0
     mock.onGet('/tasks/j1').reply(() => {
       calls++
-      return [200, { code: 0, message: 'ok', data: calls >= 2 ? done('j1', 'n1', 10) : { job_id: 'j1', status: 'translating', novel_id: 'n1', progress: { sections: { total: 10, translated: 5 } } } }]
+      return envelope(calls >= 2 ? detail({ status: 'done', progress: { unit: 'block', done: 10, total: 10 } })
+        : detail({ status: 'translating' }))
     })
 
-    await tasks.startTranslation('n1')
-    expect(tasks.statusOf('n1')).toBe('translating')
+    await tasks.start('n1', { pipeline: 'jsonl_window', mode: 'translate' })
+    expect(JSON.parse(mock.history.post[0].data)).toEqual({ novel_id: 'n1', pipeline_name: 'jsonl_window', mode: 'translate' })
+    expect(tasks.statusOf('n1')).toBe('queued')
+    expect(tasks.pipelineOf('n1')).toBe('jsonl_window', '翻译任务用的流水线就是现有译文的来源')
 
-    await vi.advanceTimersByTimeAsync(3001) // 第1次轮询 → translating
+    await vi.advanceTimersByTimeAsync(3001) // 第1次轮询 → translating，带回了进度
     expect(tasks.statusOf('n1')).toBe('translating')
-    const pollingCountAfterFirst = mock.history.get.length
+    expect(tasks.progressOf('n1')).toEqual({ unit: 'block', done: 5, total: 10 })
 
     await vi.advanceTimersByTimeAsync(3001) // 第2次轮询 → done
     expect(tasks.statusOf('n1')).toBe('done')
 
     const before = mock.history.get.length
     await vi.advanceTimersByTimeAsync(6002)
-    expect(mock.history.get.length).toBe(before) // done 后不再轮询
+    expect(mock.history.get.length).toBe(before) // 结束后不再轮询
   })
 
-  it('stopAllPolling 清除所有计时器', async () => {
-    const { useTasksStore } = await import('../src/stores/tasks')
-    const tasks = useTasksStore()
-    mock.onPost('/tasks').reply(200, { code: 0, message: 'ok', data: { job_id: 'j2', status: 'queued' } })
-    mock.onGet('/tasks/j2').reply(200, { code: 0, message: 'ok', data: { job_id: 'j2', status: 'running', novel_id: 'n2', progress: { sections: { total: 5, translated: 1 } } } })
-    await tasks.startTranslation('n2')
+  it('训练任务不会被记成译文的来源；没有流水线列表时请求里不带 pipeline_name', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onPost('/tasks').reply(() => envelope(started({ mode: 'analyze' })))
+
+    await tasks.start('n1', { mode: 'analyze' })
+    expect(JSON.parse(mock.history.post[0].data)).toEqual({ novel_id: 'n1', mode: 'analyze' })
+    expect(tasks.jobOf('n1')?.mode).toBe('analyze')
+    expect(tasks.pipelineOf('n1')).toBeUndefined()
+  })
+
+  it('同一本书的重复点击只发出一次请求', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onPost('/tasks').reply(() => envelope(started()))
+
+    const [a, b] = await Promise.all([
+      tasks.start('n1', { mode: 'translate' }),
+      tasks.start('n1', { mode: 'translate' }),
+    ])
+    expect(mock.history.post.length).toBe(1)
+    expect([a, b].filter(Boolean)).toHaveLength(1)
+    expect(tasks.isStarting('n1')).toBe(false)
+  })
+
+  it('cancel 调取消接口、把书卡上的任务标为已取消并停止轮询', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onPost('/tasks').reply(() => envelope(started({ status: 'running' })))
+    mock.onPost('/tasks/j1/cancel').reply(() => envelope(null))
+    mock.onGet('/tasks/j1').reply(() => envelope(detail()))
+    await tasks.start('n1', { mode: 'translate' })
+
+    await tasks.cancel('n1')
+
+    expect(mock.history.post.some(r => r.url === '/tasks/j1/cancel')).toBe(true)
+    expect(tasks.statusOf('n1')).toBe('cancelled')
+    const gets = mock.history.get.length
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(mock.history.get.length).toBe(gets)
+  })
+
+  it('stopAllPolling 清除所有计时器，reset 连状态一起清掉', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onPost('/tasks').reply(() => envelope(started()))
+    mock.onGet('/tasks/j1').reply(() => envelope(detail()))
+    await tasks.start('n1', { mode: 'translate' })
     tasks.stopAllPolling()
     const before = mock.history.get.length
     await vi.advanceTimersByTimeAsync(10000)
     expect(mock.history.get.length).toBe(before)
-  })
 
-  it('bootstrap: 相同 novel_id 取最新 created_at 为权威，done/failed 收录但不轮询', async () => {
-    const { useTasksStore } = await import('../src/stores/tasks')
-    const tasks = useTasksStore()
-    // n1 有两条历史 job（旧 failed、新 done），n2 一条 running
-    mock.onGet('/tasks/page').reply(200, { code: 0, message: 'ok', data: {
-      page: 1, per_page: 100, total: 3,
+    tasks.reset()
+    expect(tasks.statusOf('n1')).toBeUndefined()
+    expect(tasks.pipelineOf('n1')).toBeUndefined()
+  })
+})
+
+describe('tasks store：恢复已有任务', () => {
+  let mock: MockAdapter
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    mock = new MockAdapter(apiClient)
+  })
+  afterEach(() => { vi.clearAllTimers() })
+
+  it('同一本书取最新的任务为权威状态：只轮询活跃的，译文的来源取最新那条翻译任务', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onGet('/tasks/page').reply(() => envelope({
+      page: 1, per_page: 100, total: 4,
       items: [
-        { job_id: 'j1old', novel_id: 'n1', status: 'failed', created_at: 100 },
-        { job_id: 'j1new', novel_id: 'n1', status: 'done', created_at: 300 },
-        { job_id: 'j2', novel_id: 'n2', status: 'running', created_at: 200 },
+        item({ job_id: 'j4', novel_id: 'n1', status: 'done', mode: 'analyze', pipeline_name: 'bootstrap_qa', created_at: 400 }),
+        item({ job_id: 'j3', novel_id: 'n1', status: 'cancelled', mode: 'translate', pipeline_name: 'bootstrap_qa', created_at: 300 }),
+        item({ job_id: 'j1', novel_id: 'n1', status: 'failed', mode: 'translate', pipeline_name: 'jsonl_window', created_at: 100 }),
+        item({ job_id: 'j2', novel_id: 'n2', status: 'translating', mode: 'translate', pipeline_name: 'jsonl_window', created_at: 200,
+          progress: { unit: 'round', done: 1, total: 4 } }),
       ],
-    }})
-    // done 的 j1new 不应被轮询；running 的 j2 会被轮询
-    mock.onGet('/tasks/j1new').reply(200, { code: 0, message: 'ok', data: done('j1new', 'n1', 10) })
-    mock.onGet('/tasks/j2').reply(200, { code: 0, message: 'ok', data: { job_id: 'j2', status: 'running', novel_id: 'n2', progress: { sections: { total: 5, translated: 1 } } } })
+    }))
+    mock.onGet('/tasks/j2').reply(() => envelope(detail({ job_id: 'j2', novel_id: 'n2' })))
 
     await tasks.bootstrap()
-    // n1 权威是 created_at=300 的 j1new（done），覆盖了 100 的 failed
+
+    expect(tasks.jobOf('n1')?.job_id).toBe('j4')
     expect(tasks.statusOf('n1')).toBe('done')
-    // n2 running
-    expect(tasks.statusOf('n2')).toBe('running')
+    expect(tasks.pipelineOf('n1')).toBe('bootstrap_qa', '训练任务不算，取最新那条翻译任务的流水线')
+    expect(tasks.progressOf('n2')).toEqual({ unit: 'round', done: 1, total: 4 })
 
     await vi.advanceTimersByTimeAsync(3001)
     const urls = mock.history.get.map(h => h.url)
-    expect(urls).toContain('/tasks/j2')        // active → 启动轮询
-    expect(urls).not.toContain('/tasks/j1new') // done → 不轮询
+    expect(urls).toContain('/tasks/j2') // 活跃 → 启动轮询
+    expect(urls.filter(u => u === '/tasks/page')).toHaveLength(1)
+  })
+
+  it('创建时间相同（只精确到秒）时按 id 决定谁更新', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onGet('/tasks/page').reply(() => envelope({
+      page: 1, per_page: 100, total: 2,
+      items: [
+        item({ job_id: 'b', status: 'done', created_at: 500 }),
+        item({ job_id: 'a', status: 'failed', created_at: 500 }),
+      ],
+    }))
+
+    await tasks.bootstrap()
+
+    expect(tasks.statusOf('n1')).toBe('done')
+  })
+
+  it('任务很多时翻页取全，迟到的旧任务轮询结果不会盖掉更新的任务', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    mock.onPost('/tasks').reply(() => envelope(started()))
+    await tasks.start('n1', { mode: 'translate' })
+    const firstJob = tasks.jobOf('n1')!
+
+    // 之后这本书又跑了一条更新的任务并已结束（比如在别的标签页里发起）
+    const page = Array.from({ length: 100 }, (_, i) => item({ job_id: `pad-${i}`, novel_id: `pad-${i}`, status: 'done', created_at: 1 }))
+    mock.onGet('/tasks/page').reply((config) => {
+      const pageNumber = Number(config.params?.page)
+      return pageNumber === 1
+        ? envelope({ page: 1, per_page: 100, total: 101, items: page })
+        : envelope({ page: 2, per_page: 100, total: 101, items: [
+          item({ job_id: 'j9', novel_id: 'n1', status: 'done', created_at: nowSec() + 10 }),
+        ]})
+    })
+    await tasks.bootstrap()
+    expect(tasks.jobOf('n1')?.job_id).toBe('j9')
+
+    // 旧任务的轮询结果此时才回来
+    mock.onGet('/tasks/j1').reply(() => envelope(detail({ created_at: nowSec() })))
+    await tasks.pollOnce('n1', 'j1')
+    expect(tasks.jobOf('n1')?.job_id).toBe('j9', '旧任务的迟到结果被忽略')
+    expect(tasks.statusOf('n1')).toBe('done')
+    expect(firstJob.job_id).toBe('j1')
   })
 })

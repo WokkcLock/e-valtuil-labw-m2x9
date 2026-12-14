@@ -9,16 +9,23 @@ export const useLibraryStore = defineStore('library', () => {
   const folders = ref<FolderItem[]>([])
   const currentFolder = ref<string | null>(null) // null = 全部
   const loading = ref(false)
+  let listSeq = 0
 
   async function loadFolders() { folders.value = (await novelsApi.listFolders()).data }
 
-  async function loadNovels() {
-    loading.value = true
+  // 书架已经在屏时后台刷新（任务结束后更新「译了几章」）不转圈：`silent` 为 true 时不碰 loading
+  async function loadNovels(silent = false) {
+    const seq = ++listSeq
+    if (!silent) loading.value = true
     try {
       const res = await novelsApi.list(currentFolder.value)
+      // 切了文件夹之后，旧文件夹的迟到结果不覆盖新列表
+      if (seq !== listSeq) return
       novels.value = res.data.novels
       total.value = res.data.total
-    } finally { loading.value = false }
+    } finally {
+      if (seq === listSeq) loading.value = false
+    }
   }
 
   function selectFolder(id: string | null) { currentFolder.value = id }

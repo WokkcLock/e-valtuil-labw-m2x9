@@ -1,48 +1,115 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { tasksApi } from '../api/tasks'
-import type { TaskStatus, TaskListItem } from '../types'
+import type { StartTaskResult, TaskDetail, TaskListItem, TaskMode, TaskStatus } from '../types'
 
-interface JobState {
-  job_id: string
-  novel_id: string
-  status: TaskStatus
-  progress: { translated: number; total: number }
-}
+/** 一本书最新那条任务在界面上的状态（字段与任务详情一致）。 */
+export type JobState = TaskDetail
 
 const POLL_MS = 3000
-const TERMINAL: TaskStatus[] = ['done', 'failed', 'cancelled']
-const ACTIVE: TaskStatus[] = ['queued', 'running', 'bootstrap', 'translating']
+const PAGE_SIZE = 100
+// 一次最多翻这么多页来找出每本书的最新任务；再多说明历史任务积压得很厉害
+const MAX_PAGES = 10
+
+export function isActive(status: TaskStatus | undefined): boolean {
+  return !!status && ['queued', 'running', 'bootstrap', 'translating'].includes(status)
+}
+
+// 与服务端列表的排序一致：创建时间只精确到秒，相同时再比 id，保证「谁更新」是稳定的
+function isNewer(
+  a: Pick<TaskDetail, 'created_at' | 'job_id'>,
+  b: Pick<TaskDetail, 'created_at' | 'job_id'>,
+): boolean {
+  return a.created_at > b.created_at || (a.created_at === b.created_at && a.job_id > b.job_id)
+}
+
+function nowSec(): number {
+  return Math.floor(Date.now() / 1000)
+}
 
 export const useTasksStore = defineStore('tasks', () => {
-  // novel_id -> JobState
+  // novel_id -> 最新的那条任务（不分模式）
   const byNovel = ref<Map<string, JobState>>(new Map())
-  const timers = ref<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  // novel_id -> 最近一条动笔翻译的任务（翻译 / 重译）所用的流水线，即「现有译文是谁产出的」
+  const translatedBy = ref<Map<string, string>>(new Map())
+  // 正在提交「开始」请求的书，用来挡住连点
+  const starting = ref<Set<string>>(new Set())
+  const timers = new Map<string, ReturnType<typeof setTimeout>>()
 
+  function jobOf(novelId: string): JobState | undefined {
+    return byNovel.value.get(novelId)
+  }
   function statusOf(novelId: string): TaskStatus | undefined {
-    return byNovel.value.get(novelId)?.status
+    return jobOf(novelId)?.status
   }
-  function progressOf(novelId: string) {
-    return byNovel.value.get(novelId)?.progress
+  function progressOf(novelId: string): TaskDetail['progress'] | undefined {
+    return jobOf(novelId)?.progress
+  }
+  function pipelineOf(novelId: string): string | undefined {
+    return translatedBy.value.get(novelId)
+  }
+  function isStarting(novelId: string): boolean {
+    return starting.value.has(novelId)
   }
 
-  async function startTranslation(novelId: string) {
-    const res = await tasksApi.create(novelId)
-    const job_id = res.data.job_id
-    // 用户视角：入队成功即视为「正在翻译」，避免 queued→translating 之间的瞬时空白态。
-    byNovel.value.set(novelId, { job_id, novel_id: novelId, status: 'translating', progress: { translated: 0, total: 0 } })
-    schedulePoll(novelId, job_id)
+  // 采纳一条任务状态。同一条任务总是采纳最新数据；不同任务只采纳更新的那条，
+  // 迟到的轮询结果不会盖掉用户刚发起的新任务。
+  function apply(job: JobState) {
+    const cur = byNovel.value.get(job.novel_id)
+    if (cur && cur.job_id !== job.job_id && !isNewer(job, cur)) return
+    byNovel.value.set(job.novel_id, { ...job })
+    if (job.mode !== 'analyze') translatedBy.value.set(job.novel_id, job.pipeline_name)
+  }
+
+  async function start(
+    novelId: string,
+    opts: { pipeline?: string; mode: TaskMode },
+  ): Promise<StartTaskResult | null> {
+    if (starting.value.has(novelId)) return null
+    starting.value.add(novelId)
+    try {
+      const res = await tasksApi.create({
+        novel_id: novelId,
+        ...(opts.pipeline ? { pipeline_name: opts.pipeline } : {}),
+        mode: opts.mode,
+      })
+      const job = res.data
+      apply({
+        job_id: job.job_id,
+        novel_id: novelId,
+        status: job.status as TaskStatus,
+        pipeline_name: job.pipeline_name,
+        mode: job.mode,
+        progress: { done: 0, total: 0, unit: 'block' },
+        created_at: nowSec(),
+        updated_at: nowSec(),
+      })
+      if (isActive(job.status as TaskStatus)) schedulePoll(novelId, job.job_id)
+      return job
+    } finally {
+      starting.value.delete(novelId)
+    }
+  }
+
+  // 取消一条任务。服务端立刻把它标为 cancelled，正在跑的流水线在下一个检查点停下。
+  // `jobId` 用于取消列表里的任意一条活跃任务；不传则取消这本书最新的一条。
+  async function cancel(novelId: string, jobId?: string) {
+    const job = byNovel.value.get(novelId)
+    const target = jobId ?? job?.job_id
+    if (!target) return
+    await tasksApi.cancel(target)
+    // 取消的正好是书卡上显示的那条任务时，同步它的状态
+    if (job && job.job_id === target && isActive(job.status)) {
+      clearTimer(novelId)
+      apply({ ...job, status: 'cancelled', updated_at: nowSec() })
+    }
   }
 
   async function pollOnce(novelId: string, jobId: string) {
     try {
       const res = await tasksApi.detail(jobId)
-      const d = res.data
-      const cur = byNovel.value.get(novelId)
-      if (!cur) return
-      cur.status = d.status
-      cur.progress = { translated: d.progress.sections.translated, total: d.progress.sections.total }
-      if (TERMINAL.includes(d.status)) {
+      apply(res.data)
+      if (!isActive(res.data.status)) {
         clearTimer(novelId)
         return
       }
@@ -52,37 +119,59 @@ export const useTasksStore = defineStore('tasks', () => {
 
   function schedulePoll(novelId: string, jobId: string) {
     clearTimer(novelId)
-    const t = setTimeout(() => pollOnce(novelId, jobId), POLL_MS)
-    timers.value.set(novelId, t)
+    timers.set(novelId, setTimeout(() => pollOnce(novelId, jobId), POLL_MS))
   }
   function clearTimer(novelId: string) {
-    const t = timers.value.get(novelId)
-    if (t) { clearTimeout(t); timers.value.delete(novelId) }
+    const t = timers.get(novelId)
+    if (t) { clearTimeout(t); timers.delete(novelId) }
   }
+
+  // 清掉所有计时器（退出登录时用）。轮询跨页面存活：阅读器页也靠它刷新目录
   function stopAllPolling() {
-    timers.value.forEach(t => clearTimeout(t))
-    timers.value.clear()
+    timers.forEach(t => clearTimeout(t))
+    timers.clear()
   }
 
-  // 书架页 mount 时：拉取已有任务列表。
-  // 同一 novel_id 可能有多条历史 job，取 created_at 最新的为权威状态：
-  //   - 活跃态(queued/running/...)：填状态 + 启动轮询
-  //   - 终态(done/failed/cancelled)：只填状态，不轮询（done→「已译完」可进阅读器，failed→「翻译失败」可重试）
-  //   - 无 job 记录的 novel：statusOf 返回 undefined → BookCard 显示「未翻译」
+  function reset() {
+    stopAllPolling()
+    byNovel.value = new Map()
+    translatedBy.value = new Map()
+    starting.value = new Set()
+  }
+
+  // 进页面时：拉取已有任务，每本书取最新的一条为权威状态。
+  //   - 活跃态(queued/running/bootstrap/translating)：填状态 + 启动轮询
+  //   - 终态(done/failed/cancelled)：只填状态，不轮询
+  //   - 没有任务记录的书：jobOf 返回 undefined，书卡按「未翻译」处理
   async function bootstrap() {
+    const latest = new Map<string, TaskListItem>()
+    // 列表最新的在前：每本书第一条遇到的非训练任务就是现有译文的产出者
+    const translators = new Map<string, string>()
     try {
-      const res = await tasksApi.list(1, 100)
-      const latest = new Map<string, TaskListItem>()
-      for (const item of res.data.items) {
-        const cur = latest.get(item.novel_id)
-        if (!cur || item.created_at >= cur.created_at) latest.set(item.novel_id, item)
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const res = await tasksApi.list(page, PAGE_SIZE)
+        for (const item of res.data.items) {
+          const cur = latest.get(item.novel_id)
+          if (!cur || isNewer(item, cur)) latest.set(item.novel_id, item)
+          if (item.mode !== 'analyze' && !translators.has(item.novel_id)) {
+            translators.set(item.novel_id, item.pipeline_name)
+          }
+        }
+        if (res.data.items.length < PAGE_SIZE) break
       }
-      for (const [nid, item] of latest) {
-        byNovel.value.set(nid, { job_id: item.job_id, novel_id: nid, status: item.status, progress: { translated: 0, total: 0 } })
-        if (ACTIVE.includes(item.status)) schedulePoll(nid, item.job_id)
-      }
-    } catch {}
+    } catch {
+      return // 拉不到就保持现状
+    }
+    for (const [novelId, pipeline] of translators) translatedBy.value.set(novelId, pipeline)
+    for (const item of latest.values()) {
+      apply(item)
+      if (isActive(item.status)) schedulePoll(item.novel_id, item.job_id)
+    }
   }
 
-  return { statusOf, progressOf, startTranslation, pollOnce, stopAllPolling, bootstrap }
+  return {
+    byNovel, translatedBy, starting,
+    jobOf, statusOf, progressOf, pipelineOf, isStarting,
+    start, cancel, pollOnce, stopAllPolling, reset, bootstrap,
+  }
 })

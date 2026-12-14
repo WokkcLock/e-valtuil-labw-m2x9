@@ -23,7 +23,9 @@
 //!
 //! # 任务契约
 //! - [`report_job_progress`]：把进度写到 `translation_jobs`（job 不存在时安全 no-op）。
+//! - [`set_job_status`]：流水线进入新阶段（预分析 / 翻译）时更新任务状态，不覆盖已结束的任务。
 //! - [`mark_job_done`]：全部章节结算后把 job 标为 `done`（不覆盖已 `cancelled` / `failed` 的任务）。
+//! - [`clear_novel_translation`]：整本重译前清空公共译文；流水线私有状态由流水线自己清。
 //! - 取消协作：在关键检查点检查 `ctx.cancel.is_cancelled()`，被取消时提交已完成部分后尽快安全退出。
 
 use std::collections::BTreeMap;
@@ -479,6 +481,56 @@ pub async fn report_job_progress(
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// 更新任务所处的阶段状态（`running` / `bootstrap` / `translating`），供界面显示。
+///
+/// 只对还没结束的任务生效：已被取消或已结束的任务不会被流水线的阶段更新盖回去。
+/// 任务不存在时安全 no-op。
+pub async fn set_job_status(db: &DatabaseConnection, job_id: &str, status: &str) -> AppResult<()> {
+    let status = status.trim();
+    if status.is_empty() {
+        return Err(AppError::BadRequest("job status must not be empty".into()));
+    }
+    let now = chrono::Utc::now().timestamp();
+    translation_jobs::Entity::update_many()
+        .col_expr(translation_jobs::Column::Status, Expr::value(status))
+        .col_expr(translation_jobs::Column::UpdatedAt, Expr::value(now))
+        .filter(translation_jobs::Column::Id.eq(job_id))
+        .filter(translation_jobs::Column::Status.is_not_in([
+            premium_job_status::CANCELLED,
+            premium_job_status::FAILED,
+            premium_job_status::DONE,
+        ]))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// 清空某本书的公开翻译产物，让它回到「未翻译」，供整本重译前调用。
+///
+/// 只动 `story` 章节里非 `skipped` 的那些：状态回到 `no_translate`，整章译文、译文 IR 与译题清空。
+/// 预分析产物（章节摘要、术语）不归这里管；流水线的私有中间态由各流水线的
+/// [`TranslationPipeline::clear_translation_state`](crate::pipeline::TranslationPipeline::clear_translation_state) 自己清。
+/// 返回受影响的章节行数。
+pub async fn clear_novel_translation(db: &DatabaseConnection, novel_id: &str) -> AppResult<u64> {
+    let res = chapters::Entity::update_many()
+        .col_expr(
+            chapters::Column::TranslationStatus,
+            Expr::value(chapter_status::NO_TRANSLATE),
+        )
+        .col_expr(chapters::Column::TranslationText, Expr::value(""))
+        .col_expr(chapters::Column::TranslationDocJson, Expr::value(""))
+        .col_expr(
+            chapters::Column::TranslatedTitle,
+            Expr::value(None::<String>),
+        )
+        .filter(chapters::Column::NovelId.eq(novel_id))
+        .filter(chapters::Column::ChapterKind.eq(chapter_kind::STORY))
+        .filter(chapters::Column::TranslationStatus.ne(chapter_status::SKIPPED))
+        .exec(db)
+        .await?;
+    Ok(res.rows_affected)
 }
 
 /// 列出 novel 下全部 `story` 章节（按 `chapter_idx` 升序），供流水线做前向投影。
@@ -1664,6 +1716,7 @@ mod tests {
             job_kind: Set("premium".into()),
             checkpoint_json: Set(String::new()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set("translate".into()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
@@ -1807,6 +1860,182 @@ mod tests {
         );
     }
 
+    /// 插一条最小的 premium 任务行，返回任务 id。
+    async fn insert_bare_job(db: &DatabaseConnection, status: &str) -> String {
+        let job_id = uid("job");
+        translation_jobs::ActiveModel {
+            id: Set(job_id.clone()),
+            user_id: Set("u_1".into()),
+            novel_id: Set("n_1".into()),
+            status: Set(status.into()),
+            created_at: Set(1000),
+            updated_at: Set(1000),
+            job_kind: Set("premium".into()),
+            checkpoint_json: Set(String::new()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set("translate".into()),
+            progress_total: Set(0),
+            progress_done: Set(0),
+            progress_unit: Set("block".into()),
+        }
+        .insert(db)
+        .await
+        .expect("insert job");
+        job_id
+    }
+
+    async fn job_status_of(db: &DatabaseConnection, job_id: &str) -> String {
+        translation_jobs::Entity::find_by_id(job_id)
+            .one(db)
+            .await
+            .expect("query job")
+            .expect("job exists")
+            .status
+    }
+
+    #[tokio::test]
+    async fn set_job_status_moves_active_jobs_but_never_touches_finished_ones() {
+        let db = setup_test_db().await;
+        let active = [
+            premium_job_status::QUEUED,
+            premium_job_status::RUNNING,
+            premium_job_status::BOOTSRAP,
+            premium_job_status::TRANSLATING,
+        ];
+        let finished = [
+            premium_job_status::DONE,
+            premium_job_status::FAILED,
+            premium_job_status::CANCELLED,
+        ];
+        let mut jobs = Vec::new();
+        for status in active.into_iter().chain(finished) {
+            jobs.push((insert_bare_job(&db, status).await, status));
+        }
+
+        for (job_id, _) in &jobs {
+            set_job_status(&db, job_id, premium_job_status::BOOTSRAP)
+                .await
+                .expect("set status");
+        }
+
+        for (job_id, before) in jobs {
+            let expected = if finished.contains(&before) {
+                before
+            } else {
+                premium_job_status::BOOTSRAP
+            };
+            assert_eq!(
+                job_status_of(&db, &job_id).await,
+                expected,
+                "{before} → {expected}"
+            );
+        }
+
+        assert!(
+            matches!(
+                set_job_status(&db, "j_blank", "   ").await,
+                Err(AppError::BadRequest(_))
+            ),
+            "空状态被拒绝"
+        );
+        set_job_status(&db, "bench_missing_job", premium_job_status::TRANSLATING)
+            .await
+            .expect("missing job row should be a no-op");
+    }
+
+    #[tokio::test]
+    async fn clear_novel_translation_resets_unskipped_story_chapters_of_that_novel_only() {
+        let db = setup_test_db().await;
+        let (novel_id, other_novel) = (uid("novel"), uid("novel"));
+        let (translated, qa_failed, other_chapter, skipped_story) =
+            (uid("ch"), uid("ch"), uid("ch"), uid("ch"));
+        insert_bare_chapter(
+            &db,
+            &translated,
+            &novel_id,
+            0,
+            chapter_kind::STORY,
+            chapter_status::TRANSLATED,
+        )
+        .await;
+        insert_bare_chapter(
+            &db,
+            &qa_failed,
+            &novel_id,
+            1,
+            chapter_kind::STORY,
+            chapter_status::QA_FAILED,
+        )
+        .await;
+        insert_bare_chapter(
+            &db,
+            &skipped_story,
+            &novel_id,
+            2,
+            chapter_kind::STORY,
+            chapter_status::SKIPPED,
+        )
+        .await;
+        insert_bare_chapter(
+            &db,
+            &other_chapter,
+            &other_novel,
+            0,
+            chapter_kind::STORY,
+            chapter_status::TRANSLATED,
+        )
+        .await;
+        for chapter_id in [&translated, &qa_failed, &other_chapter] {
+            chapters::Entity::update_many()
+                .col_expr(chapters::Column::TranslationText, Expr::value("旧译文"))
+                .col_expr(chapters::Column::TranslationDocJson, Expr::value("{}"))
+                .col_expr(chapters::Column::TranslatedTitle, Expr::value(Some("译题")))
+                .filter(chapters::Column::Id.eq(chapter_id.as_str()))
+                .exec(&db)
+                .await
+                .expect("seed translation");
+        }
+
+        let cleared = clear_novel_translation(&db, &novel_id)
+            .await
+            .expect("clear");
+        assert_eq!(cleared, 2, "translated 与 qa_failed 两章被清");
+
+        let row = |chapter_id: &str| {
+            let db = db.clone();
+            let chapter_id = chapter_id.to_owned();
+            async move {
+                chapters::Entity::find_by_id(chapter_id)
+                    .one(&db)
+                    .await
+                    .expect("query chapter")
+                    .expect("chapter exists")
+            }
+        };
+        for chapter_id in [&translated, &qa_failed] {
+            let reset = row(chapter_id).await;
+            assert_eq!(reset.translation_status, chapter_status::NO_TRANSLATE);
+            assert!(reset.translation_text.is_empty());
+            assert!(reset.translation_doc_json.is_empty());
+            assert!(reset.translated_title.is_none());
+        }
+        assert_eq!(
+            row(&skipped_story).await.translation_status,
+            chapter_status::SKIPPED,
+            "跳过的章节不动"
+        );
+        let untouched = row(&other_chapter).await;
+        assert_eq!(untouched.translation_status, chapter_status::TRANSLATED);
+        assert_eq!(untouched.translation_text, "旧译文", "别的小说不受影响");
+
+        assert_eq!(
+            clear_novel_translation(&db, &uid("novel"))
+                .await
+                .expect("clear nothing"),
+            0
+        );
+    }
+
     #[tokio::test]
     async fn mark_job_done_skips_cancelled_failed_and_foreign_jobs() {
         let db = setup_test_db().await;
@@ -1834,6 +2063,7 @@ mod tests {
                 job_kind: Set("premium".into()),
                 checkpoint_json: Set(String::new()),
                 pipeline_name: Set("bootstrap_qa".into()),
+                mode: Set("translate".into()),
                 progress_total: Set(0),
                 progress_done: Set(0),
                 progress_unit: Set("block".into()),

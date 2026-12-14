@@ -10,7 +10,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    // 26 个 handler：auth(6) + novel(11) + reader(4) + task_man(5)
+    // 28 个 handler：auth(6) + novel(11) + pipeline(2) + reader(4) + task_man(5)
     paths(
         // auth
         crate::auth::handlers::register_send_code,
@@ -31,6 +31,9 @@ use utoipa::OpenApi;
         crate::novel::handlers::create_folder,
         crate::novel::handlers::list_folders,
         crate::novel::handlers::delete_folder,
+        // pipeline
+        crate::pipeline::handlers::list_pipelines,
+        crate::pipeline::handlers::glossary,
         // reader
         crate::reader::handlers::get_toc,
         crate::reader::handlers::get_chapter_translation,
@@ -57,6 +60,11 @@ use utoipa::OpenApi;
         crate::novel::models::NovelListResponse,
         crate::novel::models::NovelDetail,
         crate::novel::models::MoveToFolderRequest,
+        // pipeline
+        crate::pipeline::models::PipelineItem,
+        crate::pipeline::models::PipelineListResponse,
+        crate::pipeline::models::GlossaryTerm,
+        crate::pipeline::models::GlossaryResponse,
         // reader
         crate::reader::models::TocItem,
         crate::reader::models::TocResponse,
@@ -65,12 +73,18 @@ use utoipa::OpenApi;
         crate::reader::models::UpdateProgressRequest,
         // task_man
         crate::task_man::models::StartBody,
+        crate::task_man::models::StartResponse,
+        crate::task_man::models::TaskProgress,
+        crate::task_man::models::TaskDetail,
+        crate::task_man::models::TaskListItem,
+        crate::task_man::models::TaskListResponse,
     )),
     tags(
         (name = "认证", description = "注册/登录/登出/session/公开配置"),
         (name = "小说管理", description = "上传/列表/详情/删除/下载/封面/文件夹"),
+        (name = "流水线", description = "可用的翻译流水线与术语表（预分析结果）"),
         (name = "阅读", description = "目录/章节正文/阅读进度"),
-        (name = "任务管理", description = "精翻任务的创建/详情/列表/取消/删除"),
+        (name = "任务管理", description = "翻译任务的创建（翻译/训练/重译）/详情/列表/取消/删除"),
     ),
     // 全局声明 session cookie 鉴权（具体接口在注解里用 security(("session" = [])) 标注）
     modifiers(&SessionSecurity),

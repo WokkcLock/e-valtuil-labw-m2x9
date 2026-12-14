@@ -12,12 +12,12 @@ use tokio_util::sync::CancellationToken;
 
 use tracing::Instrument;
 
+use crate::llm_client::LlmClient;
+use crate::pipeline::{JobMode, PipelineRunContext, PipelineRunOptions, TranslationPipeline};
 use common::config::Config;
 use common::constants::premium_job_status;
 use common::entities::translation_jobs as J;
 use common::error::AppResult;
-use crate::llm_client::LlmClient;
-use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
 
 /// 任务队列：封装 `tokio::mpsc` 为多消费者语义（N 个 worker 共享同一个 receiver）。
 ///
@@ -207,7 +207,8 @@ async fn run_job_inner(
     let span = tracing::info_span!(
         "task",
         task_id = %job_id,
-        pipeline = pipeline.name()
+        pipeline = pipeline.name(),
+        mode = %job.mode
     );
     run_claimed_job(
         db,
@@ -222,6 +223,38 @@ async fn run_job_inner(
     .await;
 }
 
+/// 任务登记的运行模式；老任务行或写坏的值一律按普通翻译处理。
+fn job_mode(job: &J::Model) -> JobMode {
+    JobMode::parse(&job.mode).unwrap_or(JobMode::Translate)
+}
+
+/// 把模式翻译成流水线选项：`analyze` 即「跑完预分析就返回」。
+fn run_options_for(mode: JobMode) -> PipelineRunOptions {
+    PipelineRunOptions {
+        bootstrap_only: mode == JobMode::Analyze,
+        ..PipelineRunOptions::default()
+    }
+}
+
+/// 整本重译前清场：该流水线自己的中间态 + 公共译文。预分析产物（术语、Bootstrap 断点）保留。
+///
+/// 先清私有状态、再清公共译文：前一步失败时旧译文原样保留，任务直接失败；
+/// 后一步失败只是白清了一次中间态，下次运行会重新请求，不会丢译文。
+async fn clear_for_retranslation(
+    db: &DatabaseConnection,
+    pipeline: &dyn TranslationPipeline,
+    novel_id: &str,
+) -> AppResult<()> {
+    pipeline.clear_translation_state(db, novel_id).await?;
+    let cleared = crate::contract::clear_novel_translation(db, novel_id).await?;
+    tracing::info!(
+        novel_id,
+        chapters = cleared,
+        "retranslation: previous translation cleared"
+    );
+    Ok(())
+}
+
 /// 跑一个已 claim 的 job，并根据结果落最终状态。
 async fn run_claimed_job(
     db: DatabaseConnection,
@@ -233,18 +266,34 @@ async fn run_claimed_job(
     cancel_registry: CancelRegistry,
 ) {
     let job_id = job.id.clone();
-    let ctx = PipelineRunContext {
-        db: db.clone(),
-        config,
-        llm_client,
-        novel_id: job.novel_id,
-        job_id: job_id.clone(),
-        options: PipelineRunOptions::default(),
-        cancel,
+    let mode = job_mode(&job);
+
+    // 整本重译：开跑前先清掉旧译文。领取时已经被取消的任务什么都不动。
+    let cleared = if mode == JobMode::Retranslate && !cancel.is_cancelled() {
+        clear_for_retranslation(&db, pipeline.as_ref(), &job.novel_id).await
+    } else {
+        Ok(())
     };
 
     // 跑 pipeline，catch_unwind 兜 panic：panic 时 worker task 不死，仅标 FAILED
-    let result = AssertUnwindSafe(pipeline.run(&ctx)).catch_unwind().await;
+    let result = match cleared {
+        Ok(()) => {
+            let ctx = PipelineRunContext {
+                db: db.clone(),
+                config,
+                llm_client,
+                novel_id: job.novel_id,
+                job_id: job_id.clone(),
+                options: run_options_for(mode),
+                cancel,
+            };
+            AssertUnwindSafe(pipeline.run(&ctx)).catch_unwind().await
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "job failed while clearing the previous translation");
+            Ok(Err(err))
+        }
+    };
 
     let final_status = match result {
         Ok(Ok(())) => premium_job_status::DONE,
@@ -401,6 +450,7 @@ mod recover_tests {
             job_kind: Set("premium".into()),
             checkpoint_json: Set(String::new()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set("translate".into()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
@@ -469,6 +519,7 @@ mod recover_tests {
             job_kind: Set("prefetch_chapters".into()),
             checkpoint_json: Set(String::new()),
             pipeline_name: Set("bootstrap_qa".into()),
+            mode: Set("translate".into()),
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
@@ -494,7 +545,10 @@ mod run_job_tests {
     use tokio::sync::Mutex;
     use uuid::Uuid;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     type Calls = Arc<Mutex<Vec<(String, String)>>>;
+    type ModeCalls = Arc<Mutex<Vec<String>>>;
 
     #[derive(Clone, Copy)]
     enum Outcome {
@@ -508,6 +562,28 @@ mod run_job_tests {
         name: &'static str,
         calls: Calls,
         outcome: Outcome,
+        /// 以「只跑预分析」身份被执行的任务 id
+        analysis_calls: ModeCalls,
+        /// 被要求清空翻译中间态的 novel id
+        clear_calls: ModeCalls,
+    }
+
+    impl RecordingPipeline {
+        fn new(name: &'static str, calls: Calls, outcome: Outcome) -> (Self, ModeCalls, ModeCalls) {
+            let analysis_calls = Arc::default();
+            let clear_calls = Arc::default();
+            (
+                Self {
+                    name,
+                    calls,
+                    outcome,
+                    analysis_calls: Arc::clone(&analysis_calls),
+                    clear_calls: Arc::clone(&clear_calls),
+                },
+                analysis_calls,
+                clear_calls,
+            )
+        }
     }
 
     #[async_trait]
@@ -525,11 +601,97 @@ mod run_job_tests {
                 .lock()
                 .await
                 .push((ctx.novel_id.clone(), ctx.job_id.clone()));
+            if ctx.options.bootstrap_only {
+                self.analysis_calls.lock().await.push(ctx.job_id.clone());
+            }
             match self.outcome {
                 Outcome::Ok => Ok(()),
                 Outcome::Err => Err(common::error::AppError::Internal(anyhow::anyhow!("boom"))),
                 Outcome::Panic => panic!("pipeline panicked"),
             }
+        }
+
+        async fn clear_translation_state(
+            &self,
+            _db: &DatabaseConnection,
+            novel_id: &str,
+        ) -> AppResult<()> {
+            self.clear_calls.lock().await.push(novel_id.to_owned());
+            Ok(())
+        }
+    }
+
+    /// 记下「某个章节在流水线被调用 / 被清场时的翻译状态」，用来核对清场与运行的先后。
+    struct ProbingPipeline {
+        chapter_id: String,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl TranslationPipeline for ProbingPipeline {
+        fn name(&self) -> &'static str {
+            "jsonl_window"
+        }
+
+        fn description(&self) -> &'static str {
+            "records the chapter status it sees at each call"
+        }
+
+        async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()> {
+            self.record(&ctx.db, "run").await;
+            Ok(())
+        }
+
+        async fn clear_translation_state(
+            &self,
+            db: &DatabaseConnection,
+            _novel_id: &str,
+        ) -> AppResult<()> {
+            self.record(db, "clear").await;
+            Ok(())
+        }
+    }
+
+    impl ProbingPipeline {
+        async fn record(&self, db: &DatabaseConnection, event: &str) {
+            let status = common::entities::chapters::Entity::find_by_id(&self.chapter_id)
+                .one(db)
+                .await
+                .expect("query chapter")
+                .expect("chapter exists")
+                .translation_status;
+            self.events.lock().await.push(format!("{event}:{status}"));
+        }
+    }
+
+    /// 清中间态时出错的桩：用来确认清场失败时任务不会继续跑。
+    struct FailingClearPipeline {
+        ran: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl TranslationPipeline for FailingClearPipeline {
+        fn name(&self) -> &'static str {
+            "jsonl_window"
+        }
+
+        fn description(&self) -> &'static str {
+            "fails to clear its state"
+        }
+
+        async fn run(&self, _ctx: &PipelineRunContext) -> AppResult<()> {
+            self.ran.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn clear_translation_state(
+            &self,
+            _db: &DatabaseConnection,
+            _novel_id: &str,
+        ) -> AppResult<()> {
+            Err(common::error::AppError::Internal(anyhow::anyhow!(
+                "state store unavailable"
+            )))
         }
     }
 
@@ -569,6 +731,8 @@ mod run_job_tests {
         registry: Arc<PipelineRegistry>,
         bootstrap_calls: Calls,
         window_calls: Calls,
+        window_analysis_calls: ModeCalls,
+        window_clear_calls: ModeCalls,
     }
 
     impl Fixture {
@@ -581,20 +745,16 @@ mod run_job_tests {
             let mut config = (*config).clone();
             config.active_pipeline = active_pipeline.to_owned();
 
-            let bootstrap_calls: Calls = Arc::default();
-            let window_calls: Calls = Arc::default();
+            let (bootstrap, _bootstrap_analysis, _bootstrap_clear) =
+                RecordingPipeline::new("bootstrap_qa", Arc::default(), Outcome::Ok);
+            let (window, window_analysis_calls, window_clear_calls) =
+                RecordingPipeline::new("jsonl_window", Arc::default(), window_outcome);
+            let window_calls = Arc::clone(&window.calls);
+            let bootstrap_calls = Arc::clone(&bootstrap.calls);
             let mut registry = PipelineRegistry::new();
-            registry.register(RecordingPipeline {
-                name: "bootstrap_qa",
-                calls: Arc::clone(&bootstrap_calls),
-                outcome: Outcome::Ok,
-            });
+            registry.register(bootstrap);
             if with_window {
-                registry.register(RecordingPipeline {
-                    name: "jsonl_window",
-                    calls: Arc::clone(&window_calls),
-                    outcome: window_outcome,
-                });
+                registry.register(window);
             }
             Self {
                 db,
@@ -604,6 +764,8 @@ mod run_job_tests {
                 registry: Arc::new(registry),
                 bootstrap_calls,
                 window_calls,
+                window_analysis_calls,
+                window_clear_calls,
             }
         }
 
@@ -618,6 +780,17 @@ mod run_job_tests {
             )
             .await;
             job_id
+        }
+
+        /// 把任务行改成指定的运行模式。
+        async fn with_mode(self, job_id: &str, mode: &str) -> Self {
+            J::Entity::update_many()
+                .col_expr(J::Column::Mode, Expr::value(mode))
+                .filter(J::Column::Id.eq(job_id))
+                .exec(&self.db)
+                .await
+                .expect("set job mode");
+            self
         }
 
         async fn status(&self, job_id: &str) -> String {
@@ -755,6 +928,219 @@ mod run_job_tests {
             premium_job_status::CANCELLED,
             "运行正常返回也不把用户取消的任务改成 done"
         );
+    }
+
+    /// 给 fixture 的小说插一章已译的 story 章节和一章跳过的插画章节。
+    async fn seed_translated_chapters(fixture: &Fixture) -> (String, String) {
+        use crate::test_support::insert_chapter;
+        use common::constants::chapter_kind;
+        use common::constants::chapter_status;
+        use common::doc_ir::{ChapterDocument, ChapterKind};
+        use common::entities::chapters;
+
+        let story_id = format!("ch_{}", Uuid::now_v7());
+        let skipped_id = format!("ch_{}", Uuid::now_v7());
+        insert_chapter(
+            &fixture.db,
+            &fixture.novel_id,
+            &story_id,
+            0,
+            chapter_kind::STORY,
+            chapter_status::TRANSLATED,
+            &ChapterDocument::from_legacy_plain_text(None, "セラは笑った。"),
+        )
+        .await;
+        chapters::Entity::update_many()
+            .col_expr(chapters::Column::TranslationText, Expr::value("赛拉笑了。"))
+            .col_expr(
+                chapters::Column::TranslationDocJson,
+                Expr::value(r#"{"pipeline_name":"bootstrap_qa"}"#),
+            )
+            .filter(chapters::Column::Id.eq(&story_id))
+            .exec(&fixture.db)
+            .await
+            .expect("seed translation");
+        insert_chapter(
+            &fixture.db,
+            &fixture.novel_id,
+            &skipped_id,
+            1,
+            chapter_kind::ILLUSTRATION,
+            chapter_status::SKIPPED,
+            &ChapterDocument::new(ChapterKind::Illustration, Vec::new(), Default::default()),
+        )
+        .await;
+        (story_id, skipped_id)
+    }
+
+    async fn chapter_row(fixture: &Fixture, chapter_id: &str) -> common::entities::chapters::Model {
+        common::entities::chapters::Entity::find_by_id(chapter_id)
+            .one(&fixture.db)
+            .await
+            .expect("query chapter")
+            .expect("chapter exists")
+    }
+
+    #[tokio::test]
+    async fn an_analyze_job_only_asks_the_pipeline_for_its_analysis_stage() {
+        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let job_id = fixture.job("jsonl_window").await;
+        let fixture = fixture.with_mode(&job_id, "analyze").await;
+
+        fixture.run(&job_id).await;
+
+        assert_eq!(
+            fixture.window_calls.lock().await.as_slice(),
+            [(fixture.novel_id.clone(), job_id.clone())]
+        );
+        assert_eq!(
+            fixture.window_analysis_calls.lock().await.as_slice(),
+            [job_id.as_str()],
+            "流水线被要求跑完预分析就返回"
+        );
+        assert!(fixture.window_clear_calls.lock().await.is_empty());
+        assert_eq!(fixture.status(&job_id).await, premium_job_status::DONE);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_unknown_mode_runs_as_a_plain_translation() {
+        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let plain = fixture.job("jsonl_window").await;
+        let odd = fixture.job("jsonl_window").await;
+        let fixture = fixture.with_mode(&odd, "fast").await;
+
+        fixture.run(&plain).await;
+        fixture.run(&odd).await;
+
+        assert_eq!(fixture.status(&plain).await, premium_job_status::DONE);
+        assert_eq!(fixture.status(&odd).await, premium_job_status::DONE);
+        assert_eq!(fixture.window_calls.lock().await.len(), 2);
+        assert!(
+            fixture.window_analysis_calls.lock().await.is_empty(),
+            "老任务行与写坏的模式都按普通翻译处理"
+        );
+        assert!(fixture.window_clear_calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retranslate_job_clears_the_old_translation_before_the_pipeline_runs() {
+        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let (story_id, skipped_id) = seed_translated_chapters(&fixture).await;
+        let events: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut registry = PipelineRegistry::new();
+        registry.register(ProbingPipeline {
+            chapter_id: story_id.clone(),
+            events: Arc::clone(&events),
+        });
+        fixture.registry = Arc::new(registry);
+        let job_id = fixture.job("jsonl_window").await;
+        let fixture = fixture.with_mode(&job_id, "retranslate").await;
+
+        fixture.run(&job_id).await;
+
+        assert_eq!(
+            *events.lock().await,
+            vec!["clear:translated".to_owned(), "run:no_translate".to_owned()],
+            "流水线清自己的中间态时旧译文还在；轮到它运行时公共译文已经清掉"
+        );
+        let story = chapter_row(&fixture, &story_id).await;
+        assert_eq!(
+            story.translation_status,
+            common::constants::chapter_status::NO_TRANSLATE
+        );
+        assert!(story.translation_text.is_empty());
+        assert!(story.translation_doc_json.is_empty());
+        assert_eq!(
+            chapter_row(&fixture, &skipped_id).await.translation_status,
+            common::constants::chapter_status::SKIPPED,
+            "跳过的章节不动"
+        );
+        assert_eq!(fixture.status(&job_id).await, premium_job_status::DONE);
+    }
+
+    #[tokio::test]
+    async fn a_retranslate_job_cancelled_before_it_starts_keeps_the_translation() {
+        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let (story_id, _skipped_id) = seed_translated_chapters(&fixture).await;
+        let events: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut registry = PipelineRegistry::new();
+        registry.register(ProbingPipeline {
+            chapter_id: story_id.clone(),
+            events: Arc::clone(&events),
+        });
+        let registry = Arc::new(registry);
+        fixture.registry = Arc::clone(&registry);
+        let job_id = fixture.job("jsonl_window").await;
+        let fixture = fixture.with_mode(&job_id, "retranslate").await;
+        // 取消接口先到一步：任务行已是 cancelled，令牌也已触发，但 worker 刚好领到了它
+        J::Entity::update_many()
+            .col_expr(
+                J::Column::Status,
+                Expr::value(premium_job_status::CANCELLED),
+            )
+            .filter(J::Column::Id.eq(&job_id))
+            .exec(&fixture.db)
+            .await
+            .expect("cancel job");
+        let job = J::Entity::find_by_id(&job_id)
+            .one(&fixture.db)
+            .await
+            .expect("query job")
+            .expect("job exists");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_registry: CancelRegistry = Arc::default();
+
+        run_claimed_job(
+            fixture.db.clone(),
+            Arc::clone(&fixture.config),
+            Arc::clone(&fixture.llm),
+            registry.get("jsonl_window").expect("probing pipeline"),
+            job,
+            cancel,
+            Arc::clone(&cancel_registry),
+        )
+        .await;
+
+        assert_eq!(
+            *events.lock().await,
+            vec!["run:translated".to_owned()],
+            "被取消的任务不进入清场"
+        );
+        let story = chapter_row(&fixture, &story_id).await;
+        assert_eq!(
+            story.translation_status,
+            common::constants::chapter_status::TRANSLATED
+        );
+        assert_eq!(story.translation_text, "赛拉笑了。");
+        assert_eq!(fixture.status(&job_id).await, premium_job_status::CANCELLED);
+        assert!(cancel_registry.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_clear_marks_the_job_failed_without_running_or_losing_the_translation() {
+        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let (story_id, _skipped_id) = seed_translated_chapters(&fixture).await;
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut registry = PipelineRegistry::new();
+        registry.register(FailingClearPipeline {
+            ran: Arc::clone(&ran),
+        });
+        fixture.registry = Arc::new(registry);
+        let job_id = fixture.job("jsonl_window").await;
+        let fixture = fixture.with_mode(&job_id, "retranslate").await;
+
+        fixture.run(&job_id).await;
+
+        assert_eq!(fixture.status(&job_id).await, premium_job_status::FAILED);
+        assert!(!ran.load(Ordering::SeqCst), "清场失败后不该再跑流水线");
+        let story = chapter_row(&fixture, &story_id).await;
+        assert_eq!(
+            story.translation_status,
+            common::constants::chapter_status::TRANSLATED,
+            "流水线清中间态失败时，公共译文还没动"
+        );
+        assert_eq!(story.translation_text, "赛拉笑了。");
     }
 
     #[test]

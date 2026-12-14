@@ -83,7 +83,20 @@ pub async fn get_chapter_translation(
         title: chapter.title,
         translation_text: chapter.translation_text,
         total_chapters: total,
+        translation_status: chapter.translation_status,
+        pipeline_name: translation_pipeline(&chapter.translation_doc_json),
     }))
+}
+
+/// 从译文 IR 里读出产出它的流水线名称；IR 为空或解析不了时返回 `None`。
+fn translation_pipeline(translation_doc_json: &str) -> Option<String> {
+    if translation_doc_json.trim().is_empty() {
+        return None;
+    }
+    let output: translate::contract::ChapterTranslationOutput =
+        serde_json::from_str(translation_doc_json).ok()?;
+    let name = output.pipeline_name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[utoipa::path(

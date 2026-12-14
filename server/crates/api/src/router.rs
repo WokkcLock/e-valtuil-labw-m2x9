@@ -2,6 +2,7 @@ use crate::auth::routes::auth_routes;
 use crate::middleware::trace::trace_id_middleware;
 use crate::novel::routes::novel_routes;
 use crate::openapi::ApiDoc;
+use crate::pipeline::routes::pipeline_routes;
 use crate::reader::routes::reader_routes;
 use crate::state::AppState;
 use crate::task_man::routes::task_man_routes;
@@ -36,6 +37,7 @@ pub fn build_api_routes(state: AppState) -> Router<AppState> {
         .route("/health", get(health::health_check))
         .merge(auth_routes())
         .merge(novel_routes())
+        .merge(pipeline_routes())
         .merge(reader_routes())
         .merge(task_man_routes())
         .with_state(state);

@@ -319,6 +319,27 @@ pub async fn prune_stale_chapter_states(
     Ok(removed)
 }
 
+/// 清掉某本书全部章节域状态（整本重译前调用）。全书域的术语不受影响。
+pub async fn clear_chapter_states(db: &DatabaseConnection, novel_id: &str) -> AppResult<u64> {
+    let stored = PipelineStateStore::list_scope_ids(
+        db,
+        novel_id,
+        PIPELINE_NAME,
+        SCOPE_CHAPTER,
+        STATE_KEY_ITEMS,
+    )
+    .await?;
+    PipelineStateStore::delete_scopes(
+        db,
+        novel_id,
+        PIPELINE_NAME,
+        SCOPE_CHAPTER,
+        STATE_KEY_ITEMS,
+        &stored,
+    )
+    .await
+}
+
 /// 读全书域状态；损坏时返回 `None` 并告警。
 pub async fn load_novel_state<T: serde::de::DeserializeOwned>(
     db: &DatabaseConnection,
