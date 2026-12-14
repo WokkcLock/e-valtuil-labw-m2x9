@@ -1,5 +1,5 @@
 <template>
-  <label class="uploader btn-primary">
+  <label class="uploader btn-primary" :class="{ disabled: uploading }">
     {{ uploading ? '上传中…' : '＋ 上传 EPUB' }}
     <input type="file" accept=".epub" hidden @change="onChange" :disabled="uploading" />
   </label>
@@ -24,5 +24,8 @@ async function onChange(e: Event) {
 </script>
 
 <style scoped>
-.uploader { display: inline-block; cursor: pointer; }
+/* 全局的按钮样式只写在 button 上，这里是个 label，照着补一遍，和旁边两个按钮一样高 */
+.uploader { display: inline-block; cursor: pointer; padding: 8px 16px; font-size: 14px; font-weight: 500;
+  border-radius: 6px; transition: all 0.15s; }
+.uploader.disabled { opacity: 0.5; cursor: not-allowed; }
 </style>
