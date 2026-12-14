@@ -312,4 +312,16 @@ describe('BookCard：进行中的任务', () => {
     await button('阅读')!.trigger('click')
     expect(wrapper.emitted('open')).toEqual([['n1']])
   })
+
+  it('任务进行中不显示「译文来源」：它此时指向正在跑的流水线，不是现有译文的出处', async () => {
+    const { wrapper, tasks } = await mountCard(
+      novel({ chapter_translated: 4, chapter_pending: 6 }), { translatedBy: 'bootstrap_qa', job: job() })
+
+    // job() 用的是 jsonl_window：现有 4 章是精翻的，正在用窗口直译续译
+    expect(wrapper.find('.src').exists()).toBe(false)
+
+    tasks.byNovel.set('n1', job({ status: 'cancelled' }))
+    await flushPromises()
+    expect(wrapper.find('.src').text()).toBe('精翻（预分析 + QA）')
+  })
 })

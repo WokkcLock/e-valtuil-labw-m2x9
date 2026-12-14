@@ -9,7 +9,8 @@
 
     <div class="meta">
       <span class="badge" :class="badge.cls">{{ badge.text }}</span>
-      <span v-if="translatedBy && translatedChapters(summary) > 0" class="src" :title="`现有译文来自 ${translatedBy}`">{{ pipelines.pipelineLabel(translatedBy) }}</span>
+      <!-- 任务进行中 translatedBy 已经指向正在跑的那条流水线，不是现有译文的出处，这时不显示 -->
+      <span v-if="!active && translatedBy && translatedChapters(summary) > 0" class="src" :title="`现有译文来自 ${translatedBy}`">{{ pipelines.pipelineLabel(translatedBy) }}</span>
     </div>
     <div v-if="showBar" class="prog"><div :style="{ width: pct + '%' }"></div></div>
     <div v-if="active && job" class="job-line">{{ jobLine }}</div>
