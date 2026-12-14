@@ -455,32 +455,11 @@ async fn all_chapters_settled(db: &DatabaseConnection, novel_id: &str) -> AppRes
     Ok(unsettled == 0)
 }
 
-/// 把 novel 下未处于 cancelled/failed 的 premium job 标记为 done
-#[cfg_attr(not(test), allow(dead_code))]
-async fn mark_job_done(db: &DatabaseConnection, novel_id: &str) -> AppResult<()> {
-    use common::entities::translation_jobs as J;
-    use sea_orm::sea_query::Expr;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-    let now = chrono::Utc::now().timestamp();
-    J::Entity::update_many()
-        .col_expr(J::Column::Status, Expr::value(premium_job_status::DONE))
-        .col_expr(J::Column::UpdatedAt, Expr::value(now))
-        .filter(J::Column::NovelId.eq(novel_id))
-        .filter(J::Column::JobKind.eq("premium"))
-        .filter(J::Column::Status.is_not_in([
-            premium_job_status::CANCELLED,
-            premium_job_status::FAILED,
-        ]))
-        .exec(db)
-        .await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod resume_helpers_tests {
     use crate::test_support::setup_test_db;
     use super::{
-        all_chapters_settled, ensure_story_chapter_sections, mark_job_done, reset_failed_sections,
+        all_chapters_settled, ensure_story_chapter_sections, reset_failed_sections,
         sync_novel_job_progress,
     };
     use common::constants::{chapter_kind, chapter_section_status, chapter_status, premium_job_status};
@@ -639,44 +618,6 @@ mod resume_helpers_tests {
             .await
             .unwrap();
         assert!(all_chapters_settled(&db, &novel_id).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn mark_job_done_sets_status() {
-        let db = setup_test_db().await;
-        let novel_id = uid("n");
-        let now = chrono::Utc::now().timestamp();
-        insert_novel(&db, &novel_id).await;
-
-        // 插一条 premium job（状态=translating）
-        let job_id = uid("j");
-        translation_jobs::ActiveModel {
-            id: Set(job_id.clone()),
-            user_id: Set("u".into()),
-            novel_id: Set(novel_id.clone()),
-            status: Set(premium_job_status::TRANSLATING.into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            job_kind: Set("premium".into()),
-            checkpoint_json: Set("[]".into()),
-            pipeline_name: Set("bootstrap_qa".into()),
-            mode: Set("translate".into()),
-            progress_total: Set(0),
-            progress_done: Set(0),
-            progress_unit: Set("block".into()),
-        }
-        .insert(&db)
-        .await
-        .unwrap();
-
-        mark_job_done(&db, &novel_id).await.unwrap();
-
-        let job = translation_jobs::Entity::find_by_id(job_id)
-            .one(&db)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(job.status, premium_job_status::DONE);
     }
 
     #[tokio::test]
@@ -1351,9 +1292,17 @@ mod resume_helpers_tests {
         assert_eq!(status_of(job_cancelled.clone()).await, premium_job_status::CANCELLED);
         assert_eq!(status_of(job_failed.clone()).await, premium_job_status::FAILED);
 
-        // Case 4: mark_job_done also preserves CANCELLED / FAILED
-        mark_job_done(&db, &novel_id).await.unwrap();
-        assert_eq!(status_of(job_cancelled).await, premium_job_status::CANCELLED);
+        // Case 4: contract::mark_job_done 按点标记单个 job，也不得覆盖 CANCELLED / FAILED
+        crate::contract::mark_job_done(&db, &novel_id, &job_cancelled)
+            .await
+            .unwrap();
+        crate::contract::mark_job_done(&db, &novel_id, &job_failed)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_of(job_cancelled).await,
+            premium_job_status::CANCELLED
+        );
         assert_eq!(status_of(job_failed).await, premium_job_status::FAILED);
     }
 
