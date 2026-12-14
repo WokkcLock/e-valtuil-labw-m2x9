@@ -75,6 +75,11 @@ impl JobMode {
         }
     }
 
+    /// 任务行上登记的模式；老任务行或写坏的值一律按普通翻译。
+    pub fn from_stored(mode: &str) -> JobMode {
+        JobMode::parse(mode).unwrap_or(JobMode::Translate)
+    }
+
     /// 已有同流水线的活跃任务 `active` 时，本次请求能否直接复用它而不新建任务。
     ///
     /// 正在整本重译的任务也算在翻译；其余模式必须完全一致——清空译文和只做分析都不能搭别的任务的便车。

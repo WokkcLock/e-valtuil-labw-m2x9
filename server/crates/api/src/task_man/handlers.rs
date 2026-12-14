@@ -102,7 +102,7 @@ pub async fn start(
     {
         // 同一流水线已有活跃 job：模式兼容就复用，否则它正在做另一件事，不能搭便车
         Some(j) => {
-            let active_mode = job_mode_of(j);
+            let active_mode = JobMode::from_stored(&j.mode);
             if !mode.is_satisfied_by(active_mode) {
                 return Err(AppError::BadRequest(format!(
                     "novel_busy: pipeline '{}' is already running on this novel in '{}' mode",
@@ -164,11 +164,6 @@ fn job_runs_pipeline<'a>(job: &'a J::Model, active_pipeline: &'a str) -> &'a str
     } else {
         name
     }
-}
-
-/// 任务登记的运行模式；老任务行或写坏的值一律按普通翻译展示。
-fn job_mode_of(job: &J::Model) -> JobMode {
-    JobMode::parse(&job.mode).unwrap_or(JobMode::Translate)
 }
 
 /// 任务行上流水线自己上报的进度（还没上报时为 0 / 0）。
@@ -257,7 +252,7 @@ pub async fn detail(
 
     let progress = job_progress(&state.db, &job).await?;
     let pipeline_name = job_runs_pipeline(&job, state.config.active_pipeline.trim()).to_owned();
-    let mode = job_mode_of(&job).as_str().to_owned();
+    let mode = JobMode::from_stored(&job.mode).as_str().to_owned();
     Ok(ApiResponse::success_with(TaskDetail {
         job_id: job.id,
         status: job.status,
@@ -313,7 +308,7 @@ pub async fn task_page_list(
             novel_title: titles.get(&job.novel_id).cloned(),
             status: job.status.clone(),
             pipeline_name: job_runs_pipeline(job, active_pipeline).to_owned(),
-            mode: job_mode_of(job).as_str().to_owned(),
+            mode: JobMode::from_stored(&job.mode).as_str().to_owned(),
             created_at: job.created_at,
             updated_at: job.updated_at,
             progress: reported_progress(job),

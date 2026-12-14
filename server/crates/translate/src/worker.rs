@@ -223,11 +223,6 @@ async fn run_job_inner(
     .await;
 }
 
-/// 任务登记的运行模式；老任务行或写坏的值一律按普通翻译处理。
-fn job_mode(job: &J::Model) -> JobMode {
-    JobMode::parse(&job.mode).unwrap_or(JobMode::Translate)
-}
-
 /// 把模式翻译成流水线选项：`analyze` 即「跑完预分析就返回」。
 fn run_options_for(mode: JobMode) -> PipelineRunOptions {
     PipelineRunOptions {
@@ -266,7 +261,7 @@ async fn run_claimed_job(
     cancel_registry: CancelRegistry,
 ) {
     let job_id = job.id.clone();
-    let mode = job_mode(&job);
+    let mode = JobMode::from_stored(&job.mode);
 
     // 整本重译：开跑前先清掉旧译文。领取时已经被取消的任务什么都不动。
     let cleared = if mode == JobMode::Retranslate && !cancel.is_cancelled() {
