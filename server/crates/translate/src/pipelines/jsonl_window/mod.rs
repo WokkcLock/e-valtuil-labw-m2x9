@@ -141,19 +141,18 @@ pub(crate) async fn execute(ctx: &PipelineRunContext, completer: &dyn Completer)
         .unwrap_or_else(|| ctx.config.translation_target_language.clone());
     let db = &ctx.db;
 
-    // 1. 投影：待译章节 + 已有的私有状态
+    // 1. 投影：待译章节 + 已有的私有状态。取消检查放在所有写入之前：已经取消的运行不落任何东西
     let pending = load_pending_story_chapters(db, &ctx.novel_id).await?;
-    prune_stale_chapter_states(db, &ctx.novel_id, &chapter_ids(&pending)).await?;
-    let selected = select_chapters(pending, ctx.options.target_chapters.as_deref());
-    let mut runs = project_runs(db, &ctx.novel_id, &selected).await?;
-    finalize_empty_chapters(db, &ctx.novel_id, &mut runs).await?;
-    report_progress(db, &ctx.job_id, &runs).await?;
     if ctx.cancel.is_cancelled() {
         tracing::info!("jsonl_window: cancelled before any request");
         return Ok(());
     }
+    prune_stale_chapter_states(db, &ctx.novel_id, &chapter_ids(&pending)).await?;
+    let selected = select_chapters(pending, ctx.options.target_chapters.as_deref());
+    let mut runs = project_runs(db, &ctx.novel_id, &selected).await?;
+    report_progress(db, &ctx.job_id, &runs).await?;
 
-    // 2. 术语
+    // 2. 术语。只跑预分析的任务到这里为止，不改任何章节
     set_job_status(db, &ctx.job_id, premium_job_status::BOOTSRAP).await?;
     let glossary = build_glossary(ctx, completer, &params, &target_language, &runs).await?;
     if ctx.options.bootstrap_only {
@@ -167,6 +166,7 @@ pub(crate) async fn execute(ctx: &PipelineRunContext, completer: &dyn Completer)
 
     // 3. 翻译（任务推进到翻译阶段；术语阶段的进度以轮计，这里换回块）
     set_job_status(db, &ctx.job_id, premium_job_status::TRANSLATING).await?;
+    finalize_empty_chapters(db, &ctx.novel_id, &mut runs).await?;
     report_progress(db, &ctx.job_id, &runs).await?;
     let runs = Arc::new(runs);
     let queue = plan_chunks(Arc::clone(&runs), &params).await?;
@@ -1169,6 +1169,22 @@ mod tests {
                 &doc(vec![paragraph(0, "あ")], BTreeMap::new()),
             )
             .await;
+        // 没有可译条目的章节平时会被直接标成已译；已取消的运行连它也不该动
+        let empty_chapter_id = uid("ch");
+        harness
+            .story(
+                &empty_chapter_id,
+                1,
+                chapter_status::NO_TRANSLATE,
+                &doc(
+                    vec![DocBlock::SceneBreak {
+                        idx: 0,
+                        style: SceneBreakStyle::Blank,
+                    }],
+                    BTreeMap::new(),
+                ),
+            )
+            .await;
         let token = CancellationToken::new();
         token.cancel();
         let completer = echo_completer();
@@ -1188,6 +1204,52 @@ mod tests {
         assert_eq!(
             harness.chapter_row(&chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE
+        );
+        assert_eq!(
+            harness
+                .chapter_row(&empty_chapter_id)
+                .await
+                .translation_status,
+            chapter_status::NO_TRANSLATE,
+            "空章节也不在取消的运行里被收尾"
+        );
+    }
+
+    #[tokio::test]
+    async fn analyze_only_run_leaves_empty_chapters_untouched() {
+        // 空章节的收尾发生在翻译阶段；只跑预分析的任务不该改任何章节状态
+        let harness = Harness::new().await;
+        let chapter_id = uid("ch");
+        harness
+            .story(
+                &chapter_id,
+                0,
+                chapter_status::NO_TRANSLATE,
+                &doc(
+                    vec![DocBlock::SceneBreak {
+                        idx: 0,
+                        style: SceneBreakStyle::Blank,
+                    }],
+                    BTreeMap::new(),
+                ),
+            )
+            .await;
+        let mut analyze = options(params_json(
+            serde_json::json!({ "glossary_extract": false }),
+        ));
+        analyze.bootstrap_only = true;
+
+        execute(
+            &harness.ctx(CancellationToken::new(), analyze),
+            &echo_completer(),
+        )
+        .await
+        .expect("analyze only run");
+
+        assert_eq!(
+            harness.chapter_row(&chapter_id).await.translation_status,
+            chapter_status::NO_TRANSLATE,
+            "只跑预分析不收尾空章节"
         );
     }
 
