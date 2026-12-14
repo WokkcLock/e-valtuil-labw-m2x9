@@ -13,7 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::llm_client::LlmClient;
-use crate::pipeline::{JobMode, PipelineRunContext, PipelineRunOptions, TranslationPipeline};
+use crate::pipeline::{
+    JobMode, PipelineRunContext, PipelineRunOptions, TranslationPipeline, pipeline_name_for_job,
+};
 use common::config::Config;
 use common::constants::premium_job_status;
 use common::entities::translation_jobs as J;
@@ -111,36 +113,35 @@ pub async fn run_job(
 
 /// 按任务登记的名称找出执行器。
 ///
-/// 名称非空但未注册时告警并回退；名称为空、或回退之后仍拿不到执行器时，用配置的
-/// `active_pipeline` 兜底。两者都不可用返回 `None`——这种任务只能标为失败。
+/// 名称由 [`pipeline_name_for_job`] 统一给出：登记名已注册就用它，否则回退配置的
+/// `active_pipeline`，再不行退默认流水线名。注册表里查得到才执行，查不到返回 `None`——
+/// 这种任务只能标为失败。
 pub fn resolve_job_pipeline(
     registry: &crate::pipeline::PipelineRegistry,
     job_pipeline_name: &str,
     active_pipeline: &str,
 ) -> Option<Arc<dyn TranslationPipeline>> {
-    let requested = job_pipeline_name.trim();
-    if !requested.is_empty() {
-        if let Some(pipeline) = registry.get_if_registered(requested) {
-            return Some(pipeline);
-        }
+    let stored = job_pipeline_name.trim();
+    if !stored.is_empty() && registry.get_if_registered(stored).is_none() {
+        // 登记名已经下线：记一条，方便从日志里看出这条任务换了流水线执行
         tracing::warn!(
-            pipeline = requested,
+            pipeline = stored,
             available = ?registry.names(),
             "unknown pipeline on job, falling back to the active pipeline"
         );
     }
-    let active = active_pipeline.trim();
-    if !active.is_empty() {
-        if let Some(pipeline) = registry.get_if_registered(active) {
-            return Some(pipeline);
-        }
+    let name = pipeline_name_for_job(job_pipeline_name, active_pipeline);
+    let pipeline = registry.get_if_registered(&name);
+    if pipeline.is_none() {
         tracing::warn!(
-            pipeline = active,
+            job_pipeline = stored,
+            active_pipeline = active_pipeline.trim(),
+            resolved = %name,
             available = ?registry.names(),
-            "active pipeline is not registered"
+            "resolved pipeline is not registered, job cannot run"
         );
     }
-    None
+    pipeline
 }
 
 async fn run_job_inner(
@@ -1159,6 +1160,14 @@ mod run_job_tests {
         assert_eq!(picked("   ", " jsonl_window "), Some("jsonl_window"));
         assert_eq!(picked("retired", "bootstrap_qa"), Some("bootstrap_qa"));
         assert_eq!(picked("retired", "also-retired"), None);
-        assert_eq!(picked("retired", ""), None);
+        assert_eq!(
+            picked("retired", ""),
+            Some("bootstrap_qa"),
+            "两者都不可用：注册表里有默认流水线时用它兜底"
+        );
+        assert!(
+            resolve_job_pipeline(&empty, "retired", "").is_none(),
+            "注册表没有默认流水线时，不可用的名称仍然没有执行器"
+        );
     }
 }

@@ -18,7 +18,7 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
-use translate::pipeline::JobMode;
+use translate::pipeline::{JobMode, pipeline_name_for_job};
 
 use super::models::{
     ListQuery, StartBody, StartResponse, TaskDetail, TaskListItem, TaskListResponse, TaskProgress,
@@ -98,7 +98,7 @@ pub async fn start(
     // (job_id, 任务当前状态, 任务实际的模式, 是否复用)
     let (job_id, status, job_mode, reused) = match active_jobs
         .iter()
-        .find(|j| job_runs_pipeline(j, active_pipeline) == pipeline_name)
+        .find(|j| pipeline_name_for_job(&j.pipeline_name, active_pipeline) == pipeline_name)
     {
         // 同一流水线已有活跃 job：模式兼容就复用，否则它正在做另一件事，不能搭便车
         Some(j) => {
@@ -116,7 +116,7 @@ pub async fn start(
         None if !active_jobs.is_empty() => {
             return Err(AppError::BadRequest(format!(
                 "novel_busy: pipeline '{}' is already running on this novel",
-                job_runs_pipeline(&active_jobs[0], active_pipeline)
+                pipeline_name_for_job(&active_jobs[0].pipeline_name, active_pipeline)
             )));
         }
         None => {
@@ -154,16 +154,6 @@ pub async fn start(
         mode: job_mode.as_str().to_owned(),
         reused,
     }))
-}
-
-/// 任务实际会执行的流水线名称：登记为空的历史任务按配置的 `active_pipeline` 计。
-fn job_runs_pipeline<'a>(job: &'a J::Model, active_pipeline: &'a str) -> &'a str {
-    let name = translate::pipeline::effective_pipeline_name(&job.pipeline_name, active_pipeline);
-    if name.is_empty() {
-        "bootstrap_qa"
-    } else {
-        name
-    }
 }
 
 /// 任务行上流水线自己上报的进度（还没上报时为 0 / 0）。
@@ -251,7 +241,8 @@ pub async fn detail(
     }
 
     let progress = job_progress(&state.db, &job).await?;
-    let pipeline_name = job_runs_pipeline(&job, state.config.active_pipeline.trim()).to_owned();
+    let pipeline_name =
+        pipeline_name_for_job(&job.pipeline_name, state.config.active_pipeline.trim());
     let mode = JobMode::from_stored(&job.mode).as_str().to_owned();
     Ok(ApiResponse::success_with(TaskDetail {
         job_id: job.id,
@@ -307,7 +298,7 @@ pub async fn task_page_list(
             novel_id: job.novel_id.clone(),
             novel_title: titles.get(&job.novel_id).cloned(),
             status: job.status.clone(),
-            pipeline_name: job_runs_pipeline(job, active_pipeline).to_owned(),
+            pipeline_name: pipeline_name_for_job(&job.pipeline_name, active_pipeline),
             mode: JobMode::from_stored(&job.mode).as_str().to_owned(),
             created_at: job.created_at,
             updated_at: job.updated_at,

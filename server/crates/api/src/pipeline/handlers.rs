@@ -13,10 +13,10 @@ use crate::state::AppState;
 use common::constants::{glossary_origin, glossary_scope_type, glossary_status};
 use common::entities::{glossary_entries, novels};
 use common::error::{ApiResponse, AppError, AppResult};
-use translate::pipeline::default_registry;
+use translate::pipeline::{default_registry, pipeline_name_for_job};
 
-/// 请求里的流水线名称：显式给出的（去除首尾空白后）必须已注册；不传或留空时沿用配置的
-/// `active_pipeline`，连它也是空白时退回 `bootstrap_qa`。
+/// 请求里的流水线名称：显式给出的（去除首尾空白后）必须已注册；不传或留空时按
+/// [`pipeline_name_for_job`] 的统一规则取配置的 `active_pipeline`（空白时退回默认流水线）。
 pub(crate) fn resolve_pipeline_name(
     requested: Option<&str>,
     active_pipeline: &str,
@@ -28,10 +28,7 @@ pub(crate) fn resolve_pipeline_name(
             }
             Ok(name.to_owned())
         }
-        _ => Ok(match active_pipeline.trim() {
-            "" => "bootstrap_qa".to_owned(),
-            name => name.to_owned(),
-        }),
+        _ => Ok(pipeline_name_for_job("", active_pipeline)),
     }
 }
 
