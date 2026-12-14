@@ -1,11 +1,14 @@
 <template>
   <ModalDialog :open="open" title="任务" width="880px" @close="emit('close')">
     <div class="tasks-bar">
-      <span class="hint">{{ activeCount }} 个进行中 · 共 {{ total }} 个任务</span>
+      <!-- 自动刷新失败时手里还有上一次的列表：留着它，只在顶栏说明一下 -->
+      <span class="hint">
+        {{ activeCount }} 个进行中 · 共 {{ total }} 个任务<template v-if="error && items.length"> · 刷新失败，下面是上一次的结果</template>
+      </span>
       <button class="btn-ghost sm" :disabled="loading" @click="load">刷新</button>
     </div>
 
-    <p v-if="error" class="empty">任务列表加载失败，请稍后重试。</p>
+    <p v-if="error && !items.length" class="empty">任务列表加载失败，请稍后重试。</p>
     <p v-else-if="loading && !items.length" class="empty">加载中…</p>
     <p v-else-if="!items.length" class="empty">还没有任务。在书卡上点「训练」或「开始翻译」。</p>
     <ul v-else class="jobs">
