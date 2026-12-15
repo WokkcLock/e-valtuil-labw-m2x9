@@ -140,8 +140,9 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         ("/api/v1/folders", &["get", "post"]),
         ("/api/v1/folders/{folder_id}", &["delete"]),
         ("/api/v1/novels/{novel_id}/toc", &["get"]),
-        ("/api/v1/novels/{novel_id}/glossary", &["get"]),
         ("/api/v1/pipelines", &["get"]),
+        ("/api/v1/novels/{novel_id}/pipelines/{pipeline_name}/glossary", &["get", "put"]),
+        ("/api/v1/novels/{novel_id}/pipelines/{pipeline_name}/glossary/{term_id}", &["delete"]),
         ("/api/v1/llm/api-types", &["get"]),
         ("/api/v1/llm/providers", &["get", "post"]),
         ("/api/v1/llm/providers/{id}", &["put", "delete"]),
@@ -184,20 +185,25 @@ fn openapi_contract_contains_all_frontend_endpoints() {
                 "cover_path",
                 "folder_id",
                 "chapter_total",
-                "chapter_translated",
-                "chapter_pending",
+                "translations",
             ],
         ),
+        ("NovelDetail", &["id", "title", "chapter_total", "translations"]),
+        ("PipelineChapterSummary", &["pipeline_name", "chapter_total", "chapter_translated", "chapter_pending"]),
         ("PipelineListResponse", &["active", "items"]),
         (
             "PipelineItem",
-            &["name", "description", "supports_analysis"],
+            &["name", "description", "actions", "capabilities", "slots", "configured"],
         ),
+        ("PipelineAction", &["key", "label", "description"]),
+        ("PipelineCapabilities", &["glossary", "glossary_editable"]),
         (
             "GlossaryResponse",
-            &["novel_id", "pipeline", "terms", "user_terms"],
+            &["novel_id", "pipeline", "terms", "editable"],
         ),
-        ("GlossaryTerm", &["source", "target", "note", "origin"]),
+        ("GlossaryTerm", &["id", "source", "target", "note", "origin"]),
+        ("GlossaryTermInput", &["source", "target"]),
+        ("TocResponse", &["pipeline", "items", "total"]),
         (
             "TocItem",
             &["id", "chapter_idx", "title", "translation_status"],
@@ -232,6 +238,7 @@ fn openapi_contract_contains_all_frontend_endpoints() {
                 "novel_id",
                 "pipeline_name",
                 "mode",
+                "stage",
                 "progress",
             ],
         ),
@@ -243,6 +250,7 @@ fn openapi_contract_contains_all_frontend_endpoints() {
                 "status",
                 "pipeline_name",
                 "mode",
+                "stage",
                 "progress",
             ],
         ),
@@ -533,9 +541,9 @@ fn build_multipart_upload(filename: &str, data: &[u8]) -> (String, Vec<u8>) {
 #[tokio::test]
 async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete() {
     use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE};
-    use common::constants::{chapter_kind, chapter_section_status, chapter_status};
+    use common::constants::{chapter_kind, chapter_section_status};
     use common::doc_ir::ChapterDocument;
-    use common::entities::{chapter_sections, chapters, novels, translation_jobs};
+    use common::entities::{chapter_sections, chapter_translations, chapters, novels, translation_jobs};
     use common::pipeline_state::PipelineStateStore;
     use sea_orm::{
         ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
@@ -632,16 +640,20 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
     assert_eq!(ch_rows.len(), 3, "expected kuchie + ch1 + colophon");
 
     assert_eq!(ch_rows[0].chapter_kind, chapter_kind::ILLUSTRATION);
-    assert_eq!(ch_rows[0].translation_status, chapter_status::SKIPPED);
     assert_eq!(ch_rows[1].chapter_kind, chapter_kind::STORY);
-    assert_eq!(ch_rows[1].translation_status, chapter_status::NO_TRANSLATE);
     assert_eq!(ch_rows[2].chapter_kind, chapter_kind::META);
-    assert_eq!(ch_rows[2].translation_status, chapter_status::SKIPPED);
+    // 上传只解析入库：任何流水线都还没有译文行
+    let translation_rows = chapter_translations::Entity::find()
+        .filter(chapter_translations::Column::ChapterId.is_in(
+            ch_rows.iter().map(|ch| ch.id.clone()),
+        ))
+        .all(harness.db())
+        .await
+        .expect("query chapter translations");
+    assert!(translation_rows.is_empty(), "{translation_rows:?}");
 
     for ch in &ch_rows {
         assert!(!ch.source_doc_json.trim().is_empty());
-        assert_eq!(ch.translated_title, None);
-        assert_eq!(ch.translation_doc_json, "");
         let doc: ChapterDocument =
             serde_json::from_str(&ch.source_doc_json).expect("valid source_doc_json");
         doc.validate_invariants().expect("doc invariants valid");

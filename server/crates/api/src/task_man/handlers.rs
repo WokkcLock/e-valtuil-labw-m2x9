@@ -83,17 +83,25 @@ pub async fn start(
             .map_err(|e| AppError::BadRequest(format!("pipeline_not_configured: {e}")))?;
     }
 
-    // 模式：不传按普通翻译；只做预分析的，所选流水线得有预分析阶段
+    // 模式：不传按普通翻译；translate / retranslate 之外的都是流水线自声明的动作，
+    // 动作 key 必须在所选流水线的 actions() 里
     let mode = match body.mode.as_deref().map(str::trim) {
         None | Some("") => JobMode::Translate,
-        Some(raw) => JobMode::parse(raw)
-            .ok_or_else(|| AppError::BadRequest(format!("unknown_mode: {raw}")))?,
+        Some(raw) => {
+            let mode = JobMode::parse(raw)
+                .ok_or_else(|| AppError::BadRequest(format!("unknown_mode: {raw}")))?;
+            if let JobMode::Action(key) = &mode {
+                let known = translate::pipeline::default_registry()
+                    .actions(&pipeline_name)
+                    .iter()
+                    .any(|action| action.key == key);
+                if !known {
+                    return Err(AppError::BadRequest(format!("unknown_mode: {raw}")));
+                }
+            }
+            mode
+        }
     };
-    if mode == JobMode::Analyze && !translate::pipeline::supports_analysis(&pipeline_name) {
-        return Err(AppError::BadRequest(format!(
-            "pipeline_has_no_analysis: {pipeline_name}"
-        )));
-    }
 
     // 去重：查同 novel 的活跃 premium job（最新的在前）
     let active_jobs = J::Entity::find()
@@ -102,8 +110,6 @@ pub async fn start(
         .filter(J::Column::Status.is_in(vec![
             premium_job_status::QUEUED,
             premium_job_status::RUNNING,
-            premium_job_status::BOOTSRAP,
-            premium_job_status::TRANSLATING,
         ]))
         .order_by_desc(J::Column::CreatedAt)
         .order_by_desc(J::Column::Id)
@@ -118,7 +124,7 @@ pub async fn start(
         // 同一流水线已有活跃 job：模式兼容就复用，否则它正在做另一件事，不能搭便车
         Some(j) => {
             let active_mode = JobMode::from_stored(&j.mode);
-            if !mode.is_satisfied_by(active_mode) {
+            if !mode.is_satisfied_by(active_mode.clone()) {
                 return Err(AppError::BadRequest(format!(
                     "novel_busy: pipeline '{}' is already running on this novel in '{}' mode",
                     pipeline_name,
@@ -147,6 +153,7 @@ pub async fn start(
                 updated_at: Set(now),
                 job_kind: Set("premium".into()),
                 checkpoint_json: Set(String::new()),
+                stage: Set(String::new()),
                 pipeline_name: Set(pipeline_name.clone()),
                 mode: Set(mode.as_str().to_owned()),
                 progress_total: Set(0),
@@ -264,6 +271,7 @@ pub async fn detail(
         novel_id: job.novel_id,
         pipeline_name,
         mode,
+        stage: job.stage,
         created_at: job.created_at,
         updated_at: job.updated_at,
         progress,
@@ -313,6 +321,7 @@ pub async fn task_page_list(
             status: job.status.clone(),
             pipeline_name: pipeline_name_for_job(&job.pipeline_name),
             mode: JobMode::from_stored(&job.mode).as_str().to_owned(),
+            stage: job.stage.clone(),
             created_at: job.created_at,
             updated_at: job.updated_at,
             progress: reported_progress(job),

@@ -98,10 +98,8 @@ pub struct NovelListItem {
     pub created_at: i64,
     /// 正文（story）章节总数
     pub chapter_total: i64,
-    /// 已有译文的正文章节数（translated / qa_failed）
-    pub chapter_translated: i64,
-    /// 仍待翻译的正文章节数（不含跳过的）
-    pub chapter_pending: i64,
+    /// 每条流水线的翻译概况（按 pipeline_name 升序）；还没有任何译文时为空列表
+    pub translations: Vec<PipelineChapterSummary>,
 }
 
 impl From<Novel> for NovelListItem {
@@ -116,30 +114,34 @@ impl From<Novel> for NovelListItem {
             folder_id: n.folder_id,
             created_at: n.created_at,
             chapter_total: 0,
-            chapter_translated: 0,
-            chapter_pending: 0,
+            translations: Vec::new(),
         }
     }
 }
 
-/// 一本书正文章节的翻译概况。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ChapterSummary {
-    pub total: i64,
-    pub translated: i64,
-    pub pending: i64,
+/// 一条流水线在一本书上的翻译概况。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PipelineChapterSummary {
+    /// 流水线名
+    pub pipeline_name: String,
+    /// 正文（story）章节总数
+    pub chapter_total: i64,
+    /// 该流水线已有译文的正文章节数（translated / qa_failed）
+    pub chapter_translated: i64,
+    /// 该流水线仍待翻译的正文章节数
+    pub chapter_pending: i64,
 }
 
-impl NovelListItem {
-    /// 填上章节统计。没有章节记录的书各项为 0。
-    pub fn with_summary(mut self, summary: ChapterSummary) -> Self {
-        self.chapter_total = summary.total;
-        self.chapter_translated = summary.translated;
-        self.chapter_pending = summary.pending;
-        self
+impl From<translate::contract::PipelineChapterSummary> for PipelineChapterSummary {
+    fn from(s: translate::contract::PipelineChapterSummary) -> Self {
+        Self {
+            pipeline_name: s.pipeline_name,
+            chapter_total: s.chapter_total,
+            chapter_translated: s.chapter_translated,
+            chapter_pending: s.chapter_pending,
+        }
     }
 }
-
 #[derive(Debug, Serialize, ToSchema)]
 pub struct NovelListResponse {
     /// 小说列表
@@ -170,6 +172,10 @@ pub struct NovelDetail {
     pub created_at: i64,
     /// 更新时间（Unix 秒）
     pub updated_at: i64,
+    /// 正文（story）章节总数
+    pub chapter_total: i64,
+    /// 每条流水线的翻译概况（按 pipeline_name 升序）；还没有任何译文时为空列表
+    pub translations: Vec<PipelineChapterSummary>,
 }
 
 impl From<Novel> for NovelDetail {
@@ -185,6 +191,8 @@ impl From<Novel> for NovelDetail {
             folder_id: n.folder_id,
             created_at: n.created_at,
             updated_at: n.updated_at,
+            chapter_total: 0,
+            translations: Vec::new(),
         }
     }
 }

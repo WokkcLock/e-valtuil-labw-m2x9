@@ -1,21 +1,22 @@
-//! 流水线相关接口：列出可用的翻译流水线，查看某本书预分析（“训练”）得到的术语。
+//! 流水线相关接口：列出可用的翻译流水线及其自声明的动作与能力，按 (书, 流水线) 读写术语表。
 //!
-//! 接口层只通过 [`translate::pipeline`] 的公开入口与流水线打交道：注册表说明有哪些流水线、
-//! 能不能单独跑预分析；术语由流水线自己的 `analysis_terms` 交出。接口层不读任何流水线的私有状态。
+//! 接口层只通过 `translate::pipeline` 的公开入口与流水线打交道：注册表说明有哪些流水线、各自声明了哪些动作、
+//! 是否带术语表编辑器；术语的存取全部交给流水线自己的 `GlossaryEditor`。接口层不读任何流水线的私有状态。
 
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, State};
 use axum::response::Response;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use axum::Json;
 
 use super::models::*;
 use crate::auth::middleware::AuthUser;
 use crate::state::AppState;
-use common::entities::novels;
 use common::error::{ApiResponse, AppError, AppResult};
-use translate::pipeline::{default_registry, pipeline_name_for_job};
+use std::sync::Arc;
+
+use translate::pipeline::{default_registry, pipeline_name_for_job, TranslationPipeline};
 
 /// 请求里的流水线名称：显式给出的（去除首尾空白后）必须已注册；不传或留空时退默认流水线
-/// （[`DEFAULT_PIPELINE_NAME`]，服务没有「当前流水线」配置，每个任务显式登记自己的流水线）。
+/// （`DEFAULT_PIPELINE_NAME`，服务没有「当前流水线」配置，每个任务显式登记自己的流水线）。
 pub(crate) fn resolve_pipeline_name(requested: Option<&str>) -> AppResult<String> {
     match requested.map(str::trim) {
         Some(name) if !name.is_empty() => {
@@ -28,12 +29,24 @@ pub(crate) fn resolve_pipeline_name(requested: Option<&str>) -> AppResult<String
     }
 }
 
+/// 阅读接口的 `pipeline` 参数：显式给出的必须是已注册流水线；不传时用这本书的主流水线。
+pub(crate) async fn resolve_reading_pipeline(
+    requested: Option<&str>,
+    novel_id: &str,
+    db: &sea_orm::DatabaseConnection,
+) -> AppResult<String> {
+    match requested.map(str::trim) {
+        Some(name) if !name.is_empty() => resolve_pipeline_name(Some(name)).map(|_| name.to_owned()),
+        _ => translate::contract::primary_pipeline(db, novel_id).await,
+    }
+}
+
 /// GET /pipelines：已注册的流水线；`active` 是前端下拉的默认选中项（固定为默认流水线）。
 #[utoipa::path(
     get,
     summary = "已注册的翻译流水线",
     path = "/api/v1/pipelines",
-    responses((status = 200, description = "流水线列表与服务的默认流水线", body = PipelineListResponse)),
+    responses((status = 200, description = "流水线列表（含各自声明的动作与能力）与服务的默认流水线", body = PipelineListResponse)),
     tag = "流水线",
     security(("session" = [])),
 )]
@@ -54,10 +67,23 @@ pub async fn list_pipelines(
             .resolve(&state.db, &user_id, pipeline.as_ref())
             .await
             .is_ok();
+        let editor = registry.glossary_editor(name);
         items.push(PipelineItem {
             name: name.to_owned(),
             description: description.to_owned(),
-            supports_analysis: pipeline.supports_analysis(),
+            actions: registry
+                .actions(name)
+                .into_iter()
+                .map(|action| PipelineAction {
+                    key: action.key.to_owned(),
+                    label: action.label.to_owned(),
+                    description: action.description.to_owned(),
+                })
+                .collect(),
+            capabilities: PipelineCapabilities {
+                glossary: editor.is_some(),
+                glossary_editable: editor.is_some_and(|editor| editor.editable()),
+            },
             slots: pipeline
                 .llm_slots()
                 .into_iter()
@@ -77,73 +103,146 @@ pub async fn list_pipelines(
     }))
 }
 
-/// GET /novels/{novel_id}/glossary：某本书的术语表。
-///
-/// `terms` 是指定流水线预分析得到的术语（由流水线自己交出）；`user_terms` 是用户手工维护的术语，
-/// 与流水线无关，所有流水线翻译时都会遵守。
-#[utoipa::path(
-    get,
-    summary = "术语表（预分析结果 + 用户术语）",
-    path = "/api/v1/novels/{novel_id}/glossary",
-    params(("novel_id" = String, Path, description = "小说 ID"), GlossaryQuery),
-    responses((status = 200, description = "该小说在指定流水线下预分析得到的术语，以及用户手工维护的术语", body = GlossaryResponse)),
-    tag = "流水线",
-    security(("session" = [])),
-)]
-pub async fn glossary(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-    AxumPath(novel_id): AxumPath<String>,
-    Query(query): Query<GlossaryQuery>,
-) -> AppResult<Response> {
-    // 归属校验：别人的书和不存在的书同样回 404，不区分
-    novels::Entity::find()
-        .filter(novels::Column::Id.eq(&novel_id))
-        .filter(novels::Column::UserId.eq(&auth_user.user.id))
+/// 归属校验：别人的书和不存在的书同样回 404，不区分。
+async fn ensure_novel_owned(state: &AppState, user_id: &str, novel_id: &str) -> AppResult<()> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    common::entities::novels::Entity::find()
+        .filter(common::entities::novels::Column::Id.eq(novel_id))
+        .filter(common::entities::novels::Column::UserId.eq(user_id))
         .one(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("novel_not_found".into()))?;
+    Ok(())
+}
 
-    let pipeline = resolve_pipeline_name(query.pipeline.as_deref())?;
-    // 名称已经校验过；按“没有术语”处理而不是让请求失败
-    let terms = match default_registry().get_if_registered(&pipeline) {
-        Some(executor) => executor
-            .analysis_terms(&state.db, &novel_id)
-            .await?
-            .into_iter()
-            .map(|term| GlossaryTerm {
-                source: term.source,
-                target: term.target,
-                note: term.note,
-                origin: "pipeline".to_owned(),
-                term_type: None,
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-
-    // 用户术语的范围规则统一在 load_user_glossary_rows：术语表接口与各流水线运行时共用，避免各处不一致
-    let user_rows = translate::contract::load_user_glossary_rows(&state.db, &novel_id).await?;
-    let user_terms = user_rows
+/// 取带术语表的流水线：未注册 → 404 `unknown_pipeline`；注册了但没有术语表 → 404 `glossary_not_supported`。
+fn glossary_pipeline(pipeline_name: &str) -> AppResult<Arc<dyn TranslationPipeline>> {
+    let pipeline = default_registry()
+        .get_if_registered(pipeline_name)
+        .ok_or_else(|| AppError::NotFound(format!("unknown_pipeline: {pipeline_name}")))?;
+    if pipeline.glossary().is_none() {
+        return Err(AppError::NotFound(format!(
+            "glossary_not_supported: {pipeline_name}"
+        )));
+    }
+    Ok(pipeline)
+}
+/// GET /novels/{novel_id}/pipelines/{pipeline_name}/glossary：某本书在某条流水线下的术语表。
+#[utoipa::path(
+    get,
+    summary = "术语表（用户术语 + 流水线产出）",
+    path = "/api/v1/novels/{novel_id}/pipelines/{pipeline_name}/glossary",
+    params(
+        ("novel_id" = String, Path, description = "小说 ID"),
+        ("pipeline_name" = String, Path, description = "流水线名"),
+    ),
+    responses(
+        (status = 200, description = "术语列表与是否可编辑", body = GlossaryResponse),
+        (status = 404, description = "novel_not_found / unknown_pipeline / glossary_not_supported", body = serde_json::Value),
+    ),
+    tag = "流水线",
+    security(("session" = [])),
+)]
+pub async fn get_glossary(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    AxumPath((novel_id, pipeline_name)): AxumPath<(String, String)>,
+) -> AppResult<Response> {
+    ensure_novel_owned(&state, &auth_user.user.id, &novel_id).await?;
+    let pipeline = glossary_pipeline(&pipeline_name)?;
+    let editor = pipeline.glossary().expect("pipeline has a glossary editor");
+    let terms = editor
+        .list(&state.db, &novel_id)
+        .await?
         .into_iter()
-        .map(|row| GlossaryTerm {
-            source: row.source_term.unwrap_or_default().trim().to_owned(),
-            target: row.target_term.unwrap_or_default().trim().to_owned(),
-            note: row
-                .prompt_hint
-                .or(row.description)
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-            origin: row.origin,
-            term_type: Some(row.term_type),
-        })
+        .map(GlossaryTerm::from)
         .collect();
-
     Ok(ApiResponse::success_with(GlossaryResponse {
         novel_id,
-        pipeline,
+        pipeline: pipeline_name,
         terms,
-        user_terms,
+        editable: editor.editable(),
     }))
+}
+
+/// PUT /novels/{novel_id}/pipelines/{pipeline_name}/glossary：新增或修改一条用户术语。
+#[utoipa::path(
+    put,
+    summary = "新增 / 修改用户术语",
+    path = "/api/v1/novels/{novel_id}/pipelines/{pipeline_name}/glossary",
+    params(
+        ("novel_id" = String, Path, description = "小说 ID"),
+        ("pipeline_name" = String, Path, description = "流水线名"),
+    ),
+    request_body = GlossaryTermInput,
+    responses(
+        (status = 200, description = "写入后的术语", body = GlossaryTerm),
+        (status = 400, description = "glossary_read_only / glossary_term_requires_source_and_target", body = serde_json::Value),
+        (status = 404, description = "novel_not_found / unknown_pipeline / glossary_not_supported", body = serde_json::Value),
+    ),
+    tag = "流水线",
+    security(("session" = [])),
+)]
+pub async fn put_glossary_term(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    AxumPath((novel_id, pipeline_name)): AxumPath<(String, String)>,
+    Json(input): Json<GlossaryTermInput>,
+) -> AppResult<Response> {
+    ensure_novel_owned(&state, &auth_user.user.id, &novel_id).await?;
+    let pipeline = glossary_pipeline(&pipeline_name)?;
+    let editor = pipeline.glossary().expect("pipeline has a glossary editor");
+    if !editor.editable() {
+        return Err(AppError::BadRequest(format!(
+            "glossary_read_only: {pipeline_name}"
+        )));
+    }
+    let term = editor
+        .upsert(
+            &state.db,
+            &novel_id,
+            translate::pipeline::GlossaryTermInput {
+                id: input.id,
+                source: input.source,
+                target: input.target,
+                note: input.note,
+            },
+        )
+        .await?;
+    Ok(ApiResponse::success_with(GlossaryTerm::from(term)))
+}
+
+/// DELETE /novels/{novel_id}/pipelines/{pipeline_name}/glossary/{term_id}：删除一条用户术语。
+#[utoipa::path(
+    delete,
+    summary = "删除用户术语",
+    path = "/api/v1/novels/{novel_id}/pipelines/{pipeline_name}/glossary/{term_id}",
+    params(
+        ("novel_id" = String, Path, description = "小说 ID"),
+        ("pipeline_name" = String, Path, description = "流水线名"),
+        ("term_id" = String, Path, description = "术语 id"),
+    ),
+    responses(
+        (status = 200, description = "已删除", body = serde_json::Value),
+        (status = 400, description = "glossary_read_only", body = serde_json::Value),
+        (status = 404, description = "novel_not_found / unknown_pipeline / glossary_not_supported / glossary_term_not_found", body = serde_json::Value),
+    ),
+    tag = "流水线",
+    security(("session" = [])),
+)]
+pub async fn delete_glossary_term(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    AxumPath((novel_id, pipeline_name, term_id)): AxumPath<(String, String, String)>,
+) -> AppResult<Response> {
+    ensure_novel_owned(&state, &auth_user.user.id, &novel_id).await?;
+    let pipeline = glossary_pipeline(&pipeline_name)?;
+    let editor = pipeline.glossary().expect("pipeline has a glossary editor");
+    if !editor.editable() {
+        return Err(AppError::BadRequest(format!(
+            "glossary_read_only: {pipeline_name}"
+        )));
+    }
+    editor.delete(&state.db, &novel_id, &term_id).await?;
+    Ok(ApiResponse::success())
 }

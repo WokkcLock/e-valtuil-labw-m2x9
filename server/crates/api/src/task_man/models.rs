@@ -45,14 +45,16 @@ pub struct TaskProgress {
 pub struct TaskDetail {
     /// 任务 ID
     pub job_id: String,
-    /// 任务状态：queued / running / bootstrap / translating / done / cancelled / failed
+    /// 任务状态：queued / running / done / cancelled / failed
     pub status: String,
     /// 小说 ID
     pub novel_id: String,
     /// 任务实际使用的流水线名称
     pub pipeline_name: String,
-    /// 运行模式：translate / analyze / retranslate
+    /// 运行模式：translate / retranslate / 流水线自声明的动作 key
     pub mode: String,
+    /// 流水线自己上报的当前阶段（如 bootstrap_qa 的 `bootstrap` / `translate` / `finalize`）；尚未开始时为空串
+    pub stage: String,
     /// 创建时间（Unix 秒）
     pub created_at: i64,
     /// 最近更新时间（Unix 秒）
@@ -74,8 +76,10 @@ pub struct TaskListItem {
     pub status: String,
     /// 任务实际使用的流水线名称
     pub pipeline_name: String,
-    /// 运行模式：translate / analyze / retranslate
+    /// 运行模式：translate / retranslate / 流水线自声明的动作 key
     pub mode: String,
+    /// 流水线自己上报的当前阶段（如 bootstrap_qa 的 `bootstrap` / `translate` / `finalize`）；尚未开始时为空串
+    pub stage: String,
     /// 创建时间（Unix 秒）
     pub created_at: i64,
     /// 最近更新时间（Unix 秒）

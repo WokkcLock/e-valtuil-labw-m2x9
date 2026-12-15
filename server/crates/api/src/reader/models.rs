@@ -11,12 +11,14 @@ pub struct TocItem {
     pub title: Option<String>,
     /// 原文标量字符数
     pub source_text_scalar_count: i64,
-    /// 翻译状态：translated(已翻译) / translating(翻译中) / no_translate(未翻译)
+    /// 该流水线下的翻译状态：translated / qa_failed / no_translate（这条流水线还没翻这章）
     pub translation_status: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TocResponse {
+    /// 这些状态来自哪条流水线（`pipeline` 参数；不传时为这本书的主流水线）
+    pub pipeline: String,
     /// 章节列表（按 chapter_idx 升序）
     pub items: Vec<TocItem>,
     /// 章节总数
@@ -31,14 +33,14 @@ pub struct ChapterResponse {
     pub chapter_idx: i64,
     /// 章节标题（原文）
     pub title: Option<String>,
-    /// 整章拼接译文（未翻译完时可能为空或部分）
+    /// 该流水线的整章拼接译文（这条流水线还没翻这章时为空串）
     pub translation_text: String,
     /// 该小说的章节总数
     pub total_chapters: i64,
-    /// 翻译状态：no_translate / translating / premium_translate_running / translated / qa_failed / skipped
+    /// 该流水线下的翻译状态：no_translate / translated / qa_failed
     pub translation_status: String,
-    /// 产出这份译文的流水线名称（如 `bootstrap_qa`、`jsonl_window`）；还没有译文 IR 时为 null
-    pub pipeline_name: Option<String>,
+    /// 这份译文来自哪条流水线（`pipeline` 参数；不传时为这本书的主流水线）
+    pub pipeline_name: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

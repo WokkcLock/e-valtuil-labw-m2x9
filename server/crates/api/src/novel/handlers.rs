@@ -11,8 +11,6 @@ use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
 use common::audit::{AuditEntry, log_audit};
-use common::constants::chapter_status;
-use common::doc_ir::ChapterKind;
 use common::entities;
 use common::error::{ApiResponse, AppError, AppResult};
 use common::pipeline_state::PipelineStateStore;
@@ -133,19 +131,13 @@ pub async fn upload_novel(
         None
     };
 
-    // 预序列化每章的 Doc IR 与初始翻译状态（在写磁盘资源与入库前校验）
-    let chapter_payloads: Vec<(String, String)> = parse_result
+    // 预序列化每章的 Doc IR（在写磁盘资源与入库前校验）
+    let chapter_payloads: Vec<String> = parse_result
         .chapters
         .iter()
         .map(|chapter| {
-            let source_doc_json = serde_json::to_string(&chapter.doc)
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize doc_ir: {}", e)))?;
-            let translation_status = if chapter.doc.kind == ChapterKind::Story {
-                chapter_status::NO_TRANSLATE
-            } else {
-                chapter_status::SKIPPED
-            };
-            Ok((source_doc_json, translation_status.to_string()))
+            serde_json::to_string(&chapter.doc)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("serialize doc_ir: {}", e)))
         })
         .collect::<AppResult<Vec<_>>>()?;
 
@@ -195,7 +187,7 @@ pub async fn upload_novel(
     let txn = state.db.begin().await?;
     novel_model.insert(&txn).await?;
 
-    for (i, (chapter, (source_doc_json, translation_status))) in parse_result
+    for (i, (chapter, source_doc_json)) in parse_result
         .chapters
         .iter()
         .zip(chapter_payloads)
@@ -209,16 +201,12 @@ pub async fn upload_novel(
             novel_id: Set(novel_id.clone()),
             chapter_idx: Set(i as i64),
             title: Set(chapter.title.clone()),
-            translated_title: Set(None),
             chapter_kind: Set(chapter.doc.kind.as_str().to_string()),
             source_text: Set(chapter.source_text.clone()),
             normalized_text: Set(chapter.normalized_text.clone()),
             source_doc_json: Set(source_doc_json),
             source_text_scalar_count: Set(normalized_scalar_count),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(translation_status),
         };
         ch.insert(&txn).await?;
     }
@@ -285,67 +273,62 @@ pub async fn list_novels(
         .map(Novel::from)
         .collect();
 
-    // 书卡要显示「译了几章 / 共几章」：一次分组查询取回这一页所有书的章节统计
-    let summaries = chapter_summaries(
-        &state.db,
-        &novels
-            .iter()
-            .map(|novel| novel.id.clone())
-            .collect::<Vec<_>>(),
-    )
-    .await?;
+    let novel_ids: Vec<String> = novels.iter().map(|novel| novel.id.clone()).collect();
+    // 书卡要显示每条流水线「译了几章 / 共几章」；还没有任何译文的书列表为空
+    let translations =
+        translate::contract::pipeline_translation_summaries(&state.db, &novel_ids).await?;
+    let chapter_totals = story_chapter_counts(&state.db, &novel_ids).await?;
 
     Ok(ApiResponse::success_with(NovelListResponse {
         novels: novels
             .into_iter()
             .map(|novel| {
-                let summary = summaries.get(&novel.id).copied().unwrap_or_default();
-                NovelListItem::from(novel).with_summary(summary)
+                let novel_id = novel.id.clone();
+                NovelListItem {
+                    translations: translations
+                        .get(&novel_id)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(PipelineChapterSummary::from)
+                        .collect(),
+                    chapter_total: chapter_totals.get(&novel_id).copied().unwrap_or(0),
+                    ..NovelListItem::from(novel)
+                }
             })
             .collect(),
         total,
     }))
 }
 
-/// 每本书 story 章节的翻译概况，按小说 id 索引。只读状态列，不碰译文正文。
-///
-/// `translated` 是已有译文、可以阅读的章节（`translated` / `qa_failed`）；`pending` 是还没译的，
-/// 跳过的章节两边都不算。
-async fn chapter_summaries(
+/// 每本书 story 章节的总数，按小说 id 索引（插图、meta 等非正文章节不算）。
+async fn story_chapter_counts(
     db: &sea_orm::DatabaseConnection,
     novel_ids: &[String],
-) -> AppResult<HashMap<String, ChapterSummary>> {
-    let mut summaries: HashMap<String, ChapterSummary> = HashMap::new();
+) -> AppResult<HashMap<String, i64>> {
+    let mut counts: HashMap<String, i64> = HashMap::new();
     if novel_ids.is_empty() {
-        return Ok(summaries);
+        return Ok(counts);
     }
-    let rows: Vec<(String, String)> = entities::chapters::Entity::find()
+    let rows: Vec<(String, i64)> = entities::chapters::Entity::find()
         .select_only()
         .column(entities::chapters::Column::NovelId)
-        .column(entities::chapters::Column::TranslationStatus)
+        .column_as(entities::chapters::Column::Id.count(), "count")
         .filter(entities::chapters::Column::NovelId.is_in(novel_ids.to_vec()))
         .filter(entities::chapters::Column::ChapterKind.eq(common::constants::chapter_kind::STORY))
-        .into_tuple::<(String, String)>()
+        .group_by(entities::chapters::Column::NovelId)
+        .into_tuple::<(String, i64)>()
         .all(db)
         .await?;
-    for (novel_id, status) in rows {
-        let summary = summaries.entry(novel_id).or_default();
-        summary.total += 1;
-        match status.as_str() {
-            chapter_status::TRANSLATED | chapter_status::QA_FAILED => summary.translated += 1,
-            chapter_status::SKIPPED => {}
-            _ => summary.pending += 1,
-        }
-    }
-    Ok(summaries)
+    counts.extend(rows);
+    Ok(counts)
 }
-
 #[utoipa::path(
     get,
     summary = "小说详情",
     path = "/api/v1/novels/{novel_id}",
     params(("novel_id" = String, Path, description = "小说 ID")),
-    responses((status = 200, description = "小说详情", body = NovelDetail)),
+    responses((status = 200, description = "小说详情（含每条流水线的翻译概况）", body = NovelDetail)),
     tag = "小说管理",
     security(("session" = [])),
 )]
@@ -355,7 +338,23 @@ pub async fn get_novel(
     AxumPath(novel_id): AxumPath<String>,
 ) -> AppResult<Response> {
     let novel = fetch_user_novel(&state.db, &auth_user.user.id, &novel_id).await?;
-    Ok(ApiResponse::success_with(NovelDetail::from(novel)))
+    let translations = translate::contract::pipeline_translation_summaries(&state.db, &[novel_id.clone()])
+        .await?
+        .remove(&novel_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(PipelineChapterSummary::from)
+        .collect();
+    let chapter_total = story_chapter_counts(&state.db, &[novel_id.clone()])
+        .await?
+        .get(&novel_id)
+        .copied()
+        .unwrap_or(0);
+    Ok(ApiResponse::success_with(NovelDetail {
+        chapter_total,
+        translations,
+        ..NovelDetail::from(novel)
+    }))
 }
 
 #[utoipa::path(
@@ -387,14 +386,7 @@ pub async fn delete_novel(
         .exec(&state.db)
         .await?;
 
-    // Delete glossary_entries for this novel
-    entities::glossary_entries::Entity::delete_many()
-        .filter(entities::glossary_entries::Column::ScopeType.eq("novel"))
-        .filter(entities::glossary_entries::Column::ScopeId.eq(&novel_id))
-        .exec(&state.db)
-        .await?;
-
-    // Get chapter IDs, then delete sections by chapter_id
+    // Get chapter IDs, then delete translations / sections by chapter_id
     let chapter_ids: Vec<String> = entities::chapters::Entity::find()
         .filter(entities::chapters::Column::NovelId.eq(&novel_id))
         .all(&state.db)
@@ -405,7 +397,12 @@ pub async fn delete_novel(
 
     if !chapter_ids.is_empty() {
         entities::chapter_sections::Entity::delete_many()
-            .filter(entities::chapter_sections::Column::ChapterId.is_in(chapter_ids))
+            .filter(entities::chapter_sections::Column::ChapterId.is_in(&chapter_ids))
+            .exec(&state.db)
+            .await?;
+        // 各流水线的译文按 (chapter, pipeline) 存，随章节一起删
+        entities::chapter_translations::Entity::delete_many()
+            .filter(entities::chapter_translations::Column::ChapterId.is_in(&chapter_ids))
             .exec(&state.db)
             .await?;
     }

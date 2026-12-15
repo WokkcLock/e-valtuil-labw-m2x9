@@ -10,7 +10,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    // 36 个 handler：auth(6) + novel(11) + pipeline(2) + llm(8) + reader(4) + task_man(5)
+    // 38 个 handler：auth(6) + novel(11) + pipeline(4) + llm(8) + reader(4) + task_man(5)
     paths(
         // auth
         crate::auth::handlers::register_send_code,
@@ -33,7 +33,9 @@ use utoipa::OpenApi;
         crate::novel::handlers::delete_folder,
         // pipeline
         crate::pipeline::handlers::list_pipelines,
-        crate::pipeline::handlers::glossary,
+        crate::pipeline::handlers::get_glossary,
+        crate::pipeline::handlers::put_glossary_term,
+        crate::pipeline::handlers::delete_glossary_term,
         // llm（设置页：provider / 装载）
         crate::llm::handlers::list_api_types,
         crate::llm::handlers::list_providers,
@@ -68,12 +70,16 @@ use utoipa::OpenApi;
         crate::novel::models::NovelListItem,
         crate::novel::models::NovelListResponse,
         crate::novel::models::NovelDetail,
+        crate::novel::models::PipelineChapterSummary,
         crate::novel::models::MoveToFolderRequest,
         // pipeline
         crate::pipeline::models::PipelineItem,
+        crate::pipeline::models::PipelineAction,
+        crate::pipeline::models::PipelineCapabilities,
         crate::pipeline::models::PipelineSlot,
         crate::pipeline::models::PipelineListResponse,
         crate::pipeline::models::GlossaryTerm,
+        crate::pipeline::models::GlossaryTermInput,
         crate::pipeline::models::GlossaryResponse,
         // llm
         crate::llm::models::ProviderBody,
