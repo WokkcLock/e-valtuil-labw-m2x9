@@ -6,8 +6,6 @@ use sea_orm::entity::prelude::*;
 /// 关联关系（逻辑外键，未在 DB 层声明）：
 /// - user_id → users.id
 /// - novels.series_id → series.id
-///
-/// glossary_entries 中 scope_type='series' 时 scope_id → series.id
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "series")]
 pub struct Model {

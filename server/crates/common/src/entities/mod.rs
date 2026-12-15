@@ -1,9 +1,9 @@
 pub mod audit_logs;
 pub mod chapter_sections;
+pub mod chapter_translations;
 pub mod chapters;
 pub mod email_verification_codes;
 pub mod folders;
-pub mod glossary_entries;
 pub mod novels;
 pub mod pipeline_states;
 pub mod prelude;

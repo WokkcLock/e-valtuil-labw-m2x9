@@ -170,7 +170,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::PipelineStateStore;
-    use crate::constants::{chapter_kind, chapter_status};
+    use crate::constants::chapter_kind;
     use crate::db;
     use crate::entities::{chapters, pipeline_states, translation_jobs};
     use crate::error::AppError;
@@ -611,10 +611,7 @@ mod tests {
             .expect("legacy chapter should load via SeaORM");
         assert_eq!(ch.chapter_kind, chapter_kind::STORY);
         assert_eq!(ch.chapter_kind, "story");
-        assert_eq!(ch.translated_title, None);
         assert_eq!(ch.source_doc_json, "");
-        assert_eq!(ch.translation_doc_json, "");
-        assert_eq!(ch.translation_status, chapter_status::NO_TRANSLATE);
 
         // Insert a legacy translation_jobs row omitting the 4 new columns
         db.execute(Statement::from_string(
@@ -634,9 +631,9 @@ mod tests {
         assert_eq!(job.progress_total, 0);
         assert_eq!(job.progress_done, 0);
         assert_eq!(job.progress_unit, "block");
+        assert_eq!(job.stage, "");
 
         // Verify newly added constants
-        assert_eq!(chapter_status::SKIPPED, "skipped");
         assert_eq!(chapter_kind::STORY, "story");
         assert_eq!(chapter_kind::ILLUSTRATION, "illustration");
         assert_eq!(chapter_kind::META, "meta");
