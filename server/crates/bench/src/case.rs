@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// 案例级中立关键专名表（独立于流水线内部 `glossary_entries`，保证跨流水线评分公平）。
+/// 案例级中立关键专名表（独立于流水线内部的术语表，保证跨流水线评分公平）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GoldenTerm {
     pub source: String,

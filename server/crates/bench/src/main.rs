@@ -16,7 +16,7 @@ use common::config::LlmConfig;
 use common::constants::{chapter_kind, chapter_section_status, chapter_status};
 use common::db;
 use common::doc_ir::{ChapterDocument, ChapterKind, strip_micro_markup};
-use common::entities::{chapter_sections, chapters, glossary_entries, novels, pipeline_states};
+use common::entities::{chapter_sections, chapter_translations, chapters, novels, pipeline_states};
 use common::parser;
 use common::splitter::slice_by_scalar_range;
 use sea_orm::sea_query::Expr;
@@ -28,7 +28,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
-use translate::contract::ChapterTranslationOutput;
+use translate::contract::{self, ChapterTranslationOutput};
 use translate::llm_client::LlmClient;
 use translate::pipeline::{
     PipelineRunContext, PipelineRunOptions, build_pipeline, default_registry,
@@ -366,7 +366,7 @@ async fn run_profile(
             };
 
             if profile.reset_target_chapters && profile.mode == BenchMode::Live {
-                reset_selected_story_chapters(&conn, &novel_id, &selected).await?;
+                reset_selected_story_chapters(&conn, &novel_id, &pipeline_name, &selected).await?;
             }
 
             let target_chapters = if selected.is_empty() {
@@ -384,13 +384,16 @@ async fn run_profile(
                 options: PipelineRunOptions {
                     retry_failed: true,
                     target_chapters: target_chapters.clone(),
-                    bootstrap_only: profile.mode == BenchMode::BootstrapOnly,
                     params: profile.pipeline_params_json(),
                 },
                 cancel: CancellationToken::new(),
             };
 
-            pipeline.run(&ctx).await?;
+            if profile.mode == BenchMode::BootstrapOnly {
+                pipeline.run_action(&ctx, "bootstrap").await?;
+            } else {
+                pipeline.run(&ctx).await?;
+            }
 
             if profile.mode == BenchMode::BootstrapOnly {
                 (
@@ -453,6 +456,7 @@ async fn run_profile(
 async fn reset_selected_story_chapters(
     db: &DatabaseConnection,
     novel_id: &str,
+    pipeline_name: &str,
     selected: &[usize],
 ) -> Result<()> {
     let all_ch = chapters::Entity::find()
@@ -461,19 +465,22 @@ async fn reset_selected_story_chapters(
         .all(db)
         .await?;
     for ch in all_ch {
-        if ch.chapter_kind != chapter_kind::STORY || ch.translation_status == chapter_status::SKIPPED
-        {
+        if ch.chapter_kind != chapter_kind::STORY {
             continue;
         }
         let idx = ch.chapter_idx as usize;
         if selected.is_empty() || selected.contains(&idx) {
-            reset_chapter_translations(db, &ch.id).await?;
+            reset_chapter_translations(db, &ch.id, pipeline_name).await?;
         }
     }
     Ok(())
 }
 
-async fn reset_chapter_translations(db: &DatabaseConnection, chapter_id: &str) -> Result<()> {
+async fn reset_chapter_translations(
+    db: &DatabaseConnection,
+    chapter_id: &str,
+    pipeline_name: &str,
+) -> Result<()> {
     chapter_sections::Entity::update_many()
         .col_expr(
             chapter_sections::Column::TranslationStatus,
@@ -487,18 +494,9 @@ async fn reset_chapter_translations(db: &DatabaseConnection, chapter_id: &str) -
         .exec(db)
         .await?;
 
-    chapters::Entity::update_many()
-        .col_expr(
-            chapters::Column::TranslationStatus,
-            Expr::value(chapter_status::NO_TRANSLATE),
-        )
-        .col_expr(chapters::Column::TranslationText, Expr::value(String::new()))
-        .col_expr(
-            chapters::Column::TranslationDocJson,
-            Expr::value(String::new()),
-        )
-        .col_expr(chapters::Column::TranslatedTitle, Expr::value(None::<String>))
-        .filter(chapters::Column::Id.eq(chapter_id))
+    chapter_translations::Entity::delete_many()
+        .filter(chapter_translations::Column::ChapterId.eq(chapter_id))
+        .filter(chapter_translations::Column::PipelineName.eq(pipeline_name))
         .exec(db)
         .await?;
 
@@ -646,16 +644,12 @@ async fn import_epub(db: &DatabaseConnection, epub_path: &Path) -> Result<String
             novel_id: Set(novel_id.clone()),
             chapter_idx: Set(idx as i64),
             title: Set(ch.title),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(ch.source_text),
             normalized_text: Set(ch.normalized_text),
             source_doc_json: Set(source_doc_json),
             source_text_scalar_count: Set(scalar_count),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::NO_TRANSLATE.into()),
         }
         .insert(db)
         .await?;
@@ -671,18 +665,19 @@ struct DocIrSlicesAnalysis {
 }
 
 fn analyze_doc_ir_slices_with_doc(
-    ch: &chapters::Model,
+    translation: &chapter_translations::Model,
+    chapter_idx: i64,
     source_doc: &ChapterDocument,
     baseline_map: Option<&HashMap<(i64, i64), String>>,
 ) -> Option<DocIrSlicesAnalysis> {
-    if ch.translation_doc_json.trim().is_empty() {
+    if translation.translation_doc_json.trim().is_empty() {
         return None;
     }
-    let output = match serde_json::from_str::<ChapterTranslationOutput>(&ch.translation_doc_json) {
+    let output = match serde_json::from_str::<ChapterTranslationOutput>(&translation.translation_doc_json) {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!(
-                chapter_id = %ch.id,
+                chapter_id = %translation.chapter_id,
                 error = %e,
                 "failed to deserialize translation_doc_json in bench"
             );
@@ -706,7 +701,7 @@ fn analyze_doc_ir_slices_with_doc(
     for span in &output.spans {
         if span.start_block > span.end_block {
             tracing::warn!(
-                chapter_id = %ch.id,
+                chapter_id = %translation.chapter_id,
                 start_block = span.start_block,
                 end_block = span.end_block,
                 "skipping inverted translation span in bench"
@@ -718,7 +713,7 @@ fn analyze_doc_ir_slices_with_doc(
             offsets.get(&span.end_block),
         ) else {
             tracing::warn!(
-                chapter_id = %ch.id,
+                chapter_id = %translation.chapter_id,
                 start_block = span.start_block,
                 end_block = span.end_block,
                 "skipping translation span referencing out-of-range or non-translatable block in bench"
@@ -727,7 +722,7 @@ fn analyze_doc_ir_slices_with_doc(
         };
         if scalar_end < scalar_start {
             tracing::warn!(
-                chapter_id = %ch.id,
+                chapter_id = %translation.chapter_id,
                 start_block = span.start_block,
                 end_block = span.end_block,
                 "skipping translation span with invalid scalar range in bench"
@@ -772,7 +767,7 @@ fn analyze_doc_ir_slices_with_doc(
                 source_text: span.source_text,
                 translation_text,
                 baseline_text: baseline_map
-                    .and_then(|m| m.get(&(ch.chapter_idx, section_idx)))
+                    .and_then(|m| m.get(&(chapter_idx, section_idx)))
                     .cloned(),
             }
         })
@@ -794,9 +789,12 @@ fn analyze_doc_ir_slices_with_doc(
 #[cfg(test)]
 pub(crate) fn build_raw_slices_from_doc_ir(
     ch: &chapters::Model,
+    translation: &chapter_translations::Model,
     baseline_map: Option<&HashMap<(i64, i64), String>>,
 ) -> Vec<RawSectionSlice> {
-    if ch.source_doc_json.trim().is_empty() || ch.translation_doc_json.trim().is_empty() {
+    if ch.source_doc_json.trim().is_empty()
+        || translation.translation_doc_json.trim().is_empty()
+    {
         return Vec::new();
     }
     let source_doc = match serde_json::from_str::<ChapterDocument>(&ch.source_doc_json) {
@@ -810,7 +808,7 @@ pub(crate) fn build_raw_slices_from_doc_ir(
             return Vec::new();
         }
     };
-    analyze_doc_ir_slices_with_doc(ch, &source_doc, baseline_map)
+    analyze_doc_ir_slices_with_doc(translation, ch.chapter_idx, &source_doc, baseline_map)
         .map(|a| a.slices)
         .unwrap_or_default()
 }
@@ -953,20 +951,8 @@ async fn build_report(
         .await?
         .context("novel missing when building report")?;
 
-    let gloss_rows = glossary_entries::Entity::find()
-        .filter(glossary_entries::Column::ScopeId.eq(novel_id))
-        .order_by_asc(glossary_entries::Column::TermType)
-        .all(db)
-        .await?;
-    let glossary: Vec<GlossaryPair> = gloss_rows
-        .into_iter()
-        .map(|g| GlossaryPair {
-            term_type: g.term_type,
-            source_term: g.source_term,
-            target_term: g.target_term,
-            prompt_hint: g.prompt_hint,
-        })
-        .collect();
+    // TODO(bench): 接 GlossaryEditor
+    let glossary: Vec<GlossaryPair> = Vec::new();
 
     let ch_rows = chapters::Entity::find()
         .filter(chapters::Column::NovelId.eq(novel_id))
@@ -981,6 +967,19 @@ async fn build_report(
 
     for ch in ch_rows {
         let idx = ch.chapter_idx as usize;
+        // 该流水线对这一章的译文行；没有行按空文本 / NO_TRANSLATE 处理。
+        let translation = contract::load_chapter_translation(db, &ch.id, pipeline_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("load chapter translation: {e}"))?
+            .unwrap_or_else(|| chapter_translations::Model {
+                chapter_id: ch.id.clone(),
+                pipeline_name: pipeline_name.to_string(),
+                translation_text: String::new(),
+                translation_doc_json: String::new(),
+                translation_status: chapter_status::NO_TRANSLATE.to_string(),
+                translated_title: None,
+                updated_at: 0,
+            });
         if let Some(allowed) = chapter_filter
             && !allowed.contains(&idx)
         {
@@ -1032,11 +1031,11 @@ async fn build_report(
             .iter()
             .any(|s| !s.translation_text.trim().is_empty());
 
-        let ir_analysis = if !any_section_translated && !ch.translation_doc_json.trim().is_empty()
+        let ir_analysis = if !any_section_translated && !translation.translation_doc_json.trim().is_empty()
         {
             parsed_source_doc
                 .as_ref()
-                .and_then(|doc| analyze_doc_ir_slices_with_doc(&ch, doc, baseline_map))
+                .and_then(|doc| analyze_doc_ir_slices_with_doc(&translation, ch.chapter_idx, doc, baseline_map))
         } else {
             None
         };
@@ -1083,7 +1082,7 @@ async fn build_report(
         let aligned = align_chapter(
             ch.chapter_idx,
             &chapter_source_text,
-            &ch.translation_text,
+            &translation.translation_text,
             ref_full.as_deref(),
             &raw_slices,
         );
@@ -1101,7 +1100,7 @@ async fn build_report(
                 let slice_chars = slice.source_text.chars().count();
                 metrics.total_sections += 1;
                 metrics.total_source_chars += slice_chars;
-                let status = if ch.translation_status == chapter_status::QA_FAILED
+                let status = if translation.translation_status == chapter_status::QA_FAILED
                     || slice.translation_text.trim().is_empty()
                 {
                     metrics.failed_sections += 1;
@@ -1147,19 +1146,19 @@ async fn build_report(
                 metrics.total_source_chars += missing_ir_source_chars;
                 metrics.missing_source_chars += missing_ir_source_chars;
             }
-        } else if !any_section_translated && !ch.translation_text.trim().is_empty() {
+        } else if !any_section_translated && !translation.translation_text.trim().is_empty() {
             let ch_chars = chapter_source_text.chars().count();
             metrics.total_sections += 1;
             metrics.total_source_chars += ch_chars;
-            if ch.translation_status == chapter_status::TRANSLATED {
+            if translation.translation_status == chapter_status::TRANSLATED {
                 metrics.translated_sections += 1;
-            } else if ch.translation_status == chapter_status::QA_FAILED {
+            } else if translation.translation_status == chapter_status::QA_FAILED {
                 metrics.failed_sections += 1;
                 metrics.missing_source_chars += ch_chars;
             }
             let diag = analyze_section(
                 &chapter_source_text,
-                &ch.translation_text,
+                &translation.translation_text,
                 &case.golden_terms,
                 &case.source_language,
             );
@@ -1170,18 +1169,18 @@ async fn build_report(
             sec_reports.push(SectionReport {
                 section_idx: 0,
                 section_id: format!("chapter:{}", ch.id),
-                status: ch.translation_status.clone(),
+                status: translation.translation_status.clone(),
                 source_text: chapter_source_text.into_owned(),
-                translation_text: ch.translation_text.clone(),
+                translation_text: translation.translation_text.clone(),
                 reference_slice: ref_full.clone(),
                 baseline_text,
                 diagnostics: diag,
             });
         } else if !any_section_translated
-            && ch.translation_text.trim().is_empty()
+            && translation.translation_text.trim().is_empty()
             && sec_rows.is_empty()
         {
-            if ch.translation_status != chapter_status::SKIPPED {
+            if ch.chapter_kind == chapter_kind::STORY {
                 let ch_chars = chapter_source_text.chars().count();
                 metrics.total_sections += 1;
                 metrics.failed_sections += 1;
@@ -1196,7 +1195,7 @@ async fn build_report(
                 sec_reports.push(SectionReport {
                     section_idx: 0,
                     section_id: format!("chapter:{}", ch.id),
-                    status: ch.translation_status.clone(),
+                    status: translation.translation_status.clone(),
                     source_text: chapter_source_text.into_owned(),
                     translation_text: String::new(),
                     reference_slice: ref_full.clone(),
@@ -1272,7 +1271,7 @@ async fn build_report(
         chapter_reports.push(ChapterReport {
             chapter_idx: ch.chapter_idx,
             title: ch.title.unwrap_or_else(|| format!("Chapter {}", ch.chapter_idx)),
-            status: ch.translation_status,
+            status: translation.translation_status,
             reference_title: ref_pair.and_then(|(t, _)| t.clone()),
             reference_full_text: ref_full,
             aligned_units: aligned_reports,
@@ -1533,22 +1532,27 @@ mod tests {
             novel_id: "n_ir_1".into(),
             chapter_idx: 2,
             title: Some("第一章".into()),
-            translated_title: Some("第一章".into()),
             chapter_kind: chapter_kind::STORY.into(),
             source_text: source_text.clone(),
             normalized_text: source_text.clone(),
             source_doc_json,
             source_text_scalar_count: source_text.chars().count() as i64,
             summary: None,
+        };
+        let translation = chapter_translations::Model {
+            chapter_id: ch.id.clone(),
+            pipeline_name: "ir_only".into(),
+            translated_title: Some("第一章".into()),
             translation_text: "第一章\n\n“小鸠君”\n\n放学后的路上。\n\n买了一个马卡龙。\n\n两人慢慢走着。".into(),
             translation_doc_json,
             translation_status: chapter_status::TRANSLATED.into(),
+            updated_at: 0,
         };
 
         let mut baseline = HashMap::new();
         baseline.insert((2, 2), "基线译文".to_string());
 
-        let slices = build_raw_slices_from_doc_ir(&ch, Some(&baseline));
+        let slices = build_raw_slices_from_doc_ir(&ch, &translation, Some(&baseline));
         assert_eq!(slices.len(), 3);
 
         // Slice 0: "第一章" -> scalars [0, 3)
@@ -1637,19 +1641,24 @@ mod tests {
             novel_id: "n_unsorted".into(),
             chapter_idx: 0,
             title: Some("第一章".into()),
-            translated_title: None,
             chapter_kind: chapter_kind::STORY.into(),
             source_text: String::new(),
             normalized_text: String::new(),
             source_doc_json: serde_json::to_string(&doc).expect("serialize doc"),
             source_text_scalar_count: 0,
             summary: None,
+        };
+        let translation = chapter_translations::Model {
+            chapter_id: ch.id.clone(),
+            pipeline_name: "bootstrap_qa".into(),
+            translated_title: None,
             translation_text: String::new(),
             translation_doc_json: serde_json::to_string(&out).expect("serialize out"),
             translation_status: chapter_status::TRANSLATED.into(),
+            updated_at: 0,
         };
 
-        let slices = build_raw_slices_from_doc_ir(&ch, None);
+        let slices = build_raw_slices_from_doc_ir(&ch, &translation, None);
         assert_eq!(slices.len(), 2, "invalid spans must be filtered out");
         assert_eq!(slices[0].section_idx, 0);
         assert_eq!(slices[0].source_text, "第一章");
@@ -1737,20 +1746,29 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(0),
             title: Set(Some("第一章".into())),
-            translated_title: Set(Some("第一章".into())),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(String::new()),
             normalized_text: Set(String::new()),
             source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
             source_text_scalar_count: Set(0),
             summary: Set(None),
-            translation_text: Set("第一段的正文。\n\n第二段与第三段合并后的正文。".into()),
-            translation_doc_json: Set(serde_json::to_string(&out_full).expect("serialize out")),
-            translation_status: Set(chapter_status::TRANSLATED.into()),
         }
         .insert(&conn)
         .await
         .expect("insert ch0");
+
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_ir_only_0".into()),
+            pipeline_name: Set("ir_only".into()),
+            translation_text: Set("第一段的正文。\n\n第二段与第三段合并后的正文。".into()),
+            translation_doc_json: Set(serde_json::to_string(&out_full).expect("serialize out")),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+            translated_title: Set(Some("第一章".into())),
+            updated_at: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert translation");
 
         chapter_sections::ActiveModel {
             id: Set("sec_stale_0".into()),
@@ -1831,20 +1849,29 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(1),
             title: Set(Some("第二章".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(source_text.clone()),
             normalized_text: Set(source_text.clone()),
             source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
             source_text_scalar_count: Set(source_text.chars().count() as i64),
             summary: Set(None),
-            translation_text: Set("第一段的正文。".into()),
-            translation_doc_json: Set(serde_json::to_string(&out_partial).expect("serialize out")),
-            translation_status: Set(chapter_status::TRANSLATED.into()),
         }
         .insert(&conn)
         .await
         .expect("insert ch1");
+
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_ir_partial_1".into()),
+            pipeline_name: Set("ir_only".into()),
+            translation_text: Set("第一段的正文。".into()),
+            translation_doc_json: Set(serde_json::to_string(&out_partial).expect("serialize out")),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+            translated_title: Set(None),
+            updated_at: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert translation");
 
         let report_partial = build_report(
             &conn,
@@ -1883,20 +1910,29 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(2),
             title: Set(Some("第三章".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(source_text.clone()),
             normalized_text: Set(source_text.clone()),
             source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
             source_text_scalar_count: Set(source_text.chars().count() as i64),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::QA_FAILED.into()),
         }
         .insert(&conn)
         .await
         .expect("insert ch2");
+
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_ir_failed_2".into()),
+            pipeline_name: Set("ir_only".into()),
+            translation_text: Set(String::new()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::QA_FAILED.into()),
+            translated_title: Set(None),
+            updated_at: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert translation");
 
         let report_failed = build_report(
             &conn,
@@ -1971,12 +2007,22 @@ mod tests {
         for (i, ch) in ch_rows.iter().enumerate() {
             assert_eq!(ch.chapter_idx, i as i64);
             assert_eq!(ch.chapter_kind, chapter_kind::STORY);
-            assert_eq!(ch.translation_status, chapter_status::NO_TRANSLATE);
             assert!(!ch.source_doc_json.trim().is_empty());
             let doc: ChapterDocument =
                 serde_json::from_str(&ch.source_doc_json).expect("valid source_doc_json");
             assert_eq!(doc.kind, ChapterKind::Story);
         }
+
+        // Per-pipeline translations start empty: import must not create any
+        // chapter_translations row (no row == untranslated).
+        let translation_rows = chapter_translations::Entity::find()
+            .filter(chapter_translations::Column::ChapterId.is_in(
+                ch_rows.iter().map(|c| c.id.clone()),
+            ))
+            .all(&conn)
+            .await
+            .expect("query chapter_translations");
+        assert!(translation_rows.is_empty());
 
         let sec_rows = chapter_sections::Entity::find()
             .filter(chapter_sections::Column::NovelId.eq(&novel_id))
@@ -2027,16 +2073,12 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(0),
             title: Set(Some("口絵".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::ILLUSTRATION.into()),
             source_text: Set(String::new()),
             normalized_text: Set(String::new()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(0),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::SKIPPED.into()),
         }
         .insert(&conn)
         .await
@@ -2048,20 +2090,29 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(1),
             title: Set(Some("Ch1".into())),
-            translated_title: Set(Some("第一章".into())),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set("src".into()),
             normalized_text: Set("src".into()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(3),
             summary: Set(None),
-            translation_text: Set("译文".into()),
-            translation_doc_json: Set("{\"spans\":[]}".into()),
-            translation_status: Set(chapter_status::TRANSLATED.into()),
         }
         .insert(&conn)
         .await
         .expect("insert story ch");
+
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_story".into()),
+            pipeline_name: Set("pipe_x".into()),
+            translation_text: Set("译文".into()),
+            translation_doc_json: Set("{\"spans\":[]}".into()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+            translated_title: Set(Some("第一章".into())),
+            updated_at: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert translation");
 
         chapter_sections::ActiveModel {
             id: Set("sec_story".into()),
@@ -2104,26 +2155,24 @@ mod tests {
         .await
         .expect("put novel pipeline_state");
 
-        reset_selected_story_chapters(&conn, novel_id, &[0, 1])
+        reset_selected_story_chapters(&conn, novel_id, "pipe_x", &[0, 1])
             .await
             .expect("reset selected story chapters");
 
-        let illus = chapters::Entity::find_by_id("ch_illus")
-            .one(&conn)
-            .await
-            .expect("query illus")
-            .expect("illus exists");
-        assert_eq!(illus.translation_status, chapter_status::SKIPPED);
-
-        let story = chapters::Entity::find_by_id("ch_story")
-            .one(&conn)
-            .await
-            .expect("query story")
-            .expect("story exists");
-        assert_eq!(story.translation_status, chapter_status::NO_TRANSLATE);
-        assert_eq!(story.translation_text, "");
-        assert_eq!(story.translation_doc_json, "");
-        assert_eq!(story.translated_title, None);
+        // Illustration chapters are not touched by reset (no translation row ever created).
+        assert!(
+            contract::load_chapter_translation(&conn, "ch_illus", "pipe_x")
+                .await
+                .expect("load illus translation")
+                .is_none()
+        );
+        // Story chapter's "pipe_x" translation row is deleted on reset.
+        assert!(
+            contract::load_chapter_translation(&conn, "ch_story", "pipe_x")
+                .await
+                .expect("load story translation")
+                .is_none()
+        );
 
         let sec = chapter_sections::Entity::find_by_id("sec_story")
             .one(&conn)
@@ -2272,32 +2321,6 @@ mod tests {
         .await
         .expect("insert novel");
 
-        for (gid, src_term, tgt_term) in [
-            ("g_railgun", "超電磁砲", "超电磁炮"),
-            ("g_amp", "A & B", "甲与乙"),
-            ("g_db_only", "重点", "要点"),
-        ] {
-            glossary_entries::ActiveModel {
-                id: Set(gid.into()),
-                scope_type: Set("novel".into()),
-                scope_id: Set(Some(novel_id.into())),
-                source_term: Set(Some(src_term.into())),
-                target_term: Set(Some(tgt_term.into())),
-                term_type: Set("term".into()),
-                prompt_hint: Set(None),
-                description: Set(None),
-                status: Set("approved".into()),
-                origin: Set("user".into()),
-                priority: Set(10),
-                note: Set(None),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&conn)
-            .await
-            .expect("insert glossary entry");
-        }
-
         // Ch 0: bootstrap_qa IR chapter with micro-markup in chapter_sections
         let src0 = "「<ruby>超電磁砲<rt>レールガン</rt></ruby>」と<em>重点</em>とA &amp; B。";
         let tr0 = "「<ruby>超电磁炮<rt>レールガン</rt></ruby>」与<em>重点</em>以及甲与乙。";
@@ -2328,24 +2351,33 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(0),
             title: Set(Some("第一章".into())),
-            translated_title: Set(Some("第一章".into())),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(plain.clone()),
             normalized_text: Set(plain.clone()),
             source_doc_json: Set(serde_json::to_string(&doc).expect("serialize doc")),
             source_text_scalar_count: Set(plain.chars().count() as i64),
             summary: Set(None),
-            translation_text: Set(format!(
-                "{}\n\n{}",
-                strip_micro_markup(tr0),
-                strip_micro_markup(tr1)
-            )),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::TRANSLATED.into()),
         }
         .insert(&conn)
         .await
         .expect("insert IR chapter");
+
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_ir_bqa".into()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            translation_text: Set(format!(
+"{}\n\n{}",
+strip_micro_markup(tr0),
+strip_micro_markup(tr1)
+)),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+            translated_title: Set(Some("第一章".into())),
+            updated_at: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert translation");
 
         for (sid, bidx, src, tr) in [("sec_ir_0", 0u32, src0, tr0), ("sec_ir_1", 1u32, src1, tr1)] {
             let (start, end, _) = offsets.get(&bidx).expect("block offset");
@@ -2376,20 +2408,29 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(1),
             title: Set(Some("旧章".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(legacy_src.into()),
             normalized_text: Set(legacy_src.into()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(legacy_src.chars().count() as i64),
             summary: Set(None),
-            translation_text: Set(legacy_tr.into()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::TRANSLATED.into()),
         }
         .insert(&conn)
         .await
         .expect("insert legacy chapter");
+
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_legacy".into()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            translation_text: Set(legacy_tr.into()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+            translated_title: Set(None),
+            updated_at: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert translation");
 
         chapter_sections::ActiveModel {
             id: Set("sec_legacy_0".into()),
@@ -2445,11 +2486,6 @@ mod tests {
         .expect("build_report succeeds for IR chapter with sections");
 
         assert_eq!(
-            report_ir.glossary.len(),
-            3,
-            "DB glossary_entries must still be surfaced in report.glossary for display"
-        );
-        assert_eq!(
             report_ir.metrics.kana_leak_hits, 0,
             "ruby <rt> must not trigger false-positive kana_leaks"
         );
@@ -2479,7 +2515,6 @@ mod tests {
         )
         .await
         .expect("build_report succeeds with empty golden_terms");
-        assert_eq!(report_no_golden.glossary.len(), 3);
         assert_eq!(report_no_golden.metrics.glossary_source_leak_hits, 0);
         assert_eq!(report_no_golden.metrics.glossary_target_miss_hits, 0);
         assert!(
@@ -2580,27 +2615,6 @@ mod tests {
         .await
         .expect("insert novel");
 
-        // DB glossary entry whose target does NOT appear in translation — must NEVER penalize hard_score
-        glossary_entries::ActiveModel {
-            id: Set("g_db_ignored".into()),
-            scope_type: Set("novel".into()),
-            scope_id: Set(Some(novel_id.into())),
-            source_term: Set(Some("秘密の言葉".into())),
-            target_term: Set(Some("绝密暗语".into())),
-            term_type: Set("term".into()),
-            prompt_hint: Set(None),
-            description: Set(None),
-            status: Set("approved".into()),
-            origin: Set("user".into()),
-            priority: Set(10),
-            note: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&conn)
-        .await
-        .expect("insert db glossary");
-
         let sec0_src = "オルカで秘密の言葉を聞いた。";
         let sec0_tr = "「在ORCA听到了秘语」（未闭合括号。";
         let sec1_src = "小佐内さんは放課後に喫茶店でマカロンをゆっくり食べた。";
@@ -2615,20 +2629,29 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(0),
             title: Set(Some("第一章".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(full_src.clone()),
             normalized_text: Set(full_src.clone()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(full_src.chars().count() as i64),
             summary: Set(None),
-            translation_text: Set(format!("{sec0_tr}\n{sec1_tr}\n{sec2_tr}")),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::TRANSLATED.into()),
         }
         .insert(&conn)
         .await
         .expect("insert ch");
+
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_hr_0".into()),
+            pipeline_name: Set("bootstrap_qa".into()),
+            translation_text: Set(format!("{sec0_tr}\n{sec1_tr}\n{sec2_tr}")),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+            translated_title: Set(None),
+            updated_at: Set(0),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert translation");
 
         let rows = [
             ("sec_hr_0", 0i64, sec0_src, sec0_tr, chapter_section_status::TRANSLATED),
@@ -2703,11 +2726,6 @@ mod tests {
         assert_eq!(
             report.metrics.glossary_source_leak_hits, 0,
             "DB glossary_entries must not trigger glossary_source_leak_hits"
-        );
-        assert_eq!(
-            report.glossary.len(),
-            1,
-            "DB glossary_entries must still be preserved for display in report.glossary"
         );
         assert!(report.metrics.hard_score < 100.0);
 
@@ -3025,20 +3043,29 @@ mod tests {
                 novel_id: Set(novel_id.into()),
                 chapter_idx: Set(cidx),
                 title: Set(Some(title.into())),
-                translated_title: Set(None),
                 chapter_kind: Set(chapter_kind::STORY.into()),
                 source_text: Set(full_src.into()),
                 normalized_text: Set(full_src.into()),
                 source_doc_json: Set(String::new()),
                 source_text_scalar_count: Set(full_src.chars().count() as i64),
                 summary: Set(None),
-                translation_text: Set(full_tr.into()),
-                translation_doc_json: Set(String::new()),
-                translation_status: Set(chapter_status::TRANSLATED.into()),
             }
             .insert(&conn)
             .await
             .expect("insert ch");
+
+            chapter_translations::ActiveModel {
+                chapter_id: Set(cid.into()),
+                pipeline_name: Set("bootstrap_qa".into()),
+                translation_text: Set(full_tr.into()),
+                translation_doc_json: Set(String::new()),
+                translation_status: Set(chapter_status::TRANSLATED.into()),
+                translated_title: Set(None),
+                updated_at: Set(0),
+            }
+            .insert(&conn)
+            .await
+            .expect("insert translation");
         }
 
         for (sid, cid, sidx, src, tr, status) in [
