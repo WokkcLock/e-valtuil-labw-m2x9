@@ -25,6 +25,8 @@ export interface PipelineChapterSummary {
 }
 export interface NovelDetail extends NovelBase {
   source_filename: string; updated_at: number
+  // 各流水线下的翻译概况，与列表项一致
+  translations: PipelineChapterSummary[]
 }
 export interface FolderItem { id: string; name: string; created_at: number }
 

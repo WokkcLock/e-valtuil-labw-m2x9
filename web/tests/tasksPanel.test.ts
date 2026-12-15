@@ -20,13 +20,21 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-async function mountPanel(failFromStart = false) {
+const ACTION = { key: 'bootstrap', label: '预分析', description: '只跑预分析（提取术语），不翻译' }
+
+// glossary：任务用的那条流水线（jsonl_window）声明不声明术语表
+async function mountPanel(failFromStart = false, opts: { glossary?: boolean; item?: Partial<TaskListItem> } = {}) {
   setActivePinia(createPinia())
   const mock = new MockAdapter(apiClient)
   let failing = failFromStart
+  mock.onGet('/pipelines').reply(() => opts.glossary === undefined
+    ? [500, { code: 50000, message: 'boom', data: null }]
+    : envelope({ active: 'bootstrap_qa', items: [
+      { name: 'jsonl_window', description: '切块并发直译', actions: [ACTION], capabilities: { glossary: opts.glossary, glossary_editable: true } },
+    ] }))
   mock.onGet('/tasks/page').reply(() => failing
     ? [500, { code: 50000, message: 'boom', data: null }]
-    : envelope({ page: 1, per_page: 100, total: 1, items: [item()] }))
+    : envelope({ page: 1, per_page: 100, total: 1, items: [item(opts.item)] }))
   wrapper = mount(TasksPanel, { props: { open: true } })
   await flushPromises()
   const refresh = async () => {
@@ -35,9 +43,43 @@ async function mountPanel(failFromStart = false) {
   }
   return { failing: (value: boolean) => { failing = value }, refresh }
 }
+const jobButton = (text: string) =>
+  [...document.body.querySelectorAll('.job-actions button')].find(b => b.textContent?.trim() === text)
 
 const jobs = () => document.body.querySelectorAll('li.job').length
 const hint = () => document.body.querySelector('.tasks-bar .hint')?.textContent ?? ''
+
+describe('TasksPanel：术语表与动作标签', () => {
+  it('任务的流水线有术语表：不管任务在不在跑都显示「术语表」，点击把书和流水线交给页面', async () => {
+    await mountPanel(false, { glossary: true })
+    expect(jobButton('术语表')).toBeTruthy()
+    ;(jobButton('术语表') as HTMLButtonElement).click()
+    await flushPromises()
+    expect(wrapper!.emitted('glossary')).toEqual([['n1', 'jsonl_window']])
+
+    wrapper!.unmount()
+    document.body.innerHTML = ''
+    await mountPanel(false, { glossary: true, item: { status: 'done' } })
+    expect(jobButton('术语表')).toBeTruthy()
+  })
+
+  it('任务的流水线没有术语表：不显示「术语表」', async () => {
+    await mountPanel(false, { glossary: false })
+    expect(jobButton('术语表')).toBeUndefined()
+    expect(jobButton('打开')).toBeTruthy()
+  })
+
+  it('动作（预分析）的标签取流水线声明的名字；拿不到流水线列表时显示动作键', async () => {
+    await mountPanel(false, { glossary: true, item: { mode: 'bootstrap' } })
+    const tags = () => [...document.body.querySelectorAll('.job-title .tag')].map(t => t.textContent?.trim())
+    expect(tags()).toEqual(['预分析', '窗口直译（术语提取）'])
+
+    wrapper!.unmount()
+    document.body.innerHTML = ''
+    await mountPanel(false, { item: { mode: 'bootstrap' } })
+    expect(tags()).toEqual(['bootstrap', '窗口直译（术语提取）'])
+  })
+})
 
 describe('TasksPanel：加载失败时不丢掉已有的列表', () => {
   it('第一次就失败：显示失败提示', async () => {

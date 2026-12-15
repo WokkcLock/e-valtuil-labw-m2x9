@@ -50,12 +50,12 @@ describe('tasks store：发起任务与轮询', () => {
     expect(mock.history.get.length).toBe(before) // 结束后不再轮询
   })
 
-  it('流水线动作（如预分析）不会被记成译文的来源；没有流水线列表时请求里不带 pipeline_name', async () => {
+  it('所选流水线总是作为 pipeline_name 发送；流水线动作（如预分析）不会被记成译文的来源', async () => {
     const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
     mock.onPost('/tasks').reply(() => envelope(started({ mode: 'bootstrap' })))
 
-    await tasks.start('n1', { mode: 'bootstrap' })
-    expect(JSON.parse(mock.history.post[0].data)).toEqual({ novel_id: 'n1', mode: 'bootstrap' })
+    await tasks.start('n1', { pipeline: 'bootstrap_qa', mode: 'bootstrap' })
+    expect(JSON.parse(mock.history.post[0].data)).toEqual({ novel_id: 'n1', pipeline_name: 'bootstrap_qa', mode: 'bootstrap' })
     expect(tasks.jobOf('n1')?.mode).toBe('bootstrap')
     expect(tasks.pipelineOf('n1')).toBeUndefined()
   })
@@ -74,8 +74,8 @@ describe('tasks store：发起任务与轮询', () => {
     mock.onPost('/tasks').reply(() => envelope(started()))
 
     const [a, b] = await Promise.all([
-      tasks.start('n1', { mode: 'translate' }),
-      tasks.start('n1', { mode: 'translate' }),
+      tasks.start('n1', { pipeline: 'jsonl_window', mode: 'translate' }),
+      tasks.start('n1', { pipeline: 'jsonl_window', mode: 'translate' }),
     ])
     expect(mock.history.post.length).toBe(1)
     expect([a, b].filter(Boolean)).toHaveLength(1)
@@ -87,7 +87,7 @@ describe('tasks store：发起任务与轮询', () => {
     mock.onPost('/tasks').reply(() => envelope(started({ status: 'running' })))
     mock.onPost('/tasks/j1/cancel').reply(() => envelope(null))
     mock.onGet('/tasks/j1').reply(() => envelope(detail()))
-    await tasks.start('n1', { mode: 'translate' })
+    await tasks.start('n1', { pipeline: 'jsonl_window', mode: 'translate' })
 
     await tasks.cancel('n1')
 
@@ -102,7 +102,7 @@ describe('tasks store：发起任务与轮询', () => {
     const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
     mock.onPost('/tasks').reply(() => envelope(started()))
     mock.onGet('/tasks/j1').reply(() => envelope(detail()))
-    await tasks.start('n1', { mode: 'translate' })
+    await tasks.start('n1', { pipeline: 'jsonl_window', mode: 'translate' })
     tasks.stopAllPolling()
     const before = mock.history.get.length
     await vi.advanceTimersByTimeAsync(10000)
@@ -177,7 +177,7 @@ describe('tasks store：恢复已有任务', () => {
   it('任务很多时翻页取全，迟到的旧任务轮询结果不会盖掉更新的任务', async () => {
     const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
     mock.onPost('/tasks').reply(() => envelope(started()))
-    await tasks.start('n1', { mode: 'translate' })
+    await tasks.start('n1', { pipeline: 'jsonl_window', mode: 'translate' })
     const firstJob = tasks.jobOf('n1')!
 
     // 之后这本书又跑了一条更新的任务并已结束（比如在别的标签页里发起）

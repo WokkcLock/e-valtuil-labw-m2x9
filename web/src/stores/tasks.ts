@@ -65,14 +65,14 @@ export const useTasksStore = defineStore('tasks', () => {
 
   async function start(
     novelId: string,
-    opts: { pipeline?: string; mode: TaskMode },
+    opts: { pipeline: string; mode: TaskMode },
   ): Promise<StartTaskResult | null> {
     if (starting.value.has(novelId)) return null
     starting.value.add(novelId)
     try {
       const res = await tasksApi.create({
         novel_id: novelId,
-        ...(opts.pipeline ? { pipeline_name: opts.pipeline } : {}),
+        pipeline_name: opts.pipeline,
         mode: opts.mode,
       })
       const job = res.data

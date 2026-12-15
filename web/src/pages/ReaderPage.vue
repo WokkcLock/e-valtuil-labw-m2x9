@@ -2,6 +2,13 @@
   <div class="reader-layout">
     <TocSidebar @select="onSelectChapter" />
     <main class="reader-main">
+      <!-- 这本书有多条流水线的译文时可以换着读；换的是目录和正文的出处，阅读进度不动 -->
+      <div v-if="translations.length > 1" class="reader-bar">
+        <span>流水线</span>
+        <select :value="reader.pipeline" @change="onSwitchPipeline">
+          <option v-for="name in translations" :key="name" :value="name">{{ pipelineLabel(name) }}</option>
+        </select>
+      </div>
       <div v-if="reader.loading" class="loading">加载中…</div>
       <template v-else-if="reader.currentChapter">
         <ReaderContent :chapter="reader.currentChapter" />
@@ -13,12 +20,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useReaderStore } from '../stores/reader'
 import { isActive, useTasksStore } from '../stores/tasks'
+import { usePipelinesStore } from '../stores/pipelines'
 import { novelsApi } from '../api/novels'
+import type { NovelDetail } from '../types'
 import { isReadableStatus } from '../composables/useTranslationStatus'
+import { pipelineLabel } from '../composables/useTaskDisplay'
 import TocSidebar from '../components/TocSidebar.vue'
 import ReaderContent from '../components/ReaderContent.vue'
 import ChapterNav from '../components/ChapterNav.vue'
@@ -26,8 +36,12 @@ import ChapterNav from '../components/ChapterNav.vue'
 const route = useRoute()
 const reader = useReaderStore()
 const tasks = useTasksStore()
+const pipelines = usePipelinesStore()
 const novelId = route.params.novelId as string
 let scrollTimer: ReturnType<typeof setTimeout> | null = null
+const detail = ref<NovelDetail | null>(null)
+// 有译文的流水线
+const translations = computed(() => (detail.value?.translations ?? []).map(t => t.pipeline_name))
 
 async function onSelectChapter(idx: number) {
   await reader.loadChapter(idx)
@@ -35,6 +49,15 @@ async function onSelectChapter(idx: number) {
 }
 async function onPrev() { await reader.prev(); window.scrollTo(0, 0); await reader.saveProgress({ force: true }) }
 async function onNext() { await reader.next(); window.scrollTo(0, 0); await reader.saveProgress({ force: true }) }
+
+// 换一条流水线读：目录按新流水线重拉；正在读的这一章在那边还没译出来就跳到后面第一章能读的
+async function onSwitchPipeline(e: Event) {
+  await reader.switchPipeline((e.target as HTMLSelectElement).value)
+  const idx = reader.currentIdx
+  const target = isReadableStatus(reader.toc[idx]?.translation_status) ? idx : reader.nextReadableIdx(idx) ?? idx
+  await reader.loadChapter(target)
+  window.scrollTo(0, 0)
+}
 
 function onScroll() {
   if (scrollTimer) clearTimeout(scrollTimer)
@@ -64,8 +87,11 @@ onMounted(async () => {
   window.addEventListener('scroll', onScroll, { passive: true })
   // 任务轮询跨页面存活；直接打开阅读器（刷新页面）时在这里补上
   void tasks.bootstrap()
-  const detail = await novelsApi.get(novelId)
-  await reader.resume(novelId, detail.data.title)
+  // 按书卡上选的流水线读（没选过就是有译文的那条 / 上次用的）
+  await pipelines.load()
+  const res = await novelsApi.get(novelId)
+  detail.value = res.data
+  await reader.resume(novelId, res.data.title, pipelines.selected(novelId) ?? '')
 })
 onUnmounted(() => {
   window.removeEventListener('scroll', onScroll)
@@ -77,5 +103,7 @@ onUnmounted(() => {
 <style scoped>
 .reader-layout { display: flex; min-height: 100vh; }
 .reader-main { flex: 1; padding: 40px 32px 80px; }
+.reader-bar { display: flex; justify-content: flex-end; align-items: center; gap: 6px; margin-bottom: 12px; font-size: 12px; color: var(--ink-soft); }
+.reader-bar select { padding: 4px 6px; font-size: 12px; }
 .loading { text-align: center; color: var(--ink-soft); padding: 80px 0; }
 </style>

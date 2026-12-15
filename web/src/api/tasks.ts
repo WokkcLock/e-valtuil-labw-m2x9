@@ -3,8 +3,8 @@ import type { StartTaskResult, TaskDetail, TaskList, TaskMode } from '../types'
 
 export interface StartTaskBody {
   novel_id: string
-  // 不传时由服务端用默认流水线
-  pipeline_name?: string
+  // 必填：必须是已注册的流水线名（服务端缺失 / 空串都返回 400）
+  pipeline_name: string
   // 不传时为普通翻译
   mode?: TaskMode
 }

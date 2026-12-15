@@ -22,14 +22,15 @@ const provider: LlmProvider = {
 // withFlags=false 模拟旧后端：没有 slots / configured
 function pipelines(configured: boolean, withFlags = true): PipelineInfo[] {
   return [{
-    name: 'bootstrap_qa', description: '预分析后逐章精翻', supports_analysis: true,
+    name: 'bootstrap_qa', description: '预分析后逐章精翻', actions: [{ key: 'bootstrap', label: '预分析', description: '只跑预分析' }],
+    capabilities: { glossary: true, glossary_editable: false },
     ...(withFlags ? { slots: [slot('bootstrap', '预分析'), slot('translate', '翻译')], configured } : {}),
   }]
 }
 
 const novel: NovelItem = {
   id: 'n1', title: '测试小说', author: null, format: 'epub', cover_path: null, filesize_bytes: 0,
-  folder_id: null, created_at: 0, chapter_total: 10, chapter_translated: 0, chapter_pending: 10,
+  folder_id: null, created_at: 0, chapter_total: 10, translations: [],
 }
 
 let wrapper: VueWrapper | null = null
@@ -118,7 +119,7 @@ describe('BookCard：流水线没装载 LLM 时拦住任务', () => {
   it('configured=false：发起任务的按钮都禁用，并给出设置页链接', async () => {
     const { wrapper, button } = await mountCard(pipelines(false))
     expect(button('开始翻译')!.attributes('disabled')).toBeDefined()
-    expect(button('训练')!.attributes('disabled')).toBeDefined()
+    expect(button('预分析')!.attributes('disabled')).toBeDefined()
     // 阅读 / 删除 / 术语表不受影响
     expect(button('删除')!.attributes('disabled')).toBeUndefined()
     const link = wrapper.find('a[href="/settings"]')
@@ -129,7 +130,7 @@ describe('BookCard：流水线没装载 LLM 时拦住任务', () => {
   it('configured=true：正常发起', async () => {
     const { mock, button } = await mountCard(pipelines(true))
     expect(button('开始翻译')!.attributes('disabled')).toBeUndefined()
-    expect(button('训练')!.attributes('disabled')).toBeUndefined()
+    expect(button('预分析')!.attributes('disabled')).toBeUndefined()
     await button('开始翻译')!.trigger('click')
     await flushPromises()
     expect(mock.history.post).toHaveLength(1)

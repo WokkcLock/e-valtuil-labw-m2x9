@@ -19,11 +19,12 @@
 import { computed } from 'vue'
 import { useReaderStore } from '../stores/reader'
 import { isActive, useTasksStore } from '../stores/tasks'
-import { isAnalysisPhase } from '../composables/useTranslationStatus'
-import { modeLabel, pipelineLabel, stageProgressText } from '../composables/useTaskDisplay'
+import { usePipelinesStore } from '../stores/pipelines'
+import { modeLabel, pipelineLabel, stageProgressText, stageLabel } from '../composables/useTaskDisplay'
 
 const reader = useReaderStore()
 const tasks = useTasksStore()
+const pipelines = usePipelinesStore()
 const emit = defineEmits<{ select: [idx: number] }>()
 
 // 圆点：绿 = 已有译文，黄 = 正在翻译，灰 = 还没有
@@ -48,9 +49,10 @@ const jobLine = computed(() => {
   const j = job.value
   if (!j || !isActive(j.status)) return ''
   if (j.status === 'queued') return '排队中'
-  const what = isAnalysisPhase(j) ? '预分析' : '翻译'
+  // 阶段叫法（预分析中 / 提取术语中 / 翻译中）由任务上报的 stage 决定，动作名用流水线声明的 label
+  const info = pipelines.items.find(p => p.name === j.pipeline_name) ?? null
   const progress = stageProgressText(j)
-  return `${what}中 · ${pipelineLabel(j.pipeline_name)}${j.mode === 'analyze' ? `（${modeLabel(j.mode)}）` : ''}${progress ? ` · ${progress}` : ''}`
+  return [stageLabel(j), pipelineLabel(j.pipeline_name), modeLabel(j.mode, info), progress].filter(Boolean).join(' · ')
 })
 </script>
 
