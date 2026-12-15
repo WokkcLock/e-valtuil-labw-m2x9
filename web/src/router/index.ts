@@ -6,6 +6,7 @@ const router = createRouter({
     { path: '/login', name: 'login', component: () => import('../pages/LoginPage.vue'), meta: { public: true } },
     { path: '/register', name: 'register', component: () => import('../pages/RegisterPage.vue'), meta: { public: true } },
     { path: '/', name: 'library', component: () => import('../pages/LibraryPage.vue') },
+    { path: '/settings', name: 'settings', component: () => import('../pages/SettingsPage.vue') },
     { path: '/read/:novelId', name: 'reader', component: () => import('../pages/ReaderPage.vue'), props: true },
   ],
 })

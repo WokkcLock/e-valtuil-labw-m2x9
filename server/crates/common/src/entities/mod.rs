@@ -11,4 +11,6 @@ pub mod reading_progress;
 pub mod series;
 pub mod sessions;
 pub mod translation_jobs;
+pub mod user_llm_providers;
+pub mod user_pipeline_bindings;
 pub mod users;

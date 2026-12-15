@@ -378,7 +378,7 @@ async fn run_profile(
             let ctx = PipelineRunContext {
                 db: conn.clone(),
                 config: Arc::clone(&cfg),
-                llm_client: Arc::clone(&llm),
+                llm: translate::pipeline::LlmSlots::uniform(Arc::clone(&llm)),
                 novel_id: novel_id.clone(),
                 job_id: format!("bench_{}_{}", pipeline.name(), ts),
                 options: PipelineRunOptions {

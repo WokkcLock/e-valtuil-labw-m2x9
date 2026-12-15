@@ -9,4 +9,5 @@ pub mod parser;
 pub mod pipeline_state;
 pub mod splitter;
 pub mod storage;
+pub mod user_llm;
 pub mod utils;

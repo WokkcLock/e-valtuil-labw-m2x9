@@ -98,8 +98,10 @@ timeout_seconds = 1
     let config = llm_cfg
         .to_translation_config("dummy", "bootstrap_qa")
         .expect("build dummy config");
-    let client =
-        crate::llm_client::LlmClient::with_provider_default_model(config.active_provider());
+    let (_, provider) = llm_cfg
+        .resolve_provider(Some("dummy"))
+        .expect("resolve dummy provider");
+    let client = crate::llm_client::LlmClient::with_provider_default_model(provider.clone());
     (std::sync::Arc::new(client), std::sync::Arc::new(config))
 }
 

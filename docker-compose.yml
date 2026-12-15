@@ -19,6 +19,6 @@ services:
       BOOTSTRAP_DEFAULT_PASSWORD: ${BOOTSTRAP_DEFAULT_PASSWORD:-}
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
-      - ./runtime-data:/app/data
+      - ./server/runtime-data:/app/runtime-data
       - ./server/backend-config.toml:/app/backend-config.toml:ro
     restart: unless-stopped

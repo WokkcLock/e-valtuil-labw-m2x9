@@ -42,7 +42,7 @@ use crate::contract::{
     ChapterTranslationOutput, load_pending_story_chapters, load_story_chapters, mark_job_done,
     persist_chapter_translation, report_job_progress, set_job_status,
 };
-use crate::pipeline::{AnalysisTerm, PipelineRunContext, TranslationPipeline};
+use crate::pipeline::{AnalysisTerm, LlmSlot, PipelineRunContext, TranslationPipeline};
 use crate::pipelines::jsonl_window::glossary::evidence::Corpus;
 use crate::pipelines::jsonl_window::glossary::extract::{
     GlossarySink, extract_glossary, is_extraction_finished,
@@ -85,13 +85,21 @@ impl TranslationPipeline for JsonlWindowPipeline {
         "窗口切块并发直译：全书按 token 预算切块并发翻译，失败块对半重试；翻译前做固定轮次的术语提取"
     }
 
+    fn llm_slots(&self) -> Vec<LlmSlot> {
+        vec![LlmSlot::TRANSLATE, LlmSlot::GLOSSARY]
+    }
+
     async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()> {
         let span = tracing::info_span!(
             "task",
             task_id = %ctx.job_id,
             pipeline = self.name()
         );
-        execute(ctx, ctx.llm_client.as_ref()).instrument(span).await
+        let translate = ctx.llm.client(&LlmSlot::TRANSLATE)?;
+        let glossary = ctx.llm.client(&LlmSlot::GLOSSARY)?;
+        execute(ctx, translate.as_ref(), glossary.as_ref())
+            .instrument(span)
+            .await
     }
 
     fn supports_analysis(&self) -> bool {
@@ -128,8 +136,12 @@ impl TranslationPipeline for JsonlWindowPipeline {
     }
 }
 
-/// 一次完整运行。`completer` 单独传入，测试里可以换成不联网的桩。
-pub(crate) async fn execute(ctx: &PipelineRunContext, completer: &dyn Completer) -> AppResult<()> {
+/// 一次完整运行。`translate` 与 `glossary` 两个 completer 单独传入，测试里可以换成不联网的桩。
+pub(crate) async fn execute(
+    ctx: &PipelineRunContext,
+    translate: &dyn Completer,
+    glossary: &dyn Completer,
+) -> AppResult<()> {
     let params = JsonlWindowParams::from_value(&ctx.options.params)?;
     let target_language = params
         .target_language
@@ -150,7 +162,7 @@ pub(crate) async fn execute(ctx: &PipelineRunContext, completer: &dyn Completer)
 
     // 2. 术语。只跑预分析的任务到这里为止，不改任何章节
     set_job_status(db, &ctx.job_id, premium_job_status::BOOTSRAP).await?;
-    let glossary = build_glossary(ctx, completer, &params, &target_language, &runs).await?;
+    let glossary = build_glossary(ctx, glossary, &params, &target_language, &runs).await?;
     if ctx.options.bootstrap_only {
         tracing::info!("jsonl_window: bootstrap_only requested, stopping after glossary");
         return Ok(());
@@ -172,7 +184,7 @@ pub(crate) async fn execute(ctx: &PipelineRunContext, completer: &dyn Completer)
     let outcome = run_waves(
         &mut runs,
         queue,
-        completer,
+        translate,
         &templates,
         &glossary,
         &ctx.cancel,
@@ -667,7 +679,7 @@ mod tests {
             PipelineRunContext {
                 db: self.db.clone(),
                 config: Arc::clone(&self.config),
-                llm_client: Arc::clone(&self.llm),
+                llm: crate::pipeline::LlmSlots::uniform(Arc::clone(&self.llm)),
                 novel_id: self.novel_id.clone(),
                 job_id: self.job_id.clone(),
                 options,
@@ -862,6 +874,7 @@ mod tests {
                 options(params_json(serde_json::json!({}))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("run");
@@ -1019,6 +1032,7 @@ mod tests {
                 options(params_json(serde_json::json!({ "concurrency": 1 }))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect_err("重试预算用尽后运行失败");
@@ -1056,6 +1070,7 @@ mod tests {
                 options(params_json(serde_json::json!({ "concurrency": 1 }))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("second run");
@@ -1125,6 +1140,7 @@ mod tests {
                 }))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("cancel is not an error");
@@ -1181,6 +1197,7 @@ mod tests {
         execute(
             &harness.ctx(token, options(params_json(serde_json::json!({})))),
             &completer,
+                &completer,
         )
         .await
         .expect("cancel is not an error");
@@ -1228,9 +1245,11 @@ mod tests {
         ));
         analyze.bootstrap_only = true;
 
+        let echo = echo_completer();
         execute(
             &harness.ctx(CancellationToken::new(), analyze),
-            &echo_completer(),
+            &echo,
+            &echo,
         )
         .await
         .expect("analyze only run");
@@ -1281,6 +1300,7 @@ mod tests {
                 options(params_json(serde_json::json!({}))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("run");
@@ -1325,6 +1345,7 @@ mod tests {
                 options(params_json(serde_json::json!({}))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("first run");
@@ -1359,6 +1380,7 @@ mod tests {
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only.clone()),
             &completer,
+                &completer,
         )
         .await
         .expect("bootstrap only");
@@ -1381,6 +1403,7 @@ mod tests {
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only.clone()),
             &completer,
+                &completer,
         )
         .await
         .expect("bootstrap only again");
@@ -1396,6 +1419,7 @@ mod tests {
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only),
             &completer,
+                &completer,
         )
         .await
         .expect("forced");
@@ -1439,6 +1463,7 @@ mod tests {
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only),
             &completer,
+                &completer,
         )
         .await
         .expect("bootstrap only");
@@ -1493,7 +1518,7 @@ mod tests {
         let mut options = options(params_json(serde_json::json!({})));
         options.target_chapters = Some(vec![1]);
 
-        execute(&harness.ctx(CancellationToken::new(), options), &completer)
+        execute(&harness.ctx(CancellationToken::new(), options), &completer, &completer)
             .await
             .expect("run");
 
@@ -1591,7 +1616,7 @@ mod tests {
         ));
         options.target_chapters = Some(vec![0]);
 
-        execute(&harness.ctx(CancellationToken::new(), options), &completer)
+        execute(&harness.ctx(CancellationToken::new(), options), &completer, &completer)
             .await
             .expect("run");
 
@@ -1650,6 +1675,7 @@ mod tests {
                 options(params_json(serde_json::json!({}))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("run");
@@ -1720,6 +1746,7 @@ mod tests {
                 )),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("second run");
@@ -1756,6 +1783,7 @@ mod tests {
                 options(params_json(serde_json::json!({}))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect_err("transport failure must abort");
@@ -1800,6 +1828,7 @@ mod tests {
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only),
             &completer,
+                &completer,
         )
         .await
         .expect("analysis only");
@@ -1859,6 +1888,7 @@ mod tests {
                 options(params_json(serde_json::json!({}))),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("translate");
@@ -1945,6 +1975,7 @@ mod tests {
                 options(serde_json::json!({ "input_token_limt": 512 })),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect_err("unknown params must fail");
@@ -1985,6 +2016,7 @@ mod tests {
                 )),
             ),
             &completer,
+                &completer,
         )
         .await
         .expect("run");

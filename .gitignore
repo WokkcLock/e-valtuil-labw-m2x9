@@ -4,8 +4,8 @@
 node_modules/
 web/dist/
 data/
-runtime-data/*
-!runtime-data/.gitkeep
+server/runtime-data/*
+!server/runtime-data/.gitkeep
 *.db
 *.db-shm
 *.db-wal

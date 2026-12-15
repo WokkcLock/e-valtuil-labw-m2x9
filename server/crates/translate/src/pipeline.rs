@@ -33,7 +33,7 @@
 //!   [`TranslationPipeline::analysis_terms`] 交出预分析得到的术语。两者都有默认实现，接口层不读流水线私有状态。
 //! - **取消协作**：在关键检查点检查 `ctx.cancel.is_cancelled()`，被取消时提交已完成部分后尽快安全退出。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -130,11 +130,77 @@ impl Default for PipelineRunOptions {
     }
 }
 
+/// 流水线声明的一个 LLM 槽位：流水线说明自己需要几种模型能力，用户在设置页逐槽装载自己的 provider。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlmSlot {
+    /// 槽位标识（同一流水线内唯一，也是 `user_pipeline_bindings.slot` 的值）
+    pub key: &'static str,
+    /// 界面显示名
+    pub label: &'static str,
+    /// 这个槽位做什么、对模型有什么要求
+    pub description: &'static str,
+}
+
+impl LlmSlot {
+    /// 正文翻译与修复，所有流水线都有
+    pub const TRANSLATE: LlmSlot = LlmSlot {
+        key: "translate",
+        label: "翻译",
+        description: "章节正文翻译与 QA 修复",
+    };
+    /// 全书抽样预分析
+    pub const BOOTSTRAP: LlmSlot = LlmSlot {
+        key: "bootstrap",
+        label: "预分析",
+        description: "全书抽样预分析（人物、文风、术语约束）",
+    };
+    /// 翻译前的术语提取
+    pub const GLOSSARY: LlmSlot = LlmSlot {
+        key: "glossary",
+        label: "术语提取",
+        description: "翻译前从原文提取术语表",
+    };
+}
+
+/// 一个任务运行时可用的 LLM 客户端，按槽位 key 索引（见 [`ProviderResolver`](crate::provider_resolver::ProviderResolver)）。
+#[derive(Clone)]
+pub struct LlmSlots {
+    clients: HashMap<String, Arc<LlmClient>>,
+    /// 兜底：槽位没单独装载时用它（bench / 测试用同一个客户端填满所有槽位）
+    fallback: Option<Arc<LlmClient>>,
+}
+
+impl LlmSlots {
+    /// 所有槽位共用同一个客户端
+    pub fn uniform(client: Arc<LlmClient>) -> Self {
+        Self { clients: HashMap::new(), fallback: Some(client) }
+    }
+
+    /// 按槽位装载；key 应来自 [`TranslationPipeline::llm_slots`]，缺的槽位在取用时报错。
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, Arc<LlmClient>)>) -> Self {
+        Self { clients: pairs.into_iter().collect(), fallback: None }
+    }
+
+    pub fn get(&self, key: &str) -> Option<Arc<LlmClient>> {
+        self.clients.get(key).cloned().or_else(|| self.fallback.clone())
+    }
+
+    /// 取槽位客户端；没装载 → BadRequest（调用方一般在任务开始前已经校验过）
+    pub fn client(&self, slot: &LlmSlot) -> AppResult<Arc<LlmClient>> {
+        self.get(slot.key).ok_or_else(|| {
+            common::error::AppError::BadRequest(format!(
+                "LLM slot '{}' ({}) is not configured for this job",
+                slot.key, slot.label
+            ))
+        })
+    }
+}
+
 /// 传给 [`TranslationPipeline::run`] 的完整运行时上下文。
 pub struct PipelineRunContext {
     pub db: DatabaseConnection,
     pub config: Arc<Config>,
-    pub llm_client: Arc<LlmClient>,
+    pub llm: LlmSlots,
     pub novel_id: String,
     pub job_id: String,
     pub options: PipelineRunOptions,
@@ -149,6 +215,12 @@ pub trait TranslationPipeline: Send + Sync {
 
     /// 简短说明该流水线的策略特点，用于日志、清单与报告展示。
     fn description(&self) -> &'static str;
+
+    /// 该流水线需要的 LLM 槽位；默认只要一个正文翻译槽位。用户需在设置页为每个槽位装载自己的 provider，
+    /// 任务开始时由 `ProviderResolver` 按槽位组装客户端。
+    fn llm_slots(&self) -> Vec<LlmSlot> {
+        vec![LlmSlot::TRANSLATE]
+    }
 
     /// 执行流水线，按模块顶部文档的 DB 契约读写结果。
     async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()>;

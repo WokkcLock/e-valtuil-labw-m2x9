@@ -9,29 +9,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
-use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use common::config::Config;
 use common::constants::{
     chapter_kind, chapter_section_status, chapter_status, premium_job_status,
 };
 use common::error::AppResult;
-use crate::llm_client::LlmClient;
-use crate::pipeline::{AnalysisTerm, PipelineRunContext, PipelineRunOptions, TranslationPipeline};
+use crate::pipeline::{AnalysisTerm, LlmSlot, PipelineRunContext, TranslationPipeline};
 use crate::pipelines::bootstrap_qa::bootstrap::BootStrapNode;
 use crate::pipelines::bootstrap_qa::orchestrator::Orchestrator;
-
-/// 断点续跑选项
-pub struct ResumeOptions {
-    /// true: 入口层先把 failed section 重置为 no_translate 再续跑（重试失败段）
-    pub retry_failed: bool,
-}
-impl Default for ResumeOptions {
-    fn default() -> Self {
-        Self { retry_failed: false }
-    }
-}
 
 /// 现行精翻流水线的统一契约实现（注册名 `"bootstrap_qa"`）。
 ///
@@ -46,6 +32,10 @@ impl TranslationPipeline for BootstrapQaPipeline {
 
     fn description(&self) -> &'static str {
         "现行精翻流水线：全书抽样 Bootstrap + 逐章分段翻译 + 规则 QA/Repair"
+    }
+
+    fn llm_slots(&self) -> Vec<LlmSlot> {
+        vec![LlmSlot::BOOTSTRAP, LlmSlot::TRANSLATE]
     }
 
     async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()> {
@@ -75,7 +65,7 @@ impl TranslationPipeline for BootstrapQaPipeline {
             // 2. bootstrap：总调 do_bootstrap，按 checkpoint.bootstrap_completed 幂等跳过已完成
             let node = BootStrapNode::new(
                 ctx.db.clone(),
-                Arc::clone(&ctx.llm_client),
+                ctx.llm.client(&LlmSlot::BOOTSTRAP)?,
                 Arc::clone(&ctx.config),
             );
             let job = node.get_or_create_job(&ctx.novel_id).await?;
@@ -103,7 +93,7 @@ impl TranslationPipeline for BootstrapQaPipeline {
             // 3. 翻译续跑（支持 target_chapters 切片过滤，每章完成后同步进度）
             let orch = Orchestrator::new(
                 ctx.db.clone(),
-                Arc::clone(&ctx.llm_client),
+                ctx.llm.client(&LlmSlot::TRANSLATE)?,
                 Arc::clone(&ctx.config),
             );
             orch.resume_selected_chapters_with_job(
@@ -197,44 +187,6 @@ impl TranslationPipeline for BootstrapQaPipeline {
             .exec(db)
             .await?;
         Ok(())
-    }
-}
-
-/// 精翻 pipeline 入口（面向 `worker.rs` 的有状态轻量封装，内部直接委托给 [`BootstrapQaPipeline`]）。
-pub struct PremiumPipeline {
-    db: DatabaseConnection,
-    llm_client: Arc<LlmClient>,
-    config: Arc<Config>,
-}
-
-impl PremiumPipeline {
-    pub fn new(db: DatabaseConnection, config: Arc<Config>, llm_client: Arc<LlmClient>) -> Self {
-        PremiumPipeline { db, config, llm_client }
-    }
-
-    /// 统一入口：委托给 [`BootstrapQaPipeline`] 执行全书断点续跑。
-    pub async fn resume(
-        &self,
-        novel_id: &str,
-        options: &ResumeOptions,
-        cancel: CancellationToken,
-        job_id: &str,
-    ) -> AppResult<()> {
-        let ctx = PipelineRunContext {
-            db: self.db.clone(),
-            config: Arc::clone(&self.config),
-            llm_client: Arc::clone(&self.llm_client),
-            novel_id: novel_id.to_string(),
-            job_id: job_id.to_string(),
-            options: PipelineRunOptions {
-                retry_failed: options.retry_failed,
-                target_chapters: None,
-                bootstrap_only: false,
-                params: serde_json::Value::Object(Default::default()),
-            },
-            cancel,
-        };
-        BootstrapQaPipeline.run(&ctx).await
     }
 }
 
@@ -1136,7 +1088,7 @@ mod resume_helpers_tests {
     async fn cancelled_pipeline_run_and_mark_job_done_preserve_cancelled_status() {
         use crate::test_support::dummy_llm_and_config;
         use super::BootstrapQaPipeline;
-        use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
+        use crate::pipeline::{LlmSlots, PipelineRunContext, PipelineRunOptions, TranslationPipeline};
         use crate::pipelines::bootstrap_qa::bootstrap::CheckpointState;
         use tokio_util::sync::CancellationToken;
 
@@ -1179,7 +1131,7 @@ mod resume_helpers_tests {
         let ctx_cancelled = PipelineRunContext {
             db: db.clone(),
             config: std::sync::Arc::clone(&config),
-            llm_client: std::sync::Arc::clone(&llm_client),
+            llm: LlmSlots::uniform(std::sync::Arc::clone(&llm_client)),
             novel_id: novel_id.clone(),
             job_id: job_active.clone(),
             options: PipelineRunOptions::default(),
@@ -1200,7 +1152,7 @@ mod resume_helpers_tests {
         let ctx_race = PipelineRunContext {
             db: db.clone(),
             config: std::sync::Arc::clone(&config),
-            llm_client: std::sync::Arc::clone(&llm_client),
+            llm: LlmSlots::uniform(std::sync::Arc::clone(&llm_client)),
             novel_id: novel_id.clone(),
             job_id: job_cancelled.clone(),
             options: PipelineRunOptions::default(),
@@ -1221,7 +1173,7 @@ mod resume_helpers_tests {
         let ctx_ok = PipelineRunContext {
             db: db.clone(),
             config,
-            llm_client,
+            llm: LlmSlots::uniform(llm_client),
             novel_id: novel_id.clone(),
             job_id: job_active.clone(),
             options: PipelineRunOptions::default(),
@@ -1265,7 +1217,7 @@ mod resume_helpers_tests {
     async fn bootstrap_qa_pipeline_run_lazily_initializes_sections_and_reports_progress() {
         use crate::test_support::dummy_llm_and_config;
         use super::BootstrapQaPipeline;
-        use crate::pipeline::{PipelineRunContext, PipelineRunOptions, TranslationPipeline};
+        use crate::pipeline::{LlmSlots, PipelineRunContext, PipelineRunOptions, TranslationPipeline};
         use crate::pipelines::bootstrap_qa::bootstrap::CheckpointState;
         use tokio_util::sync::CancellationToken;
 
@@ -1362,7 +1314,7 @@ mod resume_helpers_tests {
         let ctx = PipelineRunContext {
             db: db.clone(),
             config,
-            llm_client,
+            llm: LlmSlots::uniform(llm_client),
             novel_id: novel_id.clone(),
             job_id: job_id.clone(),
             options: PipelineRunOptions {

@@ -61,14 +61,14 @@ COPY --from=frontend-builder /app/web/dist ./web/dist
 COPY server/backend-config.toml ./backend-config.toml
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
-RUN mkdir -p /app/data
+RUN mkdir -p /app/runtime-data
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENV BACKEND_CONFIG_PATH=/app/backend-config.toml
 
 EXPOSE 8080
 
-VOLUME ["/app/data"]
+VOLUME ["/app/runtime-data"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["./app"]

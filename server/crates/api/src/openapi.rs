@@ -10,7 +10,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    // 28 个 handler：auth(6) + novel(11) + pipeline(2) + reader(4) + task_man(5)
+    // 35 个 handler：auth(6) + novel(11) + pipeline(2) + llm(7) + reader(4) + task_man(5)
     paths(
         // auth
         crate::auth::handlers::register_send_code,
@@ -34,6 +34,14 @@ use utoipa::OpenApi;
         // pipeline
         crate::pipeline::handlers::list_pipelines,
         crate::pipeline::handlers::glossary,
+        // llm（设置页：provider / 装载）
+        crate::llm::handlers::list_providers,
+        crate::llm::handlers::create_provider,
+        crate::llm::handlers::update_provider,
+        crate::llm::handlers::delete_provider,
+        crate::llm::handlers::test_provider,
+        crate::llm::handlers::list_bindings,
+        crate::llm::handlers::put_bindings,
         // reader
         crate::reader::handlers::get_toc,
         crate::reader::handlers::get_chapter_translation,
@@ -62,9 +70,20 @@ use utoipa::OpenApi;
         crate::novel::models::MoveToFolderRequest,
         // pipeline
         crate::pipeline::models::PipelineItem,
+        crate::pipeline::models::PipelineSlot,
         crate::pipeline::models::PipelineListResponse,
         crate::pipeline::models::GlossaryTerm,
         crate::pipeline::models::GlossaryResponse,
+        // llm
+        crate::llm::models::ProviderBody,
+        crate::llm::models::ProviderBindingRef,
+        crate::llm::models::ProviderItem,
+        crate::llm::models::ProviderListResponse,
+        crate::llm::models::TestResponse,
+        crate::llm::models::BindingItem,
+        crate::llm::models::BindingListResponse,
+        crate::llm::models::BindingInput,
+        crate::llm::models::PutBindingsBody,
         // reader
         crate::reader::models::TocItem,
         crate::reader::models::TocResponse,
@@ -83,6 +102,7 @@ use utoipa::OpenApi;
         (name = "认证", description = "注册/登录/登出/session/公开配置"),
         (name = "小说管理", description = "上传/列表/详情/删除/下载/封面/文件夹"),
         (name = "流水线", description = "可用的翻译流水线与术语表（预分析结果）"),
+        (name = "LLM 配置", description = "用户自己的 LLM provider、连通性测试与流水线装载"),
         (name = "阅读", description = "目录/章节正文/阅读进度"),
         (name = "任务管理", description = "翻译任务的创建（翻译/训练/重译）/详情/列表/取消/删除"),
     ),

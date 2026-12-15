@@ -65,3 +65,7 @@ pub fn new_glossary_proposal_id() -> String {
 pub fn new_audit_log_id() -> String {
     prefixed("al")
 }
+
+pub fn new_llm_provider_id() -> String {
+    prefixed("lp")
+}

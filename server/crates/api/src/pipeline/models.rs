@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+/// 流水线的一个 LLM 槽位：装载时每个槽位各选一条 provider（和 model）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PipelineSlot {
+    /// 槽位 key，PUT /llm/bindings/{pipeline_name} 时原样回传
+    pub key: String,
+    /// 中文名
+    pub label: String,
+    /// 这个槽位做什么
+    pub description: String,
+}
+
 /// 一条已注册的翻译流水线。
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PipelineItem {
@@ -10,6 +21,10 @@ pub struct PipelineItem {
     pub description: String,
     /// 是否包含可单独运行的预分析阶段（能接 `analyze` 模式的任务）
     pub supports_analysis: bool,
+    /// 这条流水线需要的 LLM 槽位
+    pub slots: Vec<PipelineSlot>,
+    /// 当前用户是否已给每个槽位都装载了 provider（未就绪的流水线不能创建任务）
+    pub configured: bool,
 }
 
 /// GET /pipelines 的响应。

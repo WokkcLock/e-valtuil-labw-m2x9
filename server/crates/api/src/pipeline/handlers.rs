@@ -42,20 +42,37 @@ pub(crate) fn resolve_pipeline_name(
 )]
 pub async fn list_pipelines(
     State(state): State<AppState>,
-    _auth_user: AuthUser,
+    auth_user: AuthUser,
 ) -> AppResult<Response> {
     let registry = default_registry();
-    let items = registry
-        .list()
-        .into_iter()
-        .map(|(name, description)| PipelineItem {
+    let user_id = auth_user.user.id;
+    let mut items = Vec::new();
+    for (name, description) in registry.list() {
+        let pipeline = registry
+            .get_if_registered(name)
+            .expect("listed pipeline is registered");
+        // 装载是否齐全由 ProviderResolver 判定（与任务开始时同一套规则）
+        let configured = state
+            .resolver
+            .resolve(&state.db, &user_id, pipeline.as_ref())
+            .await
+            .is_ok();
+        items.push(PipelineItem {
             name: name.to_owned(),
             description: description.to_owned(),
-            supports_analysis: registry
-                .get_if_registered(name)
-                .is_some_and(|pipeline| pipeline.supports_analysis()),
-        })
-        .collect();
+            supports_analysis: pipeline.supports_analysis(),
+            slots: pipeline
+                .llm_slots()
+                .into_iter()
+                .map(|s| PipelineSlot {
+                    key: s.key.to_owned(),
+                    label: s.label.to_owned(),
+                    description: s.description.to_owned(),
+                })
+                .collect(),
+            configured,
+        });
+    }
     let active = resolve_pipeline_name(None, &state.config.active_pipeline)?;
     Ok(ApiResponse::success_with(PipelineListResponse {
         active,

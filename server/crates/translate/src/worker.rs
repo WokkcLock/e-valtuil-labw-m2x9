@@ -12,10 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 use tracing::Instrument;
 
-use crate::llm_client::LlmClient;
 use crate::pipeline::{
-    JobMode, PipelineRunContext, PipelineRunOptions, TranslationPipeline, pipeline_name_for_job,
+    JobMode, LlmSlots, PipelineRunContext, PipelineRunOptions, TranslationPipeline, pipeline_name_for_job,
 };
+use crate::provider_resolver::ProviderResolver;
 use common::config::Config;
 use common::constants::premium_job_status;
 use common::entities::translation_jobs as J;
@@ -100,12 +100,12 @@ pub type CancelRegistry = Arc<RwLock<HashMap<String, CancellationToken>>>;
 pub async fn run_job(
     db: DatabaseConnection,
     config: Arc<Config>,
-    llm_client: Arc<LlmClient>,
+    resolver: Arc<ProviderResolver>,
     registry: Arc<crate::pipeline::PipelineRegistry>,
     job_id: String,
     cancel_registry: CancelRegistry,
 ) {
-    run_job_inner(db, config, llm_client, registry, job_id, cancel_registry).await;
+    run_job_inner(db, config, resolver, registry, job_id, cancel_registry).await;
 }
 
 /// 按任务登记的名称找出执行器。
@@ -144,7 +144,7 @@ pub fn resolve_job_pipeline(
 async fn run_job_inner(
     db: DatabaseConnection,
     config: Arc<Config>,
-    llm_client: Arc<LlmClient>,
+    resolver: Arc<ProviderResolver>,
     registry: Arc<crate::pipeline::PipelineRegistry>,
     job_id: String,
     cancel_registry: CancelRegistry,
@@ -202,6 +202,28 @@ async fn run_job_inner(
         return;
     };
 
+    // 按用户在设置页的装载组装各槽位的 LLM 客户端；装载不完整 → 任务直接 FAILED
+    let llm = match resolver.resolve(&db, &job.user_id, pipeline.as_ref()).await {
+        Ok(slots) => slots,
+        Err(err) => {
+            tracing::error!(
+                job_id,
+                pipeline = %job.pipeline_name,
+                error = %err,
+                "pipeline LLM slots not configured, marking job failed"
+            );
+            let now = chrono::Utc::now().timestamp();
+            let _ = J::Entity::update_many()
+                .col_expr(J::Column::Status, Expr::value(premium_job_status::FAILED))
+                .col_expr(J::Column::UpdatedAt, Expr::value(now))
+                .filter(J::Column::Id.eq(&job_id))
+                .exec(&db)
+                .await;
+            cancel_registry.write().await.remove(&job_id);
+            return;
+        }
+    };
+
     let span = tracing::info_span!(
         "task",
         task_id = %job_id,
@@ -211,7 +233,7 @@ async fn run_job_inner(
     run_claimed_job(
         db,
         config,
-        llm_client,
+        llm,
         pipeline,
         job,
         cancel,
@@ -252,7 +274,7 @@ async fn clear_for_retranslation(
 async fn run_claimed_job(
     db: DatabaseConnection,
     config: Arc<Config>,
-    llm_client: Arc<LlmClient>,
+    llm: LlmSlots,
     pipeline: Arc<dyn TranslationPipeline>,
     job: J::Model,
     cancel: CancellationToken,
@@ -274,7 +296,7 @@ async fn run_claimed_job(
             let ctx = PipelineRunContext {
                 db: db.clone(),
                 config,
-                llm_client,
+                llm,
                 novel_id: job.novel_id,
                 job_id: job_id.clone(),
                 options: run_options_for(mode),
@@ -513,6 +535,7 @@ mod recover_tests {
 #[cfg(test)]
 mod run_job_tests {
     use super::*;
+    use crate::llm_client::LlmClient;
     use crate::pipeline::{PipelineRegistry, PipelineRunContext, TranslationPipeline};
     use crate::test_support::{
         dummy_llm_and_config, insert_novel, insert_premium_job, setup_test_db,
@@ -704,6 +727,7 @@ mod run_job_tests {
         db: DatabaseConnection,
         novel_id: String,
         config: Arc<Config>,
+        resolver: Arc<ProviderResolver>,
         llm: Arc<LlmClient>,
         registry: Arc<PipelineRegistry>,
         bootstrap_calls: Calls,
@@ -719,6 +743,7 @@ mod run_job_tests {
             let novel_id = format!("n_{}", Uuid::now_v7());
             insert_novel(&db, &novel_id).await;
             let (llm, config) = dummy_llm_and_config();
+            let resolver = Arc::new(ProviderResolver::fixed(Arc::clone(&llm)));
             let mut config = (*config).clone();
             config.active_pipeline = active_pipeline.to_owned();
 
@@ -737,6 +762,7 @@ mod run_job_tests {
                 db,
                 novel_id,
                 config: Arc::new(config),
+                resolver,
                 llm,
                 registry: Arc::new(registry),
                 bootstrap_calls,
@@ -784,7 +810,7 @@ mod run_job_tests {
             run_job(
                 self.db.clone(),
                 Arc::clone(&self.config),
-                Arc::clone(&self.llm),
+                Arc::clone(&self.resolver),
                 Arc::clone(&self.registry),
                 job_id.to_owned(),
                 Arc::clone(&cancel_registry),
@@ -1071,7 +1097,7 @@ mod run_job_tests {
         run_claimed_job(
             fixture.db.clone(),
             Arc::clone(&fixture.config),
-            Arc::clone(&fixture.llm),
+            LlmSlots::uniform(Arc::clone(&fixture.llm)),
             registry.get("jsonl_window").expect("probing pipeline"),
             job,
             cancel,

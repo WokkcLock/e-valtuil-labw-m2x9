@@ -11,38 +11,20 @@
 #[path = "contract/pipeline_ui.rs"]
 mod pipeline_ui;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use api::{ApiDoc, AppState, build_api_router};
 use axum_test::TestServer;
-use common::config::{Config, LlmProviderConfig, ProviderKind};
+use axum_test::http::header::COOKIE;
+use axum_test::http::Method;
+use common::config::{Config, LlmProviderConfig};
 use serde_json::Value;
+use translate::llm_client::LlmClient;
+use translate::provider_resolver::ProviderResolver;
 use translate::worker::{CancelRegistry, JobQueue};
 use utoipa::OpenApi;
 
 fn test_config() -> Config {
-    let mut providers = HashMap::new();
-    providers.insert(
-        "test".to_string(),
-        LlmProviderConfig {
-            kind: ProviderKind::OpenaiChat,
-            api_key: "test-key".into(),
-            base_url: "http://127.0.0.1:9/v1".into(),
-            chat_path: "/chat/completions".into(),
-            headers: HashMap::new(),
-            timeout_seconds: 10,
-            stream: false,
-            default_model: "test-model".into(),
-            default_temperature: 0.3,
-            models: HashMap::new(),
-            bootstrap_segment_size: 20000,
-            translation_segment_size: 8000,
-            rate_limit_per_min: None,
-            max_concurrency: None,
-        },
-    );
-
     Config {
         log_level: "warn".into(),
         app_host: "127.0.0.1".into(),
@@ -63,8 +45,6 @@ fn test_config() -> Config {
         smtp_password: String::new(),
         smtp_from: String::new(),
         smtp_use_starttls: true,
-        llm_active_provider: "test".into(),
-        llm_providers: providers,
         cache_l1_capacity: 100,
         cache_l1_ttl_seconds: 60,
         cache_l1_enabled: false,
@@ -81,6 +61,44 @@ fn test_config() -> Config {
     }
 }
 
+/// 契约测试不接真实 LLM：所有槽位共用一个指向空端点的 client（任务不会真的执行到调用）。
+fn fixed_resolver() -> Arc<ProviderResolver> {
+    Arc::new(ProviderResolver::fixed(Arc::new(
+        LlmClient::with_provider_default_model(LlmProviderConfig {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: "test-key".into(),
+            default_model: "test-model".into(),
+            timeout_seconds: 10,
+            ..Default::default()
+        }),
+    )))
+}
+
+async fn get_json_auth(server: &TestServer, url: &str, cookie: &str) -> (u16, Value) {
+    let resp = server.get(url).add_header(COOKIE, cookie).await;
+    (resp.status_code().as_u16(), resp.json())
+}
+
+async fn send_json(
+    server: &TestServer,
+    method: Method,
+    url: &str,
+    cookie: &str,
+    body: Value,
+) -> (u16, Value) {
+    let resp = server
+        .method(method, url)
+        .add_header(COOKIE, cookie)
+        .json(&body)
+        .await;
+    (resp.status_code().as_u16(), resp.json())
+}
+
+async fn delete_json(server: &TestServer, url: &str, cookie: &str) -> (u16, Value) {
+    let resp = server.delete(url).add_header(COOKIE, cookie).await;
+    (resp.status_code().as_u16(), resp.json())
+}
+
 async fn spawn_test_server() -> TestServer {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -94,7 +112,7 @@ async fn spawn_test_server() -> TestServer {
     let cfg = Arc::new(test_config());
     let queue = Arc::new(JobQueue::spawn(1, |_id| async {}));
     let cancel_registry: CancelRegistry = Arc::new(tokio::sync::RwLock::new(Default::default()));
-    let state = AppState::new(db, cfg, queue, cancel_registry);
+    let state = AppState::new(db, cfg, fixed_resolver(), queue, cancel_registry);
     let router = build_api_router(state);
     TestServer::new(router)
 }
@@ -124,6 +142,11 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         ("/api/v1/novels/{novel_id}/toc", &["get"]),
         ("/api/v1/novels/{novel_id}/glossary", &["get"]),
         ("/api/v1/pipelines", &["get"]),
+        ("/api/v1/llm/providers", &["get", "post"]),
+        ("/api/v1/llm/providers/{id}", &["put", "delete"]),
+        ("/api/v1/llm/providers/{id}/test", &["post"]),
+        ("/api/v1/llm/bindings", &["get"]),
+        ("/api/v1/llm/bindings/{pipeline_name}", &["put"]),
         ("/api/v1/translation/chapter/{chapter_id}", &["get"]),
         ("/api/v1/novels/{novel_id}/progress", &["get", "put"]),
         ("/api/v1/tasks", &["post"]),
@@ -265,7 +288,13 @@ async fn http_contract_health_openapi_and_auth_guards() {
     assert_eq!(pub_body["data"]["registration_enabled"], false);
 
     // 4. 受保护接口未登录返回 401 + 统一错误码 40100
-    for protected in ["/api/v1/novels", "/api/v1/folders", "/api/v1/tasks/page"] {
+    for protected in [
+        "/api/v1/novels",
+        "/api/v1/folders",
+        "/api/v1/tasks/page",
+        "/api/v1/llm/providers",
+        "/api/v1/llm/bindings",
+    ] {
         let r = server.get(protected).await;
         r.assert_status_unauthorized();
         let j: Value = r.json();
@@ -300,6 +329,13 @@ impl Drop for TestAppHarness {
 }
 
 async fn spawn_isolated_harness(active_pipeline: &str) -> TestAppHarness {
+    spawn_isolated_harness_with(active_pipeline, fixed_resolver()).await
+}
+
+async fn spawn_isolated_harness_with(
+    active_pipeline: &str,
+    resolver: Arc<ProviderResolver>,
+) -> TestAppHarness {
     let id = uuid::Uuid::now_v7();
     let root = std::env::temp_dir().join(format!("elab_api_e2e_{id}"));
     let upload_dir = root.join("uploads");
@@ -320,7 +356,7 @@ async fn spawn_isolated_harness(active_pipeline: &str) -> TestAppHarness {
 
     let queue = Arc::new(JobQueue::spawn(1, |_id| async {}));
     let cancel_registry: CancelRegistry = Arc::new(tokio::sync::RwLock::new(Default::default()));
-    let state = AppState::new(db.clone(), Arc::new(cfg), queue, cancel_registry);
+    let state = AppState::new(db.clone(), Arc::new(cfg), resolver, queue, cancel_registry);
     let router = build_api_router(state);
     TestAppHarness {
         server: Some(TestServer::new(router)),
@@ -874,7 +910,227 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
 }
 
 /// `pipeline_name` 可选但必须是已注册的名称；去重按流水线区分。
+/// 设置页契约：provider CRUD、流水线装载、以及「未装载就不能开任务」。
 #[tokio::test]
+async fn llm_settings_providers_bindings_and_pipeline_configuration() {
+    let harness = spawn_isolated_harness_with("bootstrap_qa", Arc::new(ProviderResolver::new()))
+        .await;
+    let (owner_id, owner_cookie) =
+        create_authenticated_user(harness.db(), "llm@example.com").await;
+    let (_other_id, other_cookie) =
+        create_authenticated_user(harness.db(), "other@example.com").await;
+    let novel_id = pipeline_ui::insert_owned_novel(harness.db(), &owner_id, "llm").await;
+    let server = harness.server();
+    let pipelines_url = "/api/v1/pipelines";
+    let providers_url = "/api/v1/llm/providers";
+    let bindings_url = "/api/v1/llm/bindings/bootstrap_qa";
+    let provider_url = format!("/api/v1/llm/providers/{{id}}");
+    let p1 = serde_json::json!({
+        "name": "p1",
+        "base_url": "http://127.0.0.1:9/v1",
+        "api_key": "sk-test-1234",
+        "default_model": "m1",
+        "models": { "m1": { "extra_params": { "temperature": 0.1 } } },
+    });
+
+    async fn configured_of(server: &TestServer, cookie: &str, pipeline: &str) -> bool {
+        let (status, listed) = get_json_auth(server, "/api/v1/pipelines", cookie).await;
+        assert_eq!(status, 200, "{listed}");
+        listed["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == pipeline)
+            .unwrap()["configured"]
+            .as_bool()
+            .unwrap()
+    }
+
+    // 1. 流水线列表暴露槽位；没装载 → configured=false
+    let (status, listed) = get_json_auth(server, pipelines_url, &owner_cookie).await;
+    assert_eq!(status, 200, "{listed}");
+    let item = |name: &str| {
+        listed["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    let slot_keys = |item: &Value| -> Vec<String> {
+        item["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let bootstrap_qa = item("bootstrap_qa");
+    assert_eq!(slot_keys(&bootstrap_qa), ["bootstrap", "translate"]);
+    assert_eq!(slot_keys(&item("jsonl_window")), ["translate", "glossary"]);
+    assert!(!bootstrap_qa["slots"][0]["label"].as_str().unwrap().is_empty());
+    assert_eq!(bootstrap_qa["configured"], false);
+
+    // 2. 未装载 → 不能开任务，错误要点名缺的槽位
+    let (status, body) = pipeline_ui::start_task(
+        server,
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa" }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let msg = pipeline_ui::message_of(&body);
+    assert!(msg.contains("pipeline_not_configured"), "{msg}");
+    assert!(msg.contains("bootstrap"), "{msg}");
+
+    // 3. provider CRUD
+    let (status, body) = get_json_auth(server, providers_url, &owner_cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
+
+    let (status, body) = send_json(
+        server,
+        Method::POST,
+        providers_url,
+        &owner_cookie,
+        serde_json::json!({ "name": "bad", "base_url": "nope", "api_key": "k", "default_model": "m" }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = send_json(
+        server,
+        Method::POST,
+        providers_url,
+        &owner_cookie,
+        serde_json::json!({ "name": "p1", "base_url": "http://127.0.0.1:9/v1", "default_model": "m1" }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("api_key"), "{body}");
+
+    let (status, body) = send_json(server, Method::POST, providers_url, &owner_cookie, p1.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let provider_id = body["data"]["id"].as_str().unwrap().to_string();
+    assert!(body["data"]["api_key_masked"].as_str().unwrap().ends_with("1234"));
+    assert!(!body.to_string().contains("sk-test-1234"), "api_key 不得明文回传: {body}");
+    assert_eq!(body["data"]["model_options"], serde_json::json!(["m1"]));
+    assert_eq!(body["data"]["models"]["m1"]["extra_params"]["temperature"], 0.1);
+
+    let (status, body) = send_json(server, Method::POST, providers_url, &owner_cookie, p1.clone()).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("provider_name_taken"), "{body}");
+
+    // 有 provider 但没装载 → 仍未就绪
+    assert!(!configured_of(server, &owner_cookie, "bootstrap_qa").await);
+
+    // 4. 装载：只装 translate 不够
+    let (status, body) = send_json(
+        server,
+        Method::PUT,
+        bindings_url,
+        &owner_cookie,
+        serde_json::json!({ "items": [{ "slot": "translate", "provider_id": provider_id }] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 1);
+    assert!(body["data"]["items"][0]["model"].is_null(), "留空 = provider 默认 model");
+    assert!(!configured_of(server, &owner_cookie, "bootstrap_qa").await);
+
+    let (_, listed) = get_json_auth(server, providers_url, &owner_cookie).await;
+    assert_eq!(
+        listed["data"]["items"][0]["bindings"],
+        serde_json::json!([{ "pipeline_name": "bootstrap_qa", "slot": "translate" }]),
+        "{listed}"
+    );
+
+    // 错误的装载请求
+    let put = |items: Value| serde_json::json!({ "items": items });
+    let (status, body) = send_json(server, Method::PUT, bindings_url, &owner_cookie, put(serde_json::json!([{ "slot": "glossary", "provider_id": provider_id }]))).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("unknown_slot"), "{body}");
+    let (status, body) = send_json(server, Method::PUT, "/api/v1/llm/bindings/nope", &owner_cookie, put(serde_json::json!([]))).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("unknown_pipeline"), "{body}");
+    let (status, body) = send_json(server, Method::PUT, bindings_url, &owner_cookie, put(serde_json::json!([{ "slot": "translate", "provider_id": "lp_nope" }]))).await;
+    assert_eq!(status, 404, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("provider_not_found"), "{body}");
+    let (status, body) = send_json(server, Method::PUT, bindings_url, &owner_cookie, put(serde_json::json!([{ "slot": "translate", "provider_id": provider_id }, { "slot": "translate", "provider_id": provider_id }]))).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("duplicate_slot"), "{body}");
+    // 上面这些失败都不能破坏已有装载
+    let (_, body) = get_json_auth(server, "/api/v1/llm/bindings", &owner_cookie).await;
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 1, "{body}");
+
+    // 装满 → 就绪
+    let (status, body) = send_json(
+        server,
+        Method::PUT,
+        bindings_url,
+        &owner_cookie,
+        put(serde_json::json!([
+            { "slot": "bootstrap", "provider_id": provider_id, "model": "m1" },
+            { "slot": "translate", "provider_id": provider_id },
+        ])),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["slot"], "bootstrap");
+    assert_eq!(items[0]["model"], "m1");
+    assert!(configured_of(server, &owner_cookie, "bootstrap_qa").await);
+
+    // 5. 别的用户看不到、也用不了
+    let (status, body) = get_json_auth(server, providers_url, &other_cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
+    let (status, body) = send_json(server, Method::PUT, bindings_url, &other_cookie, put(serde_json::json!([{ "slot": "translate", "provider_id": provider_id }]))).await;
+    assert_eq!(status, 404, "{body}");
+    let (status, _) = delete_json(server, &provider_url.replace("{id}", &provider_id), &other_cookie).await;
+    assert_eq!(status, 404);
+
+    // 6. 装载中的 provider 不能删
+    let (status, body) = delete_json(server, &provider_url.replace("{id}", &provider_id), &owner_cookie).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("provider_in_use"), "{body}");
+
+    // 7. 更新：api_key 留空沿用，其余字段全量替换
+    let (status, body) = send_json(
+        server,
+        Method::PUT,
+        &provider_url.replace("{id}", &provider_id),
+        &owner_cookie,
+        serde_json::json!({ "name": "p1", "base_url": "http://127.0.0.1:9/v1", "api_key": "", "default_model": "m2" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["id"], provider_id);
+    assert_eq!(body["data"]["default_model"], "m2");
+    assert!(body["data"]["api_key_masked"].as_str().unwrap().ends_with("1234"));
+    assert_eq!(body["data"]["bindings"].as_array().unwrap().len(), 2);
+    assert_eq!(body["data"]["model_options"], serde_json::json!(["m2"]));
+    assert!(configured_of(server, &owner_cookie, "bootstrap_qa").await);
+
+    // 8. 连通性测试：连不上的端点 → ok=false + error（HTTP 仍是 200）
+    let test_url = format!("{}/test", provider_url.replace("{id}", &provider_id));
+    let (status, body) = send_json(server, Method::POST, &test_url, &owner_cookie, serde_json::json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["ok"], false, "{body}");
+    assert_eq!(body["data"]["model"], "m2");
+    assert!(body["data"]["error"].as_str().is_some_and(|e| !e.is_empty()), "{body}");
+
+    // 9. 清空装载后就能删
+    let (status, body) = send_json(server, Method::PUT, bindings_url, &owner_cookie, put(serde_json::json!([]))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
+    assert!(!configured_of(server, &owner_cookie, "bootstrap_qa").await);
+    let (status, body) = delete_json(server, &provider_url.replace("{id}", &provider_id), &owner_cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
+}
+
 async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     use common::constants::premium_job_status;
     use common::entities::translation_jobs as J;

@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod llm;
 pub mod middleware;
 pub mod novel;
 pub mod openapi;

@@ -9,7 +9,7 @@
 1. **绝不为不同翻译流水线强造“大一统过程表”**
    不同流水线的数据形态差异极大（例如 `bootstrap_qa` 按 1,000 字句群切 `chapter_sections`，仿 LinguaGacha 路线按自然段切 `items` + 6 维警告 + 自启发种子账本，两阶段润色有初稿/终稿）。强行合并只会导致 Schema 膨胀且改一条线牵连全库。
 2. **三层硬边界：公共业务壳层 + 极窄翻译 I/O 契约 + 流水线私有状态**
-   - **A 层（应用业务表）**：账号、书架、系列、阅读进度、审计日志。与翻译算法完全无关。
+   - **A 层（应用业务表）**：账号、书架、系列、阅读进度、审计日志、用户 LLM provider 与流水线装载（2026-12 新增，见 4.12 / 4.13）。与翻译算法完全无关。
    - **B 层（翻译公共契约表）**：只保留 **3 张核心表**（`novels` / `chapters` / `translation_jobs`）+ 可选用户手写术语（`glossary_entries`）。阅读器、任务列表、`bench` 评测只依赖这层。
    - **C 层（流水线私有状态层）**：新增 **1 张通用 KV/JSON 表 `pipeline_states`**，按 `pipeline_name` 物理隔离，承接所有新流水线的切片、中间稿、警告、审校账本与断点状态；现有 `chapter_sections` 收口为 `bootstrap_qa` 历史专用表。
 3. **认证极简化：无状态 JWT + 纯后台 CLI 建号**
@@ -68,6 +68,8 @@ erDiagram
     users ||--o{ novels : owns
     users ||--o{ reading_progress : tracks
     users ||--o{ translation_jobs : triggers
+    users ||--o{ user_llm_providers : configures
+    user_llm_providers ||--o{ user_pipeline_bindings : bound_by
     folders ||--o{ novels : contains
     series ||--o{ novels : groups
     novels ||--o{ chapters : contains
@@ -138,6 +140,38 @@ erDiagram
         TEXT progress_unit
         TEXT checkpoint_json
         INTEGER created_at
+        INTEGER updated_at
+        TEXT mode
+    }
+
+    user_llm_providers {
+        TEXT id PK
+        TEXT user_id FK
+        TEXT name UK
+        TEXT kind
+        TEXT base_url
+        TEXT api_key
+        TEXT chat_path
+        TEXT headers_json
+        INTEGER timeout_seconds
+        INTEGER stream
+        TEXT default_model
+        REAL default_temperature
+        TEXT models_json
+        INTEGER bootstrap_segment_size
+        INTEGER translation_segment_size
+        INTEGER rate_limit_per_min
+        INTEGER max_concurrency
+        INTEGER created_at
+        INTEGER updated_at
+    }
+
+    user_pipeline_bindings {
+        TEXT user_id PK
+        TEXT pipeline_name PK
+        TEXT slot PK
+        TEXT provider_id FK
+        TEXT model
         INTEGER updated_at
     }
 
@@ -309,6 +343,7 @@ CREATE TABLE translation_jobs (
     novel_id        TEXT    NOT NULL,
     pipeline_name   TEXT    NOT NULL DEFAULT 'bootstrap_qa', -- 绑定创建该任务的流水线名，防重启错配
     job_kind        TEXT    NOT NULL DEFAULT 'premium',      -- 兼容存量接口查询
+    mode            TEXT    NOT NULL DEFAULT 'translate',    -- translate | analyze | retranslate（20261215000001 新增）
     status          TEXT    NOT NULL DEFAULT 'queued',       -- queued | bootstrap | translating | done | cancelled | failed
     progress_total  INTEGER NOT NULL DEFAULT 0,              -- 通用总单元数（由流水线自行上报）
     progress_done   INTEGER NOT NULL DEFAULT 0,              -- 通用已完成单元数
@@ -384,6 +419,53 @@ CREATE INDEX idx_pipeline_states_novel
   - 新流水线一律不读写 `chapter_sections`；
   - 后续若主推新流水线，可把上传 EPUB 时预切 `chapter_sections` 的逻辑移入 `BootstrapQaPipeline::run` 内按需惰性初始化，使上传入库只写 `novels` + `chapters`。
 
+#### 4.12 `user_llm_providers`（用户 LLM provider 配置 — 设置页维护，migration `20261216000001`）
+```sql
+CREATE TABLE user_llm_providers (
+    id                       TEXT    PRIMARY KEY,
+    user_id                  TEXT    NOT NULL,
+    name                     TEXT    NOT NULL,
+    kind                     TEXT    NOT NULL,                    -- 'openai_chat' | 'openai_responses'
+    base_url                 TEXT    NOT NULL,
+    api_key                  TEXT    NOT NULL,                    -- 明文存储（当前决定，见下）
+    chat_path                TEXT    NOT NULL DEFAULT '/chat/completions',
+    headers_json             TEXT    NOT NULL DEFAULT '{}',       -- 额外请求头，JSON 对象
+    timeout_seconds          INTEGER NOT NULL DEFAULT 20,
+    stream                   INTEGER NOT NULL DEFAULT 1,
+    default_model            TEXT    NOT NULL,
+    default_temperature      REAL    NOT NULL DEFAULT 0.3,
+    models_json              TEXT    NOT NULL DEFAULT '{}',       -- 额外可选模型 {"<model>": {参数覆盖}}
+    bootstrap_segment_size   INTEGER NOT NULL DEFAULT 20000,
+    translation_segment_size INTEGER NOT NULL DEFAULT 10000,
+    rate_limit_per_min       INTEGER,                             -- NULL = 不限
+    max_concurrency          INTEGER,                             -- NULL = 不限
+    created_at               INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at               INTEGER NOT NULL DEFAULT (unixepoch()),
+    UNIQUE (user_id, name)
+);
+```
+- **定位**：Web 服务里的 provider 归属**用户**（每用户各自维护 key / base_url / 模型），字段与 TOML `[providers.*]` 一一对应；TOML 的 `[llm]` / `[providers.*]` 现在只给 `bench` 用。前端设置页通过 `/api/v1/llm/providers` 增删改，`POST /llm/providers/{id}/test` 用同一份配置发一次最小请求测连接（返回 `{ok, model, latency_ms, error}`）。
+- **`api_key` 明文入库**：当前决定不加密（单机自托管，库文件本身就在管理员手里）。接口返回一律经 `common::user_llm::mask_secret` 打码；编辑时 `api_key` 留空表示沿用旧值。若将来要加密，只需改 `provider_config_from_row` 一处。
+- **`models_json`**：额外可选模型，形如 `{"<model>": {参数覆盖}}`；接口下发的 `model_options = [default_model] + 排序后的额外模型名`，装载时只能从中选。
+- **缓存失效**：`ProviderResolver` 以 `(provider_id, updated_at, model)` 为键缓存 `LlmClient`（含限流器），本行任何更新都会刷新 `updated_at`，旧客户端自然被丢弃。
+- **删除语义**：仍被任何流水线槽位装载的 provider 不能删（`DELETE /llm/providers/{id}` 返回 409 `provider_in_use`，列出 `pipeline[slot]`），需先解除装载。
+
+#### 4.13 `user_pipeline_bindings`（流水线装载 — 每用户 / 每流水线 / 每槽位一行）
+```sql
+CREATE TABLE user_pipeline_bindings (
+    user_id       TEXT    NOT NULL,
+    pipeline_name TEXT    NOT NULL, -- 必须是 PipelineRegistry 里已注册的名
+    slot          TEXT    NOT NULL, -- 对应 TranslationPipeline::llm_slots() 的 key，如 'translate'
+    provider_id   TEXT    NOT NULL, -- 指向 user_llm_providers.id（无外键，业务层保证同用户）
+    model         TEXT,             -- NULL → 用 provider 的 default_model
+    updated_at    INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (user_id, pipeline_name, slot)
+);
+```
+- **语义**：流水线只声明自己需要哪些 LLM 槽位（`llm_slots()`），用户给每个槽位挑一个 provider + model。`PUT /llm/bindings/{pipeline_name}` 整体覆盖该流水线的装载（`provider_id` 为空的槽位视为未装载、不落库）；`GET /llm/bindings` 返回该用户全部装载。
+- **就绪判定**：`GET /api/v1/pipelines` 对每条流水线给出 `configured`（所有槽位都已绑定、provider 仍存在且配置合法）；未就绪的流水线 `POST /tasks` 直接 400，前端用这个标志禁用按钮并提示「去设置」。
+- **组装时机**：`task_man::start` 的校验与 worker 的执行都走 `ProviderResolver::resolve(db, user_id, pipeline)` → `LlmSlots`（槽位 → `Arc<LlmClient>`），两边看到同一份配置；bench / 测试用 `ProviderResolver::fixed(client)`，所有槽位同一客户端、不查库。
+
 ---
 
 ## 5. 各角色读写契约矩阵
@@ -395,6 +477,8 @@ CREATE INDEX idx_pipeline_states_novel
 | **小说管理 / 删除 (`api/novel`)** | `novels`, `folders`, `series` | `novels`, `chapters`, 删书级联清理 `translation_jobs` / `pipeline_states` / `chapter_sections` / `glossary_entries` / `reading_progress` |
 | **旧流水线 (`bootstrap_qa`)** | `novels`, `chapters`, `chapter_sections`, `glossary_entries`, `translation_jobs` | `chapters`, `chapter_sections`, `glossary_entries`, `translation_jobs` |
 | **任意新流水线（如 `jsonl_window`）** | `novels`, `chapters`, `glossary_entries(user)`, `pipeline_states` | `chapters`（最终译文）, `translation_jobs`（通用进度）, `pipeline_states`（私有中间态） |
+| **设置页 LLM 配置 (`api/llm`)** | `user_llm_providers`, `user_pipeline_bindings` | `user_llm_providers`, `user_pipeline_bindings` |
+| **`ProviderResolver`（任务开始校验 / worker 执行共用）** | `user_llm_providers`, `user_pipeline_bindings` | —（只读；内存缓存 `LlmClient`） |
 | **评测引擎 (`crates/bench`)** | `novels`, `chapters`, 可选 `chapter_sections` / `glossary_entries` | 独立 `runs/<tag>/bench.db`（不污染生产库） |
 
 ---

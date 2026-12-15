@@ -67,6 +67,15 @@ pub async fn start(
     let pipeline_name =
         resolve_pipeline_name(body.pipeline_name.as_deref(), &state.config.active_pipeline)?;
 
+    // 流水线的每个 LLM 槽位都必须已装载 provider，否则任务一开跑就会失败；在这里直接拒绝
+    if let Some(executor) = translate::pipeline::default_registry().get_if_registered(&pipeline_name) {
+        state
+            .resolver
+            .resolve(&state.db, &auth_user.user.id, executor.as_ref())
+            .await
+            .map_err(|e| AppError::BadRequest(format!("pipeline_not_configured: {e}")))?;
+    }
+
     // 模式：不传按普通翻译；只做预分析的，所选流水线得有预分析阶段
     let mode = match body.mode.as_deref().map(str::trim) {
         None | Some("") => JobMode::Translate,

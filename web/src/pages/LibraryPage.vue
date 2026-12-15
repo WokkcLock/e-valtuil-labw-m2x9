@@ -6,6 +6,7 @@
         <h1>{{ currentName }}</h1>
         <div class="top-actions">
           <button class="btn-ghost" @click="tasksOpen = true">任务</button>
+          <button class="btn-ghost" @click="router.push({ name: 'settings' })">设置</button>
           <button class="btn-ghost" @click="onLogout">登出</button>
           <FileUploader />
         </div>

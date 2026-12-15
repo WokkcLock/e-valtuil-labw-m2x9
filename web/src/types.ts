@@ -17,12 +17,46 @@ export interface NovelDetail extends NovelBase {
 export interface FolderItem { id: string; name: string; created_at: number }
 
 // ===== pipelines =====
+// 流水线声明的一个 LLM 槽位（翻译 / 预分析 / 术语提取……），每个槽位装载一个 provider
+export interface PipelineSlot { key: string; label: string; description: string }
 export interface PipelineInfo {
   name: string; description: string
   // 是否包含可以单独运行的预分析阶段（能「训练」）
   supports_analysis: boolean
+  // 旧后端没有 slots / configured：按「不限制」处理
+  slots?: PipelineSlot[]
+  // 所有槽位都装载了 provider 才为 true；没装好不能开始任务
+  configured?: boolean
 }
 export interface PipelineList { active: string; items: PipelineInfo[] }
+
+// ===== llm =====
+export type LlmProviderKind = 'openai_chat' | 'openai_responses'
+export interface LlmModelConfig { extra_params?: Record<string, unknown>; [k: string]: unknown }
+export interface LlmProviderBody {
+  name: string; kind: LlmProviderKind; base_url: string
+  // 编辑时留空 = 保持原来的 key
+  api_key: string
+  chat_path?: string | null; headers?: Record<string, string>
+  timeout_seconds?: number | null; stream?: boolean | null
+  default_model: string; default_temperature?: number | null
+  models: Record<string, LlmModelConfig>
+  bootstrap_segment_size?: number | null; translation_segment_size?: number | null
+  rate_limit_per_min?: number | null; max_concurrency?: number | null
+}
+export interface LlmProviderBindingRef { pipeline_name: string; slot: string }
+export interface LlmProvider extends Omit<LlmProviderBody, 'api_key'> {
+  id: string
+  // 只给末 4 位
+  api_key_masked: string
+  // 默认模型在前，其余按名字排序
+  model_options: string[]
+  bindings: LlmProviderBindingRef[]
+  created_at: number; updated_at: number
+}
+export interface LlmTestResult { ok: boolean; model: string; latency_ms: number | null; error: string | null }
+export interface LlmBinding { pipeline_name: string; slot: string; provider_id: string | null; model: string | null }
+export interface LlmBindingInput { slot: string; provider_id: string; model: string | null }
 // origin：pipeline（该流水线预分析得到）/ user / manual
 export interface GlossaryTerm { source: string; target: string; note: string; origin: string; term_type: string | null }
 export interface Glossary {

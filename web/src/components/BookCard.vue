@@ -30,21 +30,22 @@
         <button v-if="canRead" class="btn-primary sm" @click="emit('open', novel.id)">阅读</button>
       </template>
       <template v-else>
-        <button v-if="canAnalyze" class="btn-ghost sm" :disabled="busy" title="只跑预分析（提取术语），不翻译" @click="onAnalyze">
+        <button v-if="canAnalyze" class="btn-ghost sm" :disabled="busy || notConfigured" title="只跑预分析（提取术语），不翻译" @click="onAnalyze">
           {{ busy ? '提交中…' : '训练' }}
         </button>
         <!-- 主按钮是重译时，现有译文仍然可读，别把入口藏掉 -->
         <button v-if="canRead && needsRetranslate" class="btn-ghost sm" @click="emit('open', novel.id)">阅读</button>
-        <button v-if="primary" class="sm" :class="primary.kind" :title="primary.label" :disabled="busy" @click="onPrimary">
+        <button v-if="primary" class="sm" :class="primary.kind" :title="primary.label" :disabled="busy || notConfigured" @click="onPrimary">
           {{ primary.label }}
         </button>
       </template>
     </div>
     <div class="actions minor">
       <button v-if="canAnalyze" class="btn-link" @click="emit('glossary', novel.id, pipeline)">术语表</button>
-      <button v-if="showResume" class="btn-link" :disabled="busy" title="已译章节保持不动，只有剩下的章节用当前流水线翻译" @click="onResume">
+      <button v-if="showResume" class="btn-link" :disabled="busy || notConfigured" title="已译章节保持不动，只有剩下的章节用当前流水线翻译" @click="onResume">
         只续译剩余章节
       </button>
+      <router-link v-if="notConfigured" class="btn-link warn" to="/settings" title="这条流水线还没装载 LLM provider">未装载 LLM，去设置</router-link>
       <button class="btn-link danger" @click="emit('remove', novel.id)">删除</button>
     </div>
 
@@ -110,6 +111,8 @@ const translatedBy = computed(() => tasks.pipelineOf(props.novel.id))
 const pipeline = computed(() =>
   pipelines.selected(props.novel.id, translatedChapters(summary.value) > 0 ? translatedBy.value : undefined))
 const canAnalyze = computed(() => !!pipeline.value && pipelines.supportsAnalysis(pipeline.value))
+// 这条流水线的 LLM 槽位还没装载：任何会发起任务按钮都不能点，引导去设置页
+const notConfigured = computed(() => !!pipeline.value && !pipelines.isConfigured(pipeline.value))
 
 const jobLine = computed(() => {
   const j = job.value
@@ -194,5 +197,6 @@ function onOpen() {
 .actions .sm { flex: 1 0 auto; max-width: 100%; font-size: 12px; padding: 5px 10px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .actions.minor { justify-content: center; flex-wrap: wrap; }
+.btn-link.warn { color: var(--danger); display: inline-block; }
 .confirm-text { font-size: 14px; line-height: 1.7; color: var(--ink); margin-bottom: 10px; }
 </style>

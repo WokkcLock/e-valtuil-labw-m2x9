@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -25,8 +25,6 @@ pub struct Config {
     pub smtp_password: String,
     pub smtp_from: String,
     pub smtp_use_starttls: bool,
-    pub llm_active_provider: String,
-    pub llm_providers: HashMap<String, LlmProviderConfig>,
     pub cache_l1_capacity: usize,
     pub cache_l1_ttl_seconds: u64,
     pub cache_l1_enabled: bool,
@@ -45,8 +43,11 @@ pub struct Config {
     pub log_file: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// provider 类型。序列化用 snake_case（`openai_chat` / `openai_responses`），与 TOML 的 `type` 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    #[default]
     OpenaiChat,
     OpenaiResponses,
 }
@@ -67,7 +68,7 @@ impl Default for ResponseFormatTier {
 }
 
 impl ProviderKind {
-    fn parse(value: &str) -> Result<Self> {
+    pub fn parse(value: &str) -> Result<Self> {
         match value {
             "openai_chat" => Ok(Self::OpenaiChat),
             "openai_responses" => Ok(Self::OpenaiResponses),
@@ -76,32 +77,58 @@ impl ProviderKind {
             )),
         }
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenaiChat => "openai_chat",
+            Self::OpenaiResponses => "openai_responses",
+        }
+    }
 }
 
-#[derive(Debug, Clone)]
+/// 一个 LLM provider 的配置。
+///
+/// 同一个结构既承载 TOML（bench 专用，经 `RawProviderConfig` 解析）也直接作为
+/// 设置页 API 的 JSON 形态与 `user_llm_providers` 表的内容，所以带 serde 默认值：
+/// JSON 里省略的字段与 TOML 省略时取同一个默认值。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmProviderConfig {
     pub kind: ProviderKind,
+    /// API JSON 里留空表示「沿用已存的 key」（仅更新时允许）
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
     pub base_url: String,
     /// Chat Completions 接口相对路径（默认 `"/chat/completions"`，支持 `{{model}}` 占位符）
+    #[serde(default = "default_chat_path")]
     pub chat_path: String,
     /// 自定义 HTTP 请求头模板（支持 `{{session_id}}` / `{{request_id}}` / `{{model}}` / `{{api_key}}`；
     /// 设为 `""` 可显式抑制默认头如 `Authorization`）
+    #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default = "default_openai_timeout_seconds")]
     pub timeout_seconds: u64,
     /// 是否启用流式（SSE）响应，规避代理层 524 超时。
+    #[serde(default = "default_true")]
     pub stream: bool,
+    #[serde(default)]
     pub default_model: String,
+    #[serde(default = "default_temperature")]
     pub default_temperature: f32,
+    #[serde(default)]
     pub models: HashMap<String, LlmModelConfig>,
     /// bootstrap 一次 LLM 调用的参考文本大小（scalar 数），
     /// 按 section 累积逼近但不超过此值。与模型上下文窗口相关，留有余量。
+    #[serde(default = "default_bootstrap_segment_size")]
     pub bootstrap_segment_size: usize,
     /// 翻译 segment 目标大小（scalar 数）；翻译输出规模相关，默认 10000
+    #[serde(default = "default_translation_segment_size")]
     pub translation_segment_size: usize,
     /// 每分钟允许的 LLM 请求总数，None 则不限流
+    #[serde(default)]
     pub rate_limit_per_min: Option<u32>,
     /// 同时进行的最大 LLM 请求数
+    #[serde(default)]
     pub max_concurrency: Option<u32>,
 }
 
@@ -111,22 +138,43 @@ impl AsRef<LlmProviderConfig> for LlmProviderConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LlmModelConfig {
-    pub extra_params: serde_json::Value,
-    /// model 级自定义 HTTP 请求头模板（大小写不敏感合并覆盖 provider 级 `headers`；设为 `""` 可取消继承）
-    pub headers: HashMap<String, String>,
-    pub bootstrap_segment_size: Option<usize>,
-    /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级
-    pub translation_segment_size: Option<usize>,
-    /// model 支持的 response_format 能力上限，默认 None
-    pub response_format: ResponseFormatTier,
+impl LlmProviderConfig {
+    /// 设置页保存前的基本校验（api_key 允许为空，由调用方决定创建时是否必填）。
+    pub fn validate(&self) -> Result<()> {
+        if self.base_url.trim().is_empty() {
+            anyhow::bail!("base_url is required");
+        }
+        if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
+            anyhow::bail!("base_url must start with http:// or https://");
+        }
+        if self.default_model.trim().is_empty() {
+            anyhow::bail!("default_model is required");
+        }
+        if self.timeout_seconds == 0 {
+            anyhow::bail!("timeout_seconds must be greater than 0");
+        }
+        if !self.chat_path.starts_with('/') {
+            anyhow::bail!("chat_path must start with '/'");
+        }
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone)]
-pub struct ResolvedModelConfig {
-    pub model: String,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmModelConfig {
+    #[serde(default = "default_json_object")]
     pub extra_params: serde_json::Value,
+    /// model 级自定义 HTTP 请求头模板（大小写不敏感合并覆盖 provider 级 `headers`；设为 `""` 可取消继承）
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub bootstrap_segment_size: Option<usize>,
+    /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级
+    #[serde(default)]
+    pub translation_segment_size: Option<usize>,
+    /// model 支持的 response_format 能力上限，默认 None
+    #[serde(default)]
+    pub response_format: ResponseFormatTier,
 }
 
 impl Config {
@@ -155,15 +203,8 @@ impl Config {
     }
 
     fn from_raw(raw: RawConfig) -> Result<Self> {
-        let providers = parse_providers(raw.providers)?;
-
-        if !providers.contains_key(&raw.llm.active_provider) {
-            return Err(anyhow::anyhow!(
-                "llm.active_provider '{}' not found in providers",
-                raw.llm.active_provider
-            ));
-        }
-
+        // LLM provider 不再来自本文件：Web 服务按用户从 user_llm_providers 表装载（见 translate::provider_resolver），
+        // TOML 的 [llm]/[providers.*] 只给 bench 用。
         Ok(Self {
             log_level: raw.log_level,
             app_host: raw.app_host,
@@ -184,8 +225,6 @@ impl Config {
             smtp_password: raw.smtp_password,
             smtp_from: raw.smtp_from,
             smtp_use_starttls: raw.smtp_use_starttls,
-            llm_active_provider: raw.llm.active_provider,
-            llm_providers: providers,
             cache_l1_capacity: raw.cache_l1_capacity,
             cache_l1_ttl_seconds: raw.cache_l1_ttl_seconds,
             cache_l1_enabled: raw.cache_l1_enabled,
@@ -200,28 +239,6 @@ impl Config {
             premium_worker_count: raw.premium_worker_count,
             log_file: raw.log_file,
         })
-    }
-
-    pub fn active_provider(&self) -> &LlmProviderConfig {
-        self.llm_providers
-            .get(&self.llm_active_provider)
-            .expect("active provider must exist")
-    }
-
-    pub fn resolve_model_config(&self, requested_model: Option<&str>) -> ResolvedModelConfig {
-        let provider = self.active_provider();
-        let model = requested_model
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or(&provider.default_model)
-            .to_string();
-        let override_cfg = provider.models.get(&model);
-        let extra_params = override_cfg
-            .map(|m| m.extra_params.clone())
-            .unwrap_or_else(|| serde_json::json!({}));
-        ResolvedModelConfig {
-            model,
-            extra_params,
-        }
     }
 
     pub fn smtp_configured(&self) -> bool {
@@ -348,8 +365,6 @@ impl LlmConfig {
             smtp_password: String::new(),
             smtp_from: String::new(),
             smtp_use_starttls: true,
-            llm_active_provider: active_provider.to_string(),
-            llm_providers: self.providers.clone(),
             cache_l1_capacity: default_cache_l1_capacity(),
             cache_l1_ttl_seconds: default_cache_l1_ttl_seconds(),
             cache_l1_enabled: false,
@@ -423,6 +438,10 @@ fn toml_value_to_json(value: toml::Value) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or_else(|_| serde_json::json!({}))
 }
 
+fn default_json_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawConfig {
     #[serde(default = "default_log_level")]
@@ -491,10 +510,6 @@ struct RawConfig {
     /// 日志文件输出路径，默认 ./logs/app.log
     #[serde(default = "default_log_file")]
     log_file: String,
-    #[serde(default)]
-    llm: RawLlmConfig,
-    #[serde(default)]
-    providers: HashMap<String, RawProviderConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

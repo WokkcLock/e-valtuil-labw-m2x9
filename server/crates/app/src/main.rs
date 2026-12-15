@@ -60,11 +60,6 @@ fn main() {
         cfg.cover_dir
     );
     tracing::info!(
-        "  llm_provider={}, model={}",
-        cfg.llm_active_provider,
-        cfg.active_provider().default_model
-    );
-    tracing::info!(
         "  cache_l1_enabled={}, section_split_target_scalar_count={}",
         cfg.cache_l1_enabled,
         cfg.section_split_target_scalar_count,
@@ -92,9 +87,8 @@ fn main() {
         );
 
         let cfg_arc = Arc::new(cfg);
-        let llm_client = Arc::new(
-            translate::llm_client::LlmClient::with_provider_default_model(cfg_arc.active_provider()),
-        );
+        // LLM 不再全局配置：每个任务开始时按用户的「流水线装载」组装各槽位的 client
+        let resolver = Arc::new(translate::provider_resolver::ProviderResolver::new());
         // 每个任务按自己登记的 pipeline_name 从注册表里选流水线；启动时先确认配置的
         // active_pipeline 确实已注册，因为它是所有兜底路径的终点
         let registry = Arc::new(translate::pipeline::default_registry());
@@ -117,7 +111,7 @@ fn main() {
         let worker_count = cfg_arc.premium_worker_count;
         let db2 = db.clone();
         let cfg2 = Arc::clone(&cfg_arc);
-        let llm2 = Arc::clone(&llm_client);
+        let resolver2 = Arc::clone(&resolver);
         let cancel2 = Arc::clone(&cancel_registry);
         let registry2 = Arc::clone(&registry);
         let job_queue = Arc::new(translate::worker::JobQueue::spawn(
@@ -125,11 +119,11 @@ fn main() {
             move |job_id: String| {
                 let db = db2.clone();
                 let cfg = Arc::clone(&cfg2);
-                let llm = Arc::clone(&llm2);
+                let resolver = Arc::clone(&resolver2);
                 let registry = Arc::clone(&registry2);
                 let cancel = Arc::clone(&cancel2);
                 async move {
-                    translate::worker::run_job(db, cfg, llm, registry, job_id, cancel).await;
+                    translate::worker::run_job(db, cfg, resolver, registry, job_id, cancel).await;
                 }
             },
         ));
@@ -139,7 +133,7 @@ fn main() {
             job_queue.enqueue(id.clone()).await;
         }
 
-        let state = AppState::new(db, cfg_arc, job_queue, cancel_registry);
+        let state = AppState::new(db, cfg_arc, resolver, job_queue, cancel_registry);
         let router = app::build_router(state.clone());
 
         {

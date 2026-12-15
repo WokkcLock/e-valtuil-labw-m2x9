@@ -1,4 +1,5 @@
 use crate::auth::routes::auth_routes;
+use crate::llm::routes::llm_routes;
 use crate::middleware::trace::trace_id_middleware;
 use crate::novel::routes::novel_routes;
 use crate::openapi::ApiDoc;
@@ -38,6 +39,7 @@ pub fn build_api_routes(state: AppState) -> Router<AppState> {
         .merge(auth_routes())
         .merge(novel_routes())
         .merge(pipeline_routes())
+        .merge(llm_routes())
         .merge(reader_routes())
         .merge(task_man_routes())
         .with_state(state);

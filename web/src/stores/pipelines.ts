@@ -27,6 +27,10 @@ export const usePipelinesStore = defineStore('pipelines', () => {
   function supportsAnalysis(name: string): boolean {
     return infoOf(name)?.supports_analysis ?? false
   }
+  // 这条流水线的槽位是否都装载了 LLM provider；旧后端没有这个字段，不拦
+  function isConfigured(name: string): boolean {
+    return infoOf(name)?.configured ?? true
+  }
 
   // 某本书该用的流水线，优先级从高到低：
   //   1. 在这本书的书卡上单独选过的
@@ -73,6 +77,12 @@ export const usePipelinesStore = defineStore('pipelines', () => {
     return inflight
   }
 
+  // 装载变了之后让 configured 重新算：丢掉缓存再拉一次
+  async function reload() {
+    loaded.value = false
+    await load()
+  }
+
   // active / loaded / choice 只在 store 内部用，不对外暴露
-  return { items, selectable, selected, pick, markUsed, load, supportsAnalysis }
+  return { items, selectable, selected, pick, markUsed, load, reload, supportsAnalysis, isConfigured }
 })

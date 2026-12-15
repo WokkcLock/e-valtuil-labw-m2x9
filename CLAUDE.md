@@ -9,11 +9,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-# Backend
-cd server && cargo build                    # 构建
-cd server && cargo run                      # 启动服务 (需要 backend-config.toml)
-cd server && cargo test                     # 运行所有测试（59 个单元测试，集中在 splitter/worker/premium 等纯逻辑模块，handler 层无测试）
-cd server && cargo test <test_name>         # 运行单个测试函数
+# Backend（Cargo workspace：server/crates/{common,translate,api,app,bench}；命令都在 server/ 下执行）
+cd server && cargo build                    # 构建（默认成员只有 app；全量用 --workspace）
+cd server && cargo run --offline            # 启动服务（读 backend-config.toml；server/.cargo/config.toml 定义了别名 `cargo start`）
+cd server && cargo test --workspace         # 运行全部测试（common / api contract / translate / bench）
+cd server && cargo test -p translate <name> # 运行单个测试函数（裸 `cargo test` 只跑 app）
 BACKEND_CONFIG_PATH=/path/to/config.toml cargo run  # 指定配置文件
 
 # Admin CLI
@@ -21,7 +21,8 @@ cd server && cargo run -- admin user create --email <email> --password <password
 
 # Frontend
 cd web && npm ci && npm run dev             # 开发 (默认 5173 端口)
-cd web && npm run build                     # 构建到 web/dist/
+cd web && npm test                          # vitest 单元测试
+cd web && npm run build                     # vue-tsc + vite 构建到 web/dist/
 
 # Deploy (Container)
 docker compose build                        # 三阶段构建 (Rust → Node → Debian)
@@ -33,44 +34,47 @@ docker compose logs -f app                  # 查看日志
 
 ### Config: TOML, not .env
 
-**后端运行时配置从 `server/backend-config.toml` 读取**（TOML 格式），不再使用 `.env`。`.env` 仅用于 docker compose 编排变量（端口、UID、镜像源、bootstrap 用户）。搜索顺序：`BACKEND_CONFIG_PATH` 环境变量 → `./backend-config.toml` → `./server/backend-config.toml`。
+**后端运行时配置从 `server/backend-config.toml` 读取**（TOML 格式），不再使用 `.env`。`.env` 仅用于 docker compose 编排变量（端口、UID、镜像源、bootstrap 用户）。搜索顺序：`BACKEND_CONFIG_PATH` 环境变量 → `./backend-config.toml` → `./server/backend-config.toml`。**配置里的相对路径（数据库、上传目录、封面目录）相对于进程 cwd**，所以本地要在 `server/` 下启动，`./runtime-data/` 才会落在 `server/runtime-data/`（容器内 cwd 是 `/app`，对应挂载的 `/app/runtime-data`）。
 
 ### Logging: 本地时区
 
 `main()` 是同步函数，tracing 在 tokio runtime 创建前初始化（`ChronoLocal` 时间格式化需要单线程环境获取本地 UTC 偏移量）。日志时间戳显示为本地时间。
 
-### Backend (`server/src/`)
+### Backend (`server/crates/`，Cargo workspace)
 
 ```
-main.rs          → 同步入口：tracing 初始化(ChronoLocal) → tokio runtime → admin CLI / web server 分支；
-                   启动时 recover_incomplete_jobs（把滞留 running 的 job 重置 queued）+ spawn premium worker 池
-app.rs           → build_router(): /api/v1 路由 + /api-docs(Scalar OpenAPI UI) + SPA fallback + CORS + trace/rate_limit middleware
-config.rs        → Config struct (从 TOML 反序列化)，含多 LLM provider + premium_worker_count 等配置
-state.rs         → AppState: db + Arc<Config> + Arc<LlmClient> + CancellationToken + Arc<JobQueue> + CancelRegistry
-error.rs         → AppError enum → ApiResponse<T> 统一 JSON 响应 { code, message, data }
-db/mod.rs        → SQLite (WAL, FK enabled) + sqlx::migrate! 自动迁移
-entities/        → Sea-ORM 实体：users, novels, chapters, chapter_sections, translation_jobs, glossary_entries,
-                   reading_progress, sessions, audit_logs, folders, series, email_verification_codes
-contants/        → 状态常量：chapter_status / chapter_section_status / premium_job_status / glossary_scope_type / glossary_term_type
-middleware/       → trace.rs(trace_id) + rate_limit.rs(classify_path 已实现；中间件当前 MVP 透传，未实际限流)
-storage.rs       → 文件存储辅助（上传目录、封面目录）
-audit.rs         → 审计日志记录
-openapi.rs       → ApiDoc：utoipa 聚合所有 handler 的 #[utoipa::path] 注解 + ToSchema；挂载 Scalar UI；
-                   tag 全部中文化（认证 / 小说管理 / 阅读 / 任务管理）
-modules/
-  auth/          → 注册/登录/session cookie/邮箱验证码 (Argon2 哈希)；handlers/routes/models/middleware(AuthUser)/session
-  novel/         → 文件上传(仅 EPUB)、解析、封面、文件夹；handlers/routes/models/parser/(epub+pdf)
-  reader/        → 章节目录(toc，含 translation_status + chapter id)、章节译文、阅读进度；handlers/routes/models
-  task_man/      → 精翻任务管理 CRUD (start/detail/list/cancel/delete)；handlers/routes/models；/api/v1/tasks/*
-  translation/   → 纯翻译业务库（无 handler）：worker + premium + providers + splitter + llm_client + rate_limiter
-    worker.rs    → JobQueue (tokio::mpsc 多消费者) + CancelRegistry (per-job CancellationToken) +
-                   run_job (atomic claim → premium resume → DONE/FAILED) + recover_incomplete_jobs
-    premium/     → 精翻流水线 PremiumPipeline：orchestrator(章节编排 + finalize_chapter_status 拼接整章译文/汇总状态) +
-                   bootstrap(预分析) + agents + segment(分段) + context + types
-    providers/   → LLM provider 实现 (openai_chat / openai_responses)
-    splitter.rs  → 文本分段逻辑
-    llm_client.rs→ LLM 客户端封装
-    rate_limiter.rs → LLM 调用专用限流 (信号量 + 令牌桶)
+app/src/
+  main.rs        → 同步入口：tracing 初始化(ChronoLocal) → tokio runtime → admin CLI / web server 分支；
+                   启动时 recover_incomplete_jobs（把滞留 running 的 job 重置 queued）+ spawn worker 池
+  app.rs         → 装配 AppState、build_router 并启动 HTTP 服务；cwd 下存在 web/dist/ 时同时 serve SPA，否则 API-only
+  admin.rs       → admin CLI（`admin user create ...`：邮箱去空格+小写，建号即视为已验证）
+api/src/
+  router.rs      → build_api_routes(): /api/v1（含 /health）+ /api-docs(Scalar OpenAPI UI) + /api-docs/openapi.json
+  state.rs       → AppState: db + Arc<Config> + Arc<ProviderResolver> + CancellationToken + Arc<JobQueue> + CancelRegistry
+  openapi.rs     → utoipa ApiDoc：聚合各 handler 的 #[utoipa::path]，tag 中文化，挂载 Scalar UI
+  middleware/    → trace.rs(trace_id) + rate_limit.rs（MVP 透传，未实际限流）
+  auth/          → 注册（邮箱验证码）/登录/登出/session cookie/public config (Argon2)；middleware::AuthUser extractor
+  novel/         → EPUB 上传解析入库、列表/详情/删除/下载/封面、文件夹
+  reader/        → toc、章节译文、阅读进度
+  task_man/      → 任务 start(含 mode)/page/detail/cancel/delete；只负责 job 记录 + 入队
+  pipeline/      → GET /pipelines（注册流水线 + 槽位 + 是否已装载）、glossary
+  llm/           → 设置页：用户 LLM provider CRUD / 测连接 / 流水线装载（/api/v1/llm/*）
+common/src/
+  config.rs      → Config（TOML 反序列化）+ active_pipeline；[llm]/[providers.*] 现在只给 bench 用
+  db/mod.rs      → SQLite (WAL) + sqlx::migrate! 自动迁移
+  entities/      → Sea-ORM 实体（含 user_llm_providers / user_pipeline_bindings）
+  user_llm.rs    → provider 行 → LlmProviderConfig；model_options；mask_secret（key 打码）
+  pipeline_state.rs → pipeline_states 表的通用读写
+  parser/ doc_ir/ splitter.rs → EPUB 解析、文档 IR、分段
+  constants/ error.rs audit.rs storage.rs utils/
+translate/src/   → 纯翻译业务库（无 handler）
+  pipeline.rs    → TranslationPipeline trait（name/description/llm_slots/run/resume）+ LlmSlot/LlmSlots/PipelineRunContext
+                   + PipelineRegistry（default_registry() 逐个 register，新流水线加一行即可）
+  pipelines/     → bootstrap_qa（现行精翻流水线：bootstrap 预分析 → orchestrator 编排）、jsonl_window（中间态存 pipeline_states）
+  worker.rs      → JobQueue (tokio::mpsc 多消费者) + CancelRegistry + run_job（claim → 按 pipeline_name 取流水线 → resume）+ recover_incomplete_jobs
+  provider_resolver.rs → 按用户装载把 provider 行拼成 LlmSlots；按 (provider_id, updated_at, model) 缓存 LlmClient
+  llm_client.rs providers/(openai_chat, openai_responses) rate_limiter.rs
+bench/src/       → 评测引擎（align/case/judge/metrics/report），provider 来自 TOML，结果写独立 bench.db
 ```
 
 ### API Convention
@@ -81,7 +85,9 @@ modules/
   - `/api/v1/auth/*` — 认证（注册/登录/登出/session/公开配置）
   - `/api/v1/novels/*` — 小说管理（上传/列表/详情/删除/下载/封面/文件夹）+ `/novels/{id}/toc` + `/novels/{id}/progress`
   - `/api/v1/translation/chapter/{chapter_id}` — 章节译文（reader 模块，按 chapter_id 取整章拼接译文）
-  - `/api/v1/tasks/*` — 任务管理（task_man：建/详情/列表/取消/删除精翻任务）
+  - `/api/v1/tasks/*` — 任务管理（task_man：start 带 `pipeline_name`/`mode`、page、detail、cancel、delete）
+  - `/api/v1/pipelines` — 注册流水线清单（name/description/slots/configured）
+  - `/api/v1/llm/providers[/{id}[/test]]`、`/api/v1/llm/bindings[/{pipeline_name}]` — 设置页 LLM provider 与流水线装载
   - `/api/v1/folders/*` — 文件夹
 - 响应格式：`{ "code": 0, "message": "ok", "data": T }`（成功）或 `{ "code": 40000, "message": "...", "data": null }`（失败）
 - 错误码：40000=BadRequest, 40100=Unauthorized, 40300=Forbidden, 40400=NotFound, 40900=Conflict, 50000=Internal(anyhow), 50001=Database(DbErr)
@@ -90,17 +96,17 @@ modules/
 
 ### Database
 
-SQLite (WAL mode)。**9 个 migration 文件**在 `server/migrations/`（启动自动运行），最新为 `20260627000001_cleanup_legacy_translation.sql`（清理 fast 翻译遗留：DROP `translated_title` 等）。核心表：`users, novels, chapters`(无 translated_title，premium 不翻标题), `chapter_sections, translation_jobs, glossary_entries, reading_progress, sessions, audit_logs, folders, series, email_verification_codes`。ORM 层使用 Sea-ORM，迁移层使用 sqlx。外键已全部移除（业务层手动级联）。
+SQLite (WAL mode)。**12 个 migration 文件**在 `server/migrations/`（启动自动运行），最新为 `20261216000001_user_llm_providers.sql`。核心表：`users, novels, chapters`(无 translated_title，不翻标题), `folders, series, reading_progress, audit_logs, translation_jobs`(含 pipeline_name / mode / 通用进度), `chapter_sections, glossary_entries, pipeline_states`(各流水线私有中间态), `user_llm_providers, user_pipeline_bindings`(用户 LLM 配置与装载)。完整 DDL、分层说明与各模块读写契约矩阵见 `docs/database-design.md`。ORM 层使用 Sea-ORM，迁移层使用 sqlx。外键已全部移除（业务层手动级联）。
 
 ### 任务管理与翻译执行解耦
 
-`task_man` 模块只管 **job 记录的 CRUD + 入队**，`translation/worker` 负责 **执行**，两者通过 `AppState` 共享的 `JobQueue`（tokio::mpsc）解耦：
+`task_man` 模块只管 **job 记录的 CRUD + 入队**，`translate/worker` 负责 **执行**，两者通过 `AppState` 共享的 `JobQueue`（tokio::mpsc）解耦：
 
-- `POST /api/v1/tasks`（task_man::start）：建 job 记录(queued) → `state.job_queue.enqueue(job_id)` → 立即返回。handler **完全不知道 worker 如何执行**。
+- `POST /api/v1/tasks`（task_man::start）：参数 `pipeline_name`（必须是已注册名，默认 `config.active_pipeline`）+ `mode`（`translate` 只译待翻译章节 / `analyze` 只跑预分析后结束，要求流水线支持 / `retranslate` 清空译文与中间态后整本重译）。handler 先校验：流水线已注册、该用户该流水线的 LLM 槽位已全部装载（未装载 → 400，文案面向用户），同一本书上已有活动任务且模式能覆盖则直接复用；通过后建 job 记录(queued) → `state.job_queue.enqueue(job_id)` → 立即返回。handler **完全不知道 worker 如何执行**。
 - `POST /api/v1/tasks/{id}/cancel`（task_man::cancel）：从 `state.cancel_registry` 取出该 job 的 CancellationToken 并 `cancel()`；worker 在 checkpoint 处感知退出。
 - 上传小说（`novel::upload_novel`）**只解析入库，不自动入队翻译**——翻译必须由用户手动 `POST /tasks` 触发。
 
-### Premium Job 状态机
+### Job 状态机
 
 ```
 queued → running → done
@@ -108,34 +114,35 @@ queued → running → done
                  → cancelled (用户取消；已 cancelled 的不会被覆盖成 FAILED/DONE)
 ```
 
-- **atomic claim**：worker `UPDATE translation_jobs SET status='running' WHERE id=? AND status='queued'`，`rows_affected==0` 表示已被其他 worker 抢占或状态已变，直接退出。**无 retrying 状态、无 retry 收敛逻辑**（不同于已移除的 fast 翻译）。
+- **atomic claim**：worker `UPDATE translation_jobs SET status='running' WHERE id=? AND status='queued'`，`rows_affected==0` 表示已被其他 worker 抢占或状态已变，直接退出。**无 retrying 状态、无 retry 收敛逻辑**。
 - **recover_incomplete_jobs**：服务重启时把滞留的 `running` job 重置为 `queued` 再入队，由新 worker 池消费（避免崩溃后 job 永远卡 running）。
-- **PremiumPipeline::resume**：worker 拿到 job 后调用，按当前进度决定走 `bootstrap`（首次预分析）还是直接续跑翻译；每章末 `finalize_chapter_status` 把 sections 译文拼接写入 `chapters.translation_text` + 汇总 `translation_status`。
+- **流水线 resume**：worker 拿到 job 后按 `pipeline_name` 从 `PipelineRegistry` 取流水线并调用 `resume`，按当前进度决定走 `bootstrap`（首次预分析）还是直接续跑翻译。`bootstrap_qa` 每章末 `finalize_chapter_status` 把 sections 译文拼接写入 `chapters.translation_text` + 汇总 `translation_status`；新流水线只要把整章最终译文写回 `chapters` 即可被阅读器与评测读取，中间态存 `pipeline_states`。
 
-### LLM Translation
+### LLM 配置：用户级 provider + 流水线装载（存 DB），TOML 只给 bench
 
-配置在 TOML 的 `[llm]` 和 `[providers.*]` 段。支持多个 provider，通过 `llm.active_provider` 切换。每个 provider 可配置多个 model 及其覆盖参数。
+- Web 服务里 provider 属于**用户**：表 `user_llm_providers`，由设置页通过 `/api/v1/llm/providers` CRUD 维护，`POST /llm/providers/{id}/test` 测连接。字段与 TOML `[providers.*]` 对齐（kind / base_url / api_key / chat_path / headers_json / timeout_seconds / stream / default_model / default_temperature / models_json / 分段大小 / rate_limit_per_min / max_concurrency）。`api_key` 当前**明文入库**（见 `docs/database-design.md` 4.12），接口返回一律经 `mask_secret` 打码。
+- 流水线只声明自己需要哪些 LLM 槽位（`TranslationPipeline::llm_slots() -> Vec<LlmSlot{key,label,description}>`，`LlmSlot::TRANSLATE` 是通用正文翻译槽）；「某用户给某流水线每个槽位绑哪个 provider / model」存 `user_pipeline_bindings`（`GET /llm/bindings`，`PUT /llm/bindings/{pipeline_name}`；`model` 为空用 provider 的 `default_model`）。
+- 任务开始时 `ProviderResolver::resolve` 把两者拼成 `LlmSlots`（槽位 → `Arc<LlmClient>`），并按 (provider_id, updated_at, model) 缓存客户端，同一 provider 的限流器跨任务复用；改 key / base_url 后 `updated_at` 变化自然失效。任一槽位未装载、provider 已删或配置非法 → 任务不能开始（接口侧 400）。bench 与测试用 `ProviderResolver::fixed(client)`（所有槽位同一客户端，不查库）。
+- `GET /api/v1/pipelines` 返回注册流水线（name / description / 支持的模式 / slots / configured），前端据此渲染装载表单与「未装载」提示；`config.active_pipeline` 只是默认选中的流水线名。
 
-精翻流程（`translation/premium/`）：`PremiumPipeline::resume` →（首次）`bootstrap` 预分析 → `segment` 分段 → `orchestrator` 章节编排并发翻译各 section → `finalize_chapter_status` 拼接整章译文 + 汇总状态。section 粒度译文写 `chapter_sections.translation_text` + `translation_status`；章级拼接译文写 `chapters.translation_text`。前端通过 `GET /translation/chapter/{chapter_id}` 读整章译文、`GET /novels/{id}/toc` 的 `translation_status` 判断章节可点性。
-
-> **注**：fast（边看边翻）模式、SSE 实时推送（EventBus + `/translation/events`）、章节标题翻译（`translated_title`）均在 `feat/premium-only` 分支移除。当前只有 premium 精翻，进度通过 `GET /api/v1/tasks/{id}`（task_man::detail）轮询。
+> **注**：fast（边看边翻）模式、SSE 实时推送（EventBus + `/translation/events`）、章节标题翻译（`translated_title`）均已在 `feat/premium-only` 分支移除。进度通过 `GET /api/v1/tasks/{id}`（task_man::detail，读 `progress_total / progress_done`）轮询。
 
 ### Frontend (`web/src/`)
 
 ```
-api/             → axios HTTP 客户端分模块 (auth, novels, reader, translation)
+api/             → axios HTTP 客户端分模块 (auth, novels, reader, tasks, pipelines, llm)
 pages/           → LibraryPage, ReaderPage, LoginPage, RegisterPage, SettingsPage
 components/      → BookCard, FileUploader, NavBar, ProgressBar, SectionRenderer,
                    SelectionTooltip, StaleBanner, TocSidebar
-stores/          → Pinia stores: auth, library, reader, settings, translation
+stores/          → Pinia stores: auth, library, reader, tasks, pipelines, llm, toast
 router/          → Vue Router (history mode)
 styles/          → Tailwind CSS + CSS variables
 ```
 
 构建产物输出到 `web/dist/`，后端直接 serve 并做 SPA fallback（Vue Router history mode）。
 
-> ⚠️ 前端 `web/src/api/translation.ts` 当前与后端不同步（残留已删除的旧接口如 `/translation/retranslate`、`/translation/sections/status`，且未接入新的 `/api/v1/tasks` 与 `/translation/chapter/{id}`），需另行同步。
+> 设置页 `/settings`：provider 卡片（增删改 + 测试连接）与每条流水线的装载表单（每个槽位选 provider + model）。`pipelines` store 的 `isConfigured(name)` 驱动 BookCard 的「未装载 LLM，去设置」提示与按钮禁用；旧后端（没有 `/llm`、`/pipelines` 的 `configured` 字段）时 store 回退为空列表 / 视为已配置。
 
 ### Deploy
 
-Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个用户。数据持久化通过 `runtime-data/` 卷挂载到 `/app/data`。
+Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个用户。数据持久化通过 `server/runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`）。

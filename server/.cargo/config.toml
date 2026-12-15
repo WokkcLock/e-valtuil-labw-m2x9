@@ -1,0 +1,3 @@
+[alias]
+start = "run --offline -p app"
+user-init = "run --offline -p app -- admin user create --email dev@example.com --password dev123456"

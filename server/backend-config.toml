@@ -9,9 +9,9 @@ app_port = 8080
 app_base_url = "http://localhost:5173"
 app_cors_allow_any = true
 
-database_url = "sqlite:../runtime-data/app.db?mode=rwc"
-upload_dir = "../runtime-data/uploads"
-cover_dir = "../runtime-data/covers"
+database_url = "sqlite:./runtime-data/app.db?mode=rwc"
+upload_dir = "./runtime-data/uploads"
+cover_dir = "./runtime-data/covers"
 
 session_ttl_seconds = 2592000
 session_cookie_secure = false

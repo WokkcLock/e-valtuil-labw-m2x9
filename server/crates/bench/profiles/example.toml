@@ -41,7 +41,7 @@ chapters = [0]
 reset_target_chapters = false
 
 # [可选] 仅 mode = "from_db" 生效：只读导出的已有 SQLite 路径
-# from_db = "../../../runtime-data/app.db"
+# from_db = "../../runtime-data/app.db"
 
 # [可选] 历史对比基线目录（或 summary.json）：报告多出一列对比，配合 [judge].pairwise_enabled=true 可算盲测胜率
 # compare = "runs/shoshimin-baseline-20261204-191037"
