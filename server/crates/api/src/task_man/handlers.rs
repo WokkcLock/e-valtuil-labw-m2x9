@@ -33,12 +33,12 @@ use common::error::{ApiResponse, AppError, AppResult};
 ///
 /// 流水线：请求里的 `pipeline_name` 必填且必须是已注册的名称（见 GET /pipelines）。
 ///
-/// 模式（`mode`，默认 `translate`）：`analyze` 只跑流水线的预分析阶段（所选流水线必须有这一阶段），
-/// `retranslate` 先清空这本书已有的译文再整本重译。
+/// 模式（`mode`，默认 `translate`）：`translate` 只译待翻译章节；`retranslate` 先清掉本流水线在这本书上的译文与进度再整本重译；
+/// 其他值必须是该流水线 `GET /pipelines` 里 `actions[]` 的 key（如 `bootstrap` 预分析、`glossary` 提取术语），否则 400 `unknown_mode`。
+/// 任务状态是通用的 queued/running/done/failed/cancelled，当前阶段由流水线自报在 `stage` 里。
 ///
-/// 去重规则：同 novel 已有**同一流水线**的活跃 job（queued/running/bootstrap/translating）且模式兼容时，
-/// 直接返回该 job_id，避免重复入队；模式不兼容（比如正在训练却要求重译），或已有别的流水线的活跃 job 时，
-/// 返回 BadRequest——两条流水线会同时改写同一批章节的译文，不能并行。
+/// 去重规则：同 novel 已有活跃 job（queued/running）时，同一流水线且模式兼容（`translate` 可搭 `retranslate` 的便车，其余必须相同）
+/// 直接返回该 job_id；模式不兼容或活跃 job 属于别的流水线时返回 400 `novel_busy`——一本书同时只有一个活动任务。
 #[utoipa::path(
     post,
     summary = "触发任务",

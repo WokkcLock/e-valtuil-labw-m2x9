@@ -9,7 +9,7 @@ pub struct StartBody {
     /// 指定翻译流水线（如 `bootstrap_qa`、`jsonl_window`），必填；可选值见 GET /pipelines
     #[serde(default)]
     pub pipeline_name: Option<String>,
-    /// 运行模式：`translate`（默认，只译待翻译章节）/ `analyze`（只跑预分析，即“训练”）/ `retranslate`（清空已有译文后整本重译）
+    /// 运行模式：`translate`（默认，只译待翻译章节）/ `retranslate`（清掉本流水线已有译文后整本重译）/ 流水线声明的动作 key（见 GET /pipelines 的 actions[]）
     #[serde(default)]
     pub mode: Option<String>,
 }
@@ -23,7 +23,7 @@ pub struct StartResponse {
     pub status: String,
     /// 任务实际使用的流水线
     pub pipeline_name: String,
-    /// 任务的运行模式：translate / analyze / retranslate
+    /// 任务的运行模式：translate / retranslate / 动作 key
     pub mode: String,
     /// true 表示返回的是已有的活跃任务，没有新建
     pub reused: bool,
