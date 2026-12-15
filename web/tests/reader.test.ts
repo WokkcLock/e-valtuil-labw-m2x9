@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import MockAdapter from 'axios-mock-adapter'
 import apiClient from '../src/api/client'
 
-const tocItem = { id: 'c0', chapter_idx: 0, title: 't', source_text_scalar_count: 10, translation_status: 'translated' }
+const tocItem = { id: 'c0', chapter_idx: 0, title: 't', source_text_scalar_count: 10, translation_status: 'translated', chapter_kind: 'story' }
 
 describe('reader store 进度同步', () => {
   beforeEach(() => { setActivePinia(createPinia()); new MockAdapter(apiClient).reset() })
@@ -44,7 +44,7 @@ describe('reader store 进度同步', () => {
       tocPipelines.push(c.params?.pipeline)
       return [200, { code: 0, message: 'ok', data: { pipeline: c.params?.pipeline ?? 'bootstrap_qa', items: [tocItem], total: 1 } }]
     })
-    mock.onGet('/translation/chapter/c0').reply((c) => [200, { code: 0, message: 'ok', data: { id: 'c0', chapter_idx: 0, title: 't', translation_text: 'x', total_chapters: 1, translation_status: 'translated', pipeline_name: c.params?.pipeline ?? 'bootstrap_qa' } }])
+    mock.onGet('/translation/chapter/c0').reply((c) => [200, { code: 0, message: 'ok', data: { id: 'c0', chapter_idx: 0, title: 't', translation_text: 'x', total_chapters: 1, translation_status: 'translated', chapter_kind: 'story', pipeline_name: c.params?.pipeline ?? 'bootstrap_qa' } }])
     const { useReaderStore } = await import('../src/stores/reader')
     const r = useReaderStore()
     await r.resume('n1', '书名', 'bootstrap_qa')
@@ -70,7 +70,7 @@ describe('reader store 进度同步', () => {
       tocPipelines.push(c.params?.pipeline)
       return [200, { code: 0, message: 'ok', data: { pipeline: 'jsonl_window', items: [tocItem], total: 1 } }]
     })
-    mock.onGet('/translation/chapter/c0').reply(() => [200, { code: 0, message: 'ok', data: { id: 'c0', chapter_idx: 0, title: 't', translation_text: 'x', total_chapters: 1, translation_status: 'translated', pipeline_name: 'jsonl_window' } }])
+    mock.onGet('/translation/chapter/c0').reply(() => [200, { code: 0, message: 'ok', data: { id: 'c0', chapter_idx: 0, title: 't', translation_text: 'x', total_chapters: 1, translation_status: 'translated', chapter_kind: 'story', pipeline_name: 'jsonl_window' } }])
     const { useReaderStore } = await import('../src/stores/reader')
     const r = useReaderStore()
     await r.resume('n1', '书名')

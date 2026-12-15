@@ -13,6 +13,8 @@ pub struct TocItem {
     pub source_text_scalar_count: i64,
     /// 该流水线下的翻译状态：translated / qa_failed / no_translate（这条流水线还没翻这章）
     pub translation_status: String,
+    /// 章节类型（story / illustration / meta …）：非 story 的章节不翻译，客户端据此显示「不需要翻译」
+    pub chapter_kind: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -41,6 +43,8 @@ pub struct ChapterResponse {
     pub translation_status: String,
     /// 这份译文来自哪条流水线（`pipeline` 参数；不传时为这本书的主流水线）
     pub pipeline_name: String,
+    /// 章节类型（story / illustration / meta …）：非 story 的章节不翻译，客户端据此显示「不需要翻译」
+    pub chapter_kind: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

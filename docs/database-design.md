@@ -468,6 +468,7 @@ CREATE TABLE IF NOT EXISTS chapter_translations (
   - `retranslate`：`clear_for_retranslation` 只清本流水线自己的译文行 + 章节域进度（各流水线的 `clear_translation_state`），资产保留，整本重跑。
   - `translate`：开跑前 `clear_incomplete_other_pipelines(db, novel, keep)` 清掉同一本书上**其他没译完**的流水线（已结算 story 章数 < 总数）的译文行 + 章节域进度；资产保留；已译完的其他流水线不动。本流水线续跑自己的进度。
   - 删书：连同 `chapter_translations` 一起级联删除。
+- **非 story 章节不翻译**：插画 / 版权页等（`chapters.chapter_kind != 'story'`）没有 `chapter_translations` 行；toc 与章节接口随章节返回 `chapter_kind`（这类章节状态为 `no_translate`），客户端据此显示「不需要翻译」而不是「未翻译」。
 - **无回填**：迁移不把 `chapters` 四列的旧译文搬过来，旧译文直接丢弃（用户决定不要旧数据）。
 
 ---
@@ -476,7 +477,7 @@ CREATE TABLE IF NOT EXISTS chapter_translations (
 
 | 模块 / 角色 | 读哪些表 | 写哪些表 |
 | --- | --- | --- |
-| **前端阅读器 / 目录 (`api/reader`)** | `novels`, `chapters`, `chapter_translations`（按 `?pipeline=`，缺省 `primary_pipeline`）, `reading_progress` | `reading_progress` |
+| **前端阅读器 / 目录 (`api/reader`)** | `novels`, `chapters`, `chapter_translations`（按 `?pipeline=`，缺省 `primary_pipeline`；非 story 章节不翻译、没有 `chapter_translations` 行，接口随章节下发 `chapter_kind` 供客户端显示「不需要翻译」）, `reading_progress` | `reading_progress` |
 | **任务管理 (`api/task_man`)** | `novels`, `translation_jobs` | `translation_jobs` |
 | **小说管理 / 删除 (`api/novel`)** | `novels`, `folders`, `series`, `chapter_translations`（详情里的 `translations[]`） | `novels`, `chapters`, 删书级联清理 `translation_jobs` / `pipeline_states` / `chapter_sections` / `chapter_translations` / `reading_progress` |
 | **流水线 / 术语表 (`api/pipeline`)** | `pipeline_states`（经 `GlossaryEditor`） | `pipeline_states`（可编辑术语表的 PUT / DELETE） |

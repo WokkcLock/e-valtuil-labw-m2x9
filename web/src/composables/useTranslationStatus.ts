@@ -19,6 +19,12 @@ export function isReadableStatus(status: string | undefined): boolean {
   return status === 'translated' || status === 'qa_failed'
 }
 
+// 插画、版权页这类没有正文的章节不翻译（它们没有 chapter_translations 行，类型随接口下发）；
+// 兼容旧的 skipped 状态写法
+export function isSkipped(item: { translation_status: string; chapter_kind?: string }): boolean {
+  return item.translation_status === 'skipped' || (!!item.chapter_kind && item.chapter_kind !== 'story')
+}
+
 export function translatedChapters(summary?: ChapterProgress): number {
   return summary?.chapter_translated ?? 0
 }

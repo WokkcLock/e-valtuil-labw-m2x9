@@ -16,6 +16,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { pipelineLabel } from '../composables/useTaskDisplay'
+import { isSkipped } from '../composables/useTranslationStatus'
 import { useReaderStore } from '../stores/reader'
 import type { ChapterTranslation } from '../types'
 
@@ -37,8 +38,9 @@ const sourceLine = computed(() => {
 })
 
 const placeholder = computed(() => {
-  const status = props.chapter?.translation_status ?? ''
-  if (status === 'skipped') return '本章不需要翻译（插画、版权页这类没有正文的页面）。'
+  const chapter = props.chapter
+  const status = chapter?.translation_status ?? ''
+  if (chapter && isSkipped(chapter)) return '本章不需要翻译（插画、版权页这类没有正文的页面）。'
   return ['translating', 'premium_translate_running'].includes(status)
     ? '本章正在翻译，译好后会自动显示。'
     : '本章尚未翻译'

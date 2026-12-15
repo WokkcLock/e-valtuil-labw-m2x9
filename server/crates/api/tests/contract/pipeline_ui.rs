@@ -747,6 +747,7 @@ async fn translations_coexist_per_pipeline_and_reading_selects_pipeline() {
         create_authenticated_user(harness.db(), "reader@example.com").await;
     let novel_id = insert_owned_novel(harness.db(), &owner_id, "双译之书").await;
     let chapter = insert_chapter_row(harness.db(), &novel_id, 0, chapter_kind::STORY).await;
+    let _illustration = insert_chapter_row(harness.db(), &novel_id, 1, chapter_kind::ILLUSTRATION).await;
     let base = chrono::Utc::now().timestamp();
     insert_translation_row_at(
         harness.db(),
@@ -776,8 +777,13 @@ async fn translations_coexist_per_pipeline_and_reading_selects_pipeline() {
     .await;
     assert_eq!(status, 200, "{toc}");
     assert_eq!(toc["data"]["pipeline"], "bootstrap_qa");
-    assert_eq!(toc["data"]["total"], 1);
+    assert_eq!(toc["data"]["total"], 2);
     assert_eq!(toc["data"]["items"][0]["translation_status"], "translated");
+    // 章节类型随目录一起下发：正文章节是 story
+    assert_eq!(toc["data"]["items"][0]["chapter_kind"], "story");
+    // 插画章节没有 chapter_translations 行：状态 no_translate、类型 illustration，客户端据此显示「不需要翻译」
+    assert_eq!(toc["data"]["items"][1]["translation_status"], "no_translate");
+    assert_eq!(toc["data"]["items"][1]["chapter_kind"], "illustration");
 
     let (status, body) = get_json(
         server,
@@ -789,6 +795,17 @@ async fn translations_coexist_per_pipeline_and_reading_selects_pipeline() {
     assert_eq!(body["data"]["translation_text"], "B");
     assert_eq!(body["data"]["pipeline_name"], "jsonl_window");
     assert_eq!(body["data"]["translation_status"], "translated");
+    assert_eq!(body["data"]["chapter_kind"], "story");
+
+    // pipeline 名两端的空白会被忽略（校验和查找都用去掉空白后的名字）
+    let (status, padded) = get_json(
+        server,
+        &format!("/api/v1/novels/{novel_id}/toc?pipeline=%20bootstrap_qa%20"),
+        &owner_cookie,
+    )
+    .await;
+    assert_eq!(status, 200, "{padded}");
+    assert_eq!(padded["data"]["pipeline"], "bootstrap_qa");
 
     // 不带 pipeline：两条并列，按 updated_at 最新的 jsonl_window 为主流水线
     let (status, toc) = get_json(server, &format!("/api/v1/novels/{novel_id}/toc"), &owner_cookie).await;
@@ -804,7 +821,7 @@ async fn translations_coexist_per_pipeline_and_reading_selects_pipeline() {
     assert_eq!(body["data"]["pipeline_name"], "jsonl_window");
 
     // 没有这条流水线译文的章节：状态 no_translate、正文为空，而不是别人的译文
-    let other = insert_chapter_row(harness.db(), &novel_id, 1, chapter_kind::STORY).await;
+    let other = insert_chapter_row(harness.db(), &novel_id, 2, chapter_kind::STORY).await;
     let (status, body) = get_json(
         server,
         &format!("/api/v1/translation/chapter/{other}?pipeline=bootstrap_qa"),

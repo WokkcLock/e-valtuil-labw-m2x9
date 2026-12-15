@@ -57,6 +57,7 @@ pub async fn get_toc(
                 title: c.title,
                 source_text_scalar_count: c.source_text_scalar_count,
                 translation_status,
+                chapter_kind: c.chapter_kind,
             }
         })
         .collect();
@@ -121,6 +122,7 @@ pub async fn get_chapter_translation(
         total_chapters: total,
         translation_status,
         pipeline_name,
+        chapter_kind: chapter.chapter_kind,
     }))
 }
 

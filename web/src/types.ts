@@ -97,6 +97,8 @@ export interface Glossary {
 export interface TocItem {
   id: string; chapter_idx: number; title: string | null
   source_text_scalar_count: number; translation_status: string
+  // 章节类型（story / illustration / meta …）：非 story 的章节不翻译，按「不需要翻译」显示
+  chapter_kind: string
 }
 export interface TocResponse {
   // 这些状态来自哪条流水线（不传 pipeline 参数时是服务端选的那条）
@@ -108,6 +110,7 @@ export interface ChapterTranslation {
   translation_status: string
   // 产出这份译文的流水线
   pipeline_name: string
+  chapter_kind: string
 }
 export interface Progress {
   novel_id: string; section_idx: number; scroll_y: number; updated_at: number | null

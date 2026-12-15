@@ -55,7 +55,7 @@ api/src/
   middleware/    → trace.rs(trace_id) + rate_limit.rs（MVP 透传，未实际限流）
   auth/          → 注册（邮箱验证码）/登录/登出/session cookie/public config (Argon2)；middleware::AuthUser extractor
   novel/         → EPUB 上传解析入库、列表/详情/删除/下载/封面、文件夹
-  reader/        → toc、章节译文、阅读进度；都按 `?pipeline=` 读 chapter_translations，缺省取 primary_pipeline（已译章最多的流水线）
+  reader/        → toc、章节译文、阅读进度；都按 `?pipeline=` 读 chapter_translations，缺省取 primary_pipeline（已译章最多的流水线）；插画/版权页等非 story 章节不翻译、没有 chapter_translations 行，接口随章节下发 `chapter_kind`，前端据此显示「不需要翻译」
   task_man/      → 任务 start(含 mode)/page/detail/cancel/delete；只负责 job 记录 + 入队
   pipeline/      → GET /pipelines（注册流水线 + actions + glossary 能力 + 槽位 + 是否已装载）；
                    GET/PUT/DELETE /novels/{id}/pipelines/{name}/glossary[/{term_id}]（经 GlossaryEditor，不支持的 404、只读的 400）

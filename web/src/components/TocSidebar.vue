@@ -6,11 +6,11 @@
     <div
       v-for="item in reader.toc" :key="item.id"
       class="ch" :class="{ act: item.chapter_idx === reader.currentIdx }"
-      :title="item.title ? `${item.title} · ${statusText(item.translation_status)}` : statusText(item.translation_status)"
+      :title="item.title ? `${item.title} · ${statusText(item)}` : statusText(item)"
       @click="emit('select', item.chapter_idx)"
     >
       <span class="ch-name">{{ item.title || `第 ${item.chapter_idx + 1} 章` }}</span>
-      <span class="dot" :class="dotClass(item.translation_status)"></span>
+      <span class="dot" :class="dotClass(item)"></span>
     </div>
   </aside>
 </template>
@@ -19,6 +19,8 @@
 import { computed } from 'vue'
 import { useReaderStore } from '../stores/reader'
 import { isActive, useTasksStore } from '../stores/tasks'
+import type { TocItem } from '../types'
+import { isSkipped } from '../composables/useTranslationStatus'
 import { usePipelinesStore } from '../stores/pipelines'
 import { modeLabel, pipelineLabel, stageProgressText, stageLabel } from '../composables/useTaskDisplay'
 
@@ -28,18 +30,20 @@ const pipelines = usePipelinesStore()
 const emit = defineEmits<{ select: [idx: number] }>()
 
 // 圆点：绿 = 已有译文，黄 = 正在翻译，灰 = 还没有
-function dotClass(status: string): string {
+function dotClass(item: TocItem): string {
+  const status = item.translation_status
   if (status === 'qa_failed') return 'on warn'
   if (status === 'translated') return 'on'
   if (status === 'translating' || status === 'premium_translate_running') return 'run'
   return ''
 }
 
-function statusText(status: string): string {
+function statusText(item: TocItem): string {
+  const status = item.translation_status
   if (status === 'translated') return '已译'
   if (status === 'qa_failed') return '已译（未通过质检）'
   if (status === 'translating' || status === 'premium_translate_running') return '翻译中'
-  if (status === 'skipped') return '跳过'
+  if (isSkipped(item)) return '跳过'
   return '未翻译'
 }
 
