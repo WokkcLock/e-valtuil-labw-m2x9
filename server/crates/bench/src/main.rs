@@ -2083,6 +2083,18 @@ mod tests {
         .insert(&conn)
         .await
         .expect("insert illus ch");
+        chapter_translations::ActiveModel {
+            chapter_id: Set("ch_illus".into()),
+            pipeline_name: Set("pipe_x".into()),
+            translation_text: Set("口絵".into()),
+            translation_doc_json: Set(String::new()),
+            translation_status: Set(chapter_status::TRANSLATED.into()),
+            translated_title: Set(None),
+            updated_at: Set(now),
+        }
+        .insert(&conn)
+        .await
+        .expect("insert illus translation");
 
         // Ch 1: Story chapter with translation_doc_json, translated_title, section, and chapter pipeline_state
         chapters::ActiveModel {
@@ -2159,13 +2171,12 @@ mod tests {
             .await
             .expect("reset selected story chapters");
 
-        // Illustration chapters are not touched by reset (no translation row ever created).
-        assert!(
-            contract::load_chapter_translation(&conn, "ch_illus", "pipe_x")
-                .await
-                .expect("load illus translation")
-                .is_none()
-        );
+        // Illustration chapters are not touched by reset: their translation row survives.
+        let illus = contract::load_chapter_translation(&conn, "ch_illus", "pipe_x")
+            .await
+            .expect("load illus translation")
+            .expect("illustration translation row must be preserved by reset");
+        assert_eq!(illus.translation_status, chapter_status::TRANSLATED);
         // Story chapter's "pipe_x" translation row is deleted on reset.
         assert!(
             contract::load_chapter_translation(&conn, "ch_story", "pipe_x")
@@ -2366,10 +2377,10 @@ mod tests {
             chapter_id: Set("ch_ir_bqa".into()),
             pipeline_name: Set("bootstrap_qa".into()),
             translation_text: Set(format!(
-"{}\n\n{}",
-strip_micro_markup(tr0),
-strip_micro_markup(tr1)
-)),
+                "{}\n\n{}",
+                strip_micro_markup(tr0),
+                strip_micro_markup(tr1)
+            )),
             translation_doc_json: Set(String::new()),
             translation_status: Set(chapter_status::TRANSLATED.into()),
             translated_title: Set(Some("第一章".into())),
