@@ -353,6 +353,8 @@ CREATE INDEX idx_jobs_user_status ON translation_jobs(user_id, status, created_a
 - **`stage`**：`status` 只是通用状态机，流水线通过 `translate::contract::report_job_stage` 自报当前阶段（常量 `premium_job_stage`：`bootstrap` / `glossary` / `translating`），前端据此显示「预分析中 / 提取术语中 / 翻译中」。worker 领取任务时把 `stage` 清空。迁移把旧库里塞在 `status` 的 `bootstrap` / `translating` 归一化为 `status='running'` + `stage`，旧 `mode='analyze'` 按流水线名改写为动作键。
 - **解决的问题**：此前 `GET /api/v1/tasks/{id}` 硬编码执行 `SELECT COUNT(*) FROM chapter_sections` 来算进度，导致不走 `chapter_sections` 的新流水线永远显示进度异常。改为读取 `progress_total / progress_done`（老任务 `progress_total == 0` 时回退数 `chapter_sections`）后，`api` 层与具体流水线彻底解耦。
 
+#### 4.9 术语（原 `glossary_entries`，已删除）
+
 - **术语表没有公共表**：`glossary_entries` 已由 `20261216000003` 删除。术语是各流水线的私有机能（`TranslationPipeline::glossary()` → `GlossaryEditor`），落在 `pipeline_states`：`bootstrap_qa` 的术语在预分析产物 `bootstrap` 里、只读；`jsonl_window` 把提取结果存 `glossary`、用户手写术语存 `glossary_user`（同一原文以用户术语优先）、可增删。读写走 `/api/v1/novels/{novel_id}/pipelines/{pipeline_name}/glossary`，不声明术语表的流水线 → 404 `glossary_not_supported`。
 
 ---
@@ -460,7 +462,8 @@ CREATE TABLE IF NOT EXISTS chapter_translations (
 );
 ```
 - **一行 = 某条流水线对某一章的整章最终译文**，主键 `(chapter_id, pipeline_name)`。写入口是 `translate::contract::persist_chapter_translation`（按 (chapter, pipeline) upsert）与 `set_chapter_translation_status`；同一本书可以同时保留多条流水线各自完整译完的结果。
-- **阅读按流水线**：`GET /novels/{id}/toc`、`GET /translation/chapter/{id}` 接受可选 `?pipeline=`，不传时用 `primary_pipeline`（已译 story 章最多的流水线，平手取最近更新）。小说详情返回 `translations[]`（每条流水线的 `pipeline_name / chapter_total / chapter_translated / chapter_pending`），前端据此渲染阅读器里的流水线切换下拉。
+- **`translation_status`**：取值来自 `constants::chapter_status`；「已结算」= `translated` / `qa_failed`（`contract.rs` 的 `load_pending_story_chapters` / `count_unsettled_story_chapters` / `primary_pipeline` 都按这个口径算）。
+- **阅读按流水线**：`GET /novels/{id}/toc`、`GET /translation/chapter/{id}` 接受可选 `?pipeline=`，不传时用 `primary_pipeline`（已结算（translated / qa_failed）的 story 章最多的流水线，平手取最近更新）。小说详情返回 `translations[]`（每条流水线的 `pipeline_name / chapter_total / chapter_translated / chapter_pending`），前端据此渲染阅读器里的流水线切换下拉。
 - **清理规则**（`translate/worker.rs`）：
   - `retranslate`：`clear_for_retranslation` 只清本流水线自己的译文行 + 章节域进度（各流水线的 `clear_translation_state`），资产保留，整本重跑。
   - `translate`：开跑前 `clear_incomplete_other_pipelines(db, novel, keep)` 清掉同一本书上**其他没译完**的流水线（已结算 story 章数 < 总数）的译文行 + 章节域进度；资产保留；已译完的其他流水线不动。本流水线续跑自己的进度。

@@ -138,7 +138,7 @@ queued → running → done
 - 任务开始时 `ProviderResolver::resolve` 把两者拼成 `LlmSlots`（槽位 → `Arc<LlmClient>`），并按 (provider_id, updated_at, model) 缓存客户端，同一 provider 的限流器跨任务复用；改 key / base_url 后 `updated_at` 变化自然失效。任一槽位未装载、provider 已删或配置非法 → 任务不能开始（接口侧 400）。bench 与测试用 `ProviderResolver::fixed(client)`（所有槽位同一客户端，不查库）。
 - `GET /api/v1/pipelines` 返回注册流水线（name / description / actions[] / capabilities{glossary, glossary_editable} / slots / configured），前端据此渲染装载表单与「未装载」提示；响应里的 `active` 固定为默认流水线名 `bootstrap_qa`（配置里已没有 active_pipeline，任务必须显式指定 `pipeline_name`）。
 
-> **注**：fast（边看边翻）模式、SSE 实时推送（EventBus + `/translation/events`）、章节标题翻译（`translated_title`）均已在 `feat/premium-only` 分支移除。进度通过 `GET /api/v1/tasks/{id}`（task_man::detail，读 `progress_total / progress_done`）轮询。
+> **注**：fast（边看边翻）模式与 SSE 实时推送（EventBus + `/translation/events`）已在 `feat/premium-only` 分支移除。章节标题**不再单独发请求翻译**：`translated_title` 按 (chapter, pipeline) 存在 `chapter_translations`，由 `contract::persist_chapter_translation` 从译文推导——流水线输出带标题就清洗后用，没带时若原文首块是 1/2 级标题且首个 span 的首行非空，就取它当标题；upsert 时只在本次有标题才覆盖，`None` 保留旧值。进度通过 `GET /api/v1/tasks/{id}`（task_man::detail，读 `progress_total / progress_done`）轮询。
 
 ### Frontend (`web/src/`)
 
