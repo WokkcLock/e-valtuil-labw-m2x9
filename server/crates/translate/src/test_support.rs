@@ -4,7 +4,7 @@
 //! 避免根目录模块为了取测试夹具而反向依赖某一条具体流水线。
 
 use common::db;
-use common::entities::{chapters, novels, translation_jobs};
+use common::entities::{chapter_translations, chapters, novels, translation_jobs};
 use common::error::AppError;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
 
@@ -142,7 +142,6 @@ pub async fn insert_chapter(
     chapter_id: &str,
     chapter_idx: i64,
     chapter_kind: &str,
-    status: &str,
     doc: &common::doc_ir::ChapterDocument,
 ) -> chapters::Model {
     let plain = doc.to_plain_text();
@@ -151,20 +150,38 @@ pub async fn insert_chapter(
         novel_id: Set(novel_id.into()),
         chapter_idx: Set(chapter_idx),
         title: Set(Some("t".into())),
-        translated_title: Set(None),
         chapter_kind: Set(chapter_kind.into()),
         source_text: Set(plain.clone()),
         normalized_text: Set(plain.clone()),
         source_doc_json: Set(serde_json::to_string(doc).expect("serialize doc")),
         source_text_scalar_count: Set(i64::try_from(plain.chars().count()).unwrap_or(i64::MAX)),
         summary: Set(None),
-        translation_text: Set(String::new()),
-        translation_doc_json: Set(String::new()),
-        translation_status: Set(status.into()),
     }
     .insert(db)
     .await
     .expect("insert chapter")
+}
+
+/// 插一条 `chapter_translations` 行（某条流水线对某章的整章译文）。
+pub async fn insert_translation(
+    db: &DatabaseConnection,
+    chapter_id: &str,
+    pipeline_name: &str,
+    text: &str,
+    status: &str,
+) -> chapter_translations::Model {
+    chapter_translations::ActiveModel {
+        chapter_id: Set(chapter_id.into()),
+        pipeline_name: Set(pipeline_name.into()),
+        translation_text: Set(text.into()),
+        translation_doc_json: Set(String::new()),
+        translation_status: Set(status.into()),
+        translated_title: Set(None),
+        updated_at: Set(chrono::Utc::now().timestamp()),
+    }
+    .insert(db)
+    .await
+    .expect("insert chapter translation")
 }
 
 /// 插一条 premium 任务行。
@@ -190,6 +207,7 @@ pub async fn insert_premium_job(
         progress_total: Set(0),
         progress_done: Set(0),
         progress_unit: Set("block".into()),
+        stage: Set(String::new()),
     }
     .insert(db)
     .await

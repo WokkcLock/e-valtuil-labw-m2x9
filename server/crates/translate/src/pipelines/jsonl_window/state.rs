@@ -24,6 +24,9 @@ pub const STATE_KEY_ITEMS: &str = "items";
 /// 全书域状态键：术语提取结果与种子账本。
 pub const STATE_KEY_GLOSSARY: &str = "glossary";
 
+/// 全书域状态键：用户手工维护的术语（可编辑；合并时优先于提取结果）。
+pub const STATE_KEY_GLOSSARY_USER: &str = "glossary_user";
+
 const SCOPE_CHAPTER: &str = "chapter";
 const SCOPE_NOVEL: &str = "novel";
 
@@ -395,7 +398,6 @@ pub(crate) mod test_support {
     use std::collections::BTreeMap;
 
     use super::*;
-    use common::constants::chapter_status;
     use common::doc_ir::{ChapterKind, DOC_IR_SCHEMA_VERSION, DocBlock, IllustrationLayout};
 
     /// 由文档构造一个带 `source_doc_json` 的 story 章节行。
@@ -405,16 +407,12 @@ pub(crate) mod test_support {
             novel_id: "n_1".into(),
             chapter_idx: 0,
             title: Some("标题".into()),
-            translated_title: None,
             chapter_kind: "story".into(),
             source_text: String::new(),
             normalized_text: String::new(),
             source_doc_json: serde_json::to_string(doc).expect("serialize doc"),
             source_text_scalar_count: 0,
             summary: None,
-            translation_text: String::new(),
-            translation_doc_json: String::new(),
-            translation_status: chapter_status::NO_TRANSLATE.into(),
         }
     }
 

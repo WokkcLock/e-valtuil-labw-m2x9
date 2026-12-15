@@ -12,26 +12,26 @@
 //! - 流水线可以依赖根目录模块；根目录模块不得依赖具体流水线（注册表除外）；流水线之间不得互相依赖。
 //!
 //! ## 输入输出契约（详见 [`crate::contract`]）
-//! - **前向**：`contract::load_pending_story_chapters` 取待翻译章节，
+//! - **前向**：`contract::load_pending_story_chapters` 取本流水线待翻译章节，
 //!   `contract::resolve_chapter_source_doc` + `ChapterTranslationInput::from_doc` 得到块粒度输入。
-//! - **后向**：最终译文经 `contract::persist_chapter_translation` 清洗后写入
-//!   `chapters.translation_text` / `translation_doc_json` / `translation_status`
-//!   （`"translated"` / `"qa_failed"`），`bench` 按 `translation_doc_json` 的 span 对齐评测。
+//! - **后向**：最终译文经 `contract::persist_chapter_translation` 清洗后写入 `chapter_translations`
+//!   （主键 `(chapter_id, pipeline_name)`），各流水线的译文互不覆盖；阅读 / 目录 / 进度按流水线取用，
+//!   `bench` 按 `translation_doc_json` 的 span 对齐评测。
 //! - **私有状态**：中间态只写 `pipeline_states`（`common::pipeline_state::PipelineStateStore`），
 //!   不得借用其他流水线的表（`chapter_sections` 归 `bootstrap_qa` 私有）。
-//! - **可选（预分析/术语）**：可写入 `novels.source_language` 与 `glossary_entries`
-//!   （`scope_type = "novel"`, `scope_id = ctx.novel_id`），`bench` 会自动展示并统计术语命中率。
-//! - **任务**：进度走 `contract::report_job_progress`，全部结算后调用 `contract::mark_job_done`。
+//! - **可选（预分析/术语）**：可写入 `novels.source_language`；预分析产物与术语是流水线私有的，
+//!   存 `pipeline_states`，通过 [`TranslationPipeline::glossary`] 以 [`GlossaryEditor`] 能力对外暴露。
+//! - **任务**：进度走 `contract::report_job_progress`，所处阶段走 `contract::report_job_stage`，
+//!   全部结算后调用 `contract::mark_job_done`；任务状态本身只有 queued / running / done / failed / cancelled。
 //! - **按任务选流水线**：`worker::run_job` 用 `translation_jobs.pipeline_name` 从注册表解析执行器
 //!   （按 [`pipeline_name_for_job`] 统一规则：登记名已注册就用它，否则退默认流水线 [`DEFAULT_PIPELINE_NAME`]；
 //!   没有服务级「当前流水线」配置，每个任务都显式登记自己的流水线）。
 //!   `POST /tasks` 可选传 `pipeline_name`。
-//! - **任务模式**（[`JobMode`]，存 `translation_jobs.mode`）：`translate` 照常翻译；`analyze` 只跑预分析
-//!   （即流水线把 `options.bootstrap_only` 当 true 跑完就返回）；`retranslate` 由 worker 先调
-//!   [`crate::contract::clear_novel_translation`] 与 [`TranslationPipeline::clear_translation_state`]
-//!   清掉旧译文和中间态，再照常翻译。
-//! - **界面对接**：[`TranslationPipeline::supports_analysis`] 声明能否单独跑预分析，
-//!   [`TranslationPipeline::analysis_terms`] 交出预分析得到的术语。两者都有默认实现，接口层不读流水线私有状态。
+//! - **任务模式**（[`JobMode`]，存 `translation_jobs.mode`）：全局只有 `translate` / `retranslate` 两个值，
+//!   其余一律是流水线用 [`TranslationPipeline::actions`] 声明的动作 key（[`JobMode::Action`]），
+//!   由 worker 转交给 [`TranslationPipeline::run_action`]。
+//!   `translate` 开始前，同一本书上其他没译完的流水线会被清掉译文与进度（产物保留）；
+//!   `retranslate` 只针对同一流水线：先清它自己的译文与中间态（[`worker::clear_for_retranslation`]），再整本重跑。
 //! - **取消协作**：在关键检查点检查 `ctx.cancel.is_cancelled()`，被取消时提交已完成部分后尽快安全退出。
 
 use std::collections::{BTreeMap, HashMap};
@@ -48,63 +48,61 @@ use crate::llm_client::LlmClient;
 use crate::pipelines::{BootstrapQaPipeline, JsonlWindowPipeline};
 
 /// 任务的运行模式（`translation_jobs.mode`）：决定 worker 在调用流水线前后做什么。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobMode {
     /// 只译待翻译章节。
     Translate,
-    /// 只跑预分析阶段（Bootstrap、术语提取）后结束。
-    Analyze,
-    /// 先清空这本书已有的译文与流水线中间态，再整本重译。
+    /// 先清掉本流水线这本书已有的译文与中间态，再整本重译。
     Retranslate,
+    /// 流水线自己声明的动作（key 见 [`TranslationPipeline::actions`]），由 [`TranslationPipeline::run_action`] 执行。
+    Action(String),
 }
 
 impl JobMode {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Translate => premium_job_mode::TRANSLATE,
-            Self::Analyze => premium_job_mode::ANALYZE,
             Self::Retranslate => premium_job_mode::RETRANSLATE,
+            Self::Action(key) => key,
         }
     }
 
-    /// 名称去除首尾空白后不在已知集合里时返回 `None`。
+    /// 全局的两个模式按名称解析；其余非空字符串都是动作 key。空串视为没有模式。
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
+        let value = value.trim();
+        match value {
             premium_job_mode::TRANSLATE => Some(Self::Translate),
-            premium_job_mode::ANALYZE => Some(Self::Analyze),
             premium_job_mode::RETRANSLATE => Some(Self::Retranslate),
-            _ => None,
+            "" => None,
+            _ => Some(Self::Action(value.to_owned())),
         }
     }
 
-    /// 任务行上登记的模式；老任务行或写坏的值一律按普通翻译。
+    /// 任务行上登记的模式；老任务行或空值一律按普通翻译。
     pub fn from_stored(mode: &str) -> JobMode {
         JobMode::parse(mode).unwrap_or(JobMode::Translate)
     }
 
     /// 已有同流水线的活跃任务 `active` 时，本次请求能否直接复用它而不新建任务。
     ///
-    /// 正在整本重译的任务也算在翻译；其余模式必须完全一致——清空译文和只做分析都不能搭别的任务的便车。
+    /// 正在整本重译的任务也算在翻译；其余模式必须完全一致——清空译文和任何动作都不能搭别的任务的便车。
     pub fn is_satisfied_by(self, active: JobMode) -> bool {
         matches!(
-            (self, active),
-            (Self::Translate, Self::Translate)
-                | (Self::Translate, Self::Retranslate)
-                | (Self::Analyze, Self::Analyze)
-                | (Self::Retranslate, Self::Retranslate)
-        )
+            (&self, &active),
+            (Self::Translate, Self::Translate) | (Self::Translate, Self::Retranslate)
+        ) || self == active
     }
 }
 
-/// 预分析产出的术语，字段已整理成可以直接展示的形式。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnalysisTerm {
-    /// 原文写法；纯说明类条目（如文风提示）可能为空。
-    pub source: String,
-    /// 固定译文，可能为空。
-    pub target: String,
-    /// 影响译法或身份的补充说明，可能为空。
-    pub note: String,
+/// 流水线对外声明的一个可单独触发的动作（存 `translation_jobs.mode` 时就是它的 key）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineAction {
+    /// 写入任务行的模式值；流水线内唯一。
+    pub key: &'static str,
+    /// 界面显示名。
+    pub label: &'static str,
+    /// 这个动作做什么、不做什么。
+    pub description: &'static str,
 }
 
 /// 控制单次流水线运行的范围与可选参数。
@@ -114,8 +112,6 @@ pub struct PipelineRunOptions {
     pub retry_failed: bool,
     /// `None` = 翻译全书（生产默认）；`Some(vec)` = 仅翻译指定的 0-based 章节索引（bench 切片快跑）
     pub target_chapters: Option<Vec<usize>>,
-    /// true = 若流水线包含预分析阶段（Bootstrap、术语提取等），跑完该阶段即返回；无预分析阶段可直接返回 Ok
-    pub bootstrap_only: bool,
     /// 透传给具体流水线的自定义实验参数（由 profile TOML 的 `[pipeline_params]` 转换而来）
     pub params: serde_json::Value,
 }
@@ -125,11 +121,63 @@ impl Default for PipelineRunOptions {
         Self {
             retry_failed: false,
             target_chapters: None,
-            bootstrap_only: false,
             params: serde_json::Value::Object(Default::default()),
         }
     }
 }
+
+/// 术语表里的一条术语，来源可以是用户手工维护，也可以是流水线自己提取。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlossaryTerm {
+    /// 用户条目的稳定 id；流水线提取的条目为空串。
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    /// 影响译法或身份的补充说明。
+    pub note: Option<String>,
+    /// `"user"` 或 `"pipeline"`。
+    pub origin: String,
+}
+
+/// 新增 / 编辑一条术语时的输入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlossaryTermInput {
+    /// `Some` = 编辑这一条；`None` = 新增（或按相同原文覆盖）。
+    pub id: Option<String>,
+    pub source: String,
+    pub target: String,
+    pub note: Option<String>,
+}
+
+/// 流水线的术语表能力：界面通过它读写某本书在某条流水线下的术语。
+///
+/// 由 [`TranslationPipeline::glossary`] 交出；没有术语能力的流水线返回 `None`。
+#[async_trait]
+pub trait GlossaryEditor: Send + Sync {
+    /// 术语能否被用户编辑；只读的流水线（如 `bootstrap_qa`，术语来自预分析产物）返回 false。
+    fn editable(&self) -> bool {
+        true
+    }
+
+    /// 列出全部术语（用户条目在前还是流水线条目在前由实现决定，界面按 `origin` 区分）。
+    async fn list(&self, db: &DatabaseConnection, novel_id: &str) -> AppResult<Vec<GlossaryTerm>>;
+
+    /// 新增或编辑一条用户术语，返回落库后的条目。
+    async fn upsert(
+        &self,
+        db: &DatabaseConnection,
+        novel_id: &str,
+        input: GlossaryTermInput,
+    ) -> AppResult<GlossaryTerm>;
+
+    /// 按 id 删除一条用户术语。
+    async fn delete(&self, db: &DatabaseConnection, novel_id: &str, term_id: &str) -> AppResult<()>;
+}
+
+/// 术语的来源：用户手工维护。
+pub const GLOSSARY_ORIGIN_USER: &str = "user";
+/// 术语的来源：流水线提取。
+pub const GLOSSARY_ORIGIN_PIPELINE: &str = "pipeline";
 
 /// 流水线声明的一个 LLM 槽位：流水线说明自己需要几种模型能力，用户在设置页逐槽装载自己的 provider。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,28 +274,26 @@ pub trait TranslationPipeline: Send + Sync {
     /// 执行流水线，按模块顶部文档的 DB 契约读写结果。
     async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()>;
 
-    /// 是否包含可以单独运行的预分析阶段（Bootstrap、术语提取等）。
-    ///
-    /// 默认没有；声明了有的流水线才能接 `analyze` 模式的任务。
-    fn supports_analysis(&self) -> bool {
-        false
+    /// 流水线允许单独触发的动作（如只跑预分析、只提取术语）；默认没有。
+    fn actions(&self) -> Vec<PipelineAction> {
+        Vec::new()
     }
 
-    /// 该流水线为某本书预分析得到的术语，供界面展示；没有或尚未分析时返回空列表。
-    ///
-    /// 只交出真正的术语（有原文的条目）。角色设定、文风提示这类没有原文的附注不算术语，
-    /// 留在流水线自己的存储里。
-    async fn analysis_terms(
-        &self,
-        _db: &DatabaseConnection,
-        _novel_id: &str,
-    ) -> AppResult<Vec<AnalysisTerm>> {
-        Ok(Vec::new())
+    /// 执行 [`Self::actions`] 里的一个动作。接口层会先校验 key，这里是兜底：未声明的动作一律 BadRequest。
+    async fn run_action(&self, _ctx: &PipelineRunContext, key: &str) -> AppResult<()> {
+        Err(common::error::AppError::BadRequest(format!(
+            "unknown_action: {key}"
+        )))
+    }
+
+    /// 流水线的术语表能力；没有术语的流水线返回 `None`。
+    fn glossary(&self) -> Option<&dyn GlossaryEditor> {
+        None
     }
 
     /// 清掉某本书在本流水线里的翻译中间态，让它可以被整本重译；预分析产物（术语等）应保留。
     ///
-    /// 公共译文（`chapters`）由 [`crate::contract::clear_novel_translation`] 负责，这里只管私有状态。默认不动。
+    /// 本流水线的译文行（`chapter_translations`）由 [`crate::worker::clear_for_retranslation`] 负责，这里只管私有状态。默认不动。
     async fn clear_translation_state(
         &self,
         _db: &DatabaseConnection,
@@ -304,6 +350,19 @@ impl PipelineRegistry {
             .map(|p| (p.name(), p.description()))
             .collect()
     }
+
+    /// 已注册流水线 `name` 声明的动作；未注册视为没有动作。
+    pub fn actions(&self, name: &str) -> Vec<PipelineAction> {
+        self.pipelines
+            .get(name)
+            .map(|pipeline| pipeline.actions())
+            .unwrap_or_default()
+    }
+
+    /// 已注册流水线 `name` 的术语表能力；未注册或没有术语能力时为 `None`。
+    pub fn glossary_editor(&self, name: &str) -> Option<&dyn GlossaryEditor> {
+        self.pipelines.get(name).and_then(|pipeline| pipeline.glossary())
+    }
 }
 
 impl Default for PipelineRegistry {
@@ -328,13 +387,6 @@ pub fn build_pipeline(name: &str) -> anyhow::Result<Arc<dyn TranslationPipeline>
 /// `name`（去除首尾空白后）是否为默认注册表里的流水线。
 pub fn is_registered(name: &str) -> bool {
     default_registry().contains(name.trim())
-}
-
-/// 已注册流水线 `name`（去除首尾空白后）是否包含可单独运行的预分析阶段；未注册视为没有。
-pub fn supports_analysis(name: &str) -> bool {
-    default_registry()
-        .get_if_registered(name.trim())
-        .is_some_and(|pipeline| pipeline.supports_analysis())
 }
 
 /// 配置里没有已注册流水线时的兜底名称。
@@ -392,9 +444,6 @@ mod tests {
     fn lookup_helpers_trim_only_where_documented() {
         assert!(is_registered(" jsonl_window "));
         assert!(!is_registered("nonexistent_pipeline"));
-        assert!(supports_analysis(" jsonl_window "));
-        assert!(supports_analysis("bootstrap_qa"));
-        assert!(!supports_analysis("nonexistent_pipeline"));
         assert_eq!(
             default_registry().names(),
             vec!["bootstrap_qa", "jsonl_window"]
@@ -410,6 +459,24 @@ mod tests {
                 .is_none(),
             "精确匹配，不替调用方修剪名称"
         );
+    }
+
+    #[test]
+    fn registry_exposes_actions_and_glossary_per_pipeline() {
+        let reg = default_registry();
+        assert_eq!(
+            reg.actions("bootstrap_qa").iter().map(|a| a.key).collect::<Vec<_>>(),
+            vec!["bootstrap"]
+        );
+        assert_eq!(
+            reg.actions("jsonl_window").iter().map(|a| a.key).collect::<Vec<_>>(),
+            vec!["glossary"]
+        );
+        assert!(reg.actions("nonexistent_pipeline").is_empty());
+
+        assert!(reg.glossary_editor("bootstrap_qa").is_some());
+        assert!(reg.glossary_editor("jsonl_window").is_some());
+        assert!(reg.glossary_editor("nonexistent_pipeline").is_none());
     }
 
     #[test]
@@ -431,28 +498,8 @@ mod tests {
         assert_eq!(pipeline_name_for_job(""), DEFAULT_PIPELINE_NAME);
     }
 
-    #[test]
-    fn job_modes_round_trip_and_only_reuse_compatible_active_jobs() {
-        for mode in [JobMode::Translate, JobMode::Analyze, JobMode::Retranslate] {
-            assert_eq!(JobMode::parse(mode.as_str()), Some(mode));
-            assert_eq!(JobMode::parse(&format!("  {} ", mode.as_str())), Some(mode));
-        }
-        assert_eq!(JobMode::parse(""), None);
-        assert_eq!(JobMode::parse("fast"), None);
-
-        // 普通翻译可以搭整本重译的便车：那本来就在翻译
-        assert!(JobMode::Translate.is_satisfied_by(JobMode::Retranslate));
-        assert!(JobMode::Translate.is_satisfied_by(JobMode::Translate));
-        // 其余组合都会改变或打断对方的工作，不能复用
-        assert!(!JobMode::Retranslate.is_satisfied_by(JobMode::Translate));
-        assert!(!JobMode::Translate.is_satisfied_by(JobMode::Analyze));
-        assert!(!JobMode::Analyze.is_satisfied_by(JobMode::Translate));
-        assert!(!JobMode::Analyze.is_satisfied_by(JobMode::Retranslate));
-        assert!(!JobMode::Retranslate.is_satisfied_by(JobMode::Analyze));
-    }
-
     #[tokio::test]
-    async fn builtin_pipelines_declare_analysis_while_the_default_is_none() {
+    async fn a_pipeline_without_actions_rejects_every_action_key() {
         struct Bare;
         #[async_trait]
         impl TranslationPipeline for Bare {
@@ -460,21 +507,54 @@ mod tests {
                 "bare"
             }
             fn description(&self) -> &'static str {
-                "no analysis stage"
+                "no actions"
             }
             async fn run(&self, _ctx: &PipelineRunContext) -> AppResult<()> {
                 Ok(())
             }
         }
 
-        let db = crate::test_support::setup_test_db().await;
         let bare = Bare;
-        assert!(!bare.supports_analysis());
-        assert!(bare.analysis_terms(&db, "n").await.unwrap().is_empty());
-        bare.clear_translation_state(&db, "n").await.unwrap();
+        assert!(bare.actions().is_empty());
+        assert!(bare.glossary().is_none());
 
-        let reg = default_registry();
-        assert!(reg.get("bootstrap_qa").unwrap().supports_analysis());
-        assert!(reg.get("jsonl_window").unwrap().supports_analysis());
+        let db = crate::test_support::setup_test_db().await;
+        let (llm, config) = crate::test_support::dummy_llm_and_config();
+        let ctx = PipelineRunContext {
+            db,
+            config,
+            llm: LlmSlots::uniform(llm),
+            novel_id: "n".into(),
+            job_id: "j".into(),
+            options: PipelineRunOptions::default(),
+            cancel: CancellationToken::new(),
+        };
+        let err = bare.run_action(&ctx, "bootstrap").await.unwrap_err();
+        assert!(matches!(err, common::error::AppError::BadRequest(ref m) if m == "unknown_action: bootstrap"));
+    }
+
+    #[test]
+    fn job_modes_round_trip_and_only_reuse_compatible_active_jobs() {
+        for mode in [JobMode::Translate, JobMode::Retranslate] {
+            assert_eq!(JobMode::parse(mode.as_str()), Some(mode.clone()));
+            assert_eq!(
+                JobMode::parse(&format!("  {} ", mode.as_str())),
+                Some(mode)
+            );
+        }
+        assert_eq!(JobMode::parse(""), None);
+        assert_eq!(JobMode::parse("  "), None);
+        assert_eq!(JobMode::parse("fast"), Some(JobMode::Action("fast".into())));
+
+        // 普通翻译可以搭整本重译的便车：那本来就在翻译
+        assert!(JobMode::Translate.is_satisfied_by(JobMode::Retranslate));
+        assert!(JobMode::Translate.is_satisfied_by(JobMode::Translate));
+        // 其余组合都会改变或打断对方的工作，不能复用
+        assert!(!JobMode::Retranslate.is_satisfied_by(JobMode::Translate));
+        assert!(JobMode::Retranslate.is_satisfied_by(JobMode::Retranslate));
+        assert!(JobMode::Action("x".into()).is_satisfied_by(JobMode::Action("x".into())));
+        assert!(!JobMode::Action("x".into()).is_satisfied_by(JobMode::Action("y".into())));
+        assert!(!JobMode::Action("x".into()).is_satisfied_by(JobMode::Translate));
+        assert!(!JobMode::Translate.is_satisfied_by(JobMode::Action("x".into())));
     }
 }

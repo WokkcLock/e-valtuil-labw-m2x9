@@ -23,15 +23,18 @@
 //! - 全书域 `glossary`：术语提取结果与种子账本，原文指纹不变时复用。
 //!
 //! # 任务上的表现
-//! - 阶段：进入术语提取时任务标为 `bootstrap`，进入翻译时标为 `translating`。
+//! # 任务上的表现
+//! - 阶段（`report_job_stage`，任务状态保持通用的 `running`）：进入术语提取时标为 `glossary`，进入翻译时标为 `translating`。
 //! - 进度：术语阶段按轮上报（`round`），翻译阶段按块上报（`block`，脚注也计入）。
-//! - 只跑预分析（`options.bootstrap_only`）的任务在术语阶段结束后返回，由 worker 标为 `done`。
+//! - 流水线动作 `glossary`（`actions()`）只跑术语提取，在术语阶段结束后返回，由 worker 标为 `done`。
+//! - 术语表是流水线能力（`glossary()`）：用户术语存在 novel 域状态 `glossary_user`，可增删改；
+//!   提取结果留在 `glossary` 状态，只读。合并时用户术语优先。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use common::constants::{chapter_status, premium_job_status};
+use common::constants::{chapter_status, premium_job_stage};
 use common::entities::chapters;
 use common::error::{AppError, AppResult};
 use sea_orm::DatabaseConnection;
@@ -40,15 +43,18 @@ use tracing::Instrument;
 
 use crate::contract::{
     ChapterTranslationOutput, load_pending_story_chapters, load_story_chapters, mark_job_done,
-    persist_chapter_translation, report_job_progress, set_job_status,
+    persist_chapter_translation, report_job_progress, report_job_stage,
 };
-use crate::pipeline::{AnalysisTerm, LlmSlot, PipelineRunContext, TranslationPipeline};
+use crate::pipeline::{
+    GlossaryEditor, LlmSlot, PipelineAction, PipelineRunContext, TranslationPipeline,
+};
 use crate::pipelines::jsonl_window::glossary::evidence::Corpus;
 use crate::pipelines::jsonl_window::glossary::extract::{
     GlossarySink, extract_glossary, is_extraction_finished,
 };
 use crate::pipelines::jsonl_window::glossary::{
-    CompiledGlossary, GlossaryEntry, GlossaryState, load_user_entries, merge_runtime,
+    CompiledGlossary, GlossaryEntry, GlossaryState, JsonlWindowGlossary, load_user_entries,
+    merge_runtime,
 };
 use crate::pipelines::jsonl_window::params::JsonlWindowParams;
 use crate::pipelines::jsonl_window::planner::{Chunk, ItemMetric, measure_chapter, plan};
@@ -58,6 +64,9 @@ use crate::pipelines::jsonl_window::state::{
     delete_chapter_items, load_chapter_items, load_glossary_state, prune_stale_chapter_states,
     save_chapter_items, save_novel_state,
 };
+
+/// 流水线动作：只跑术语提取，不翻译。
+pub const ACTION_GLOSSARY: &str = "glossary";
 use crate::pipelines::jsonl_window::token_count::build_token_counter;
 
 pub mod decoder;
@@ -95,35 +104,44 @@ impl TranslationPipeline for JsonlWindowPipeline {
             task_id = %ctx.job_id,
             pipeline = self.name()
         );
-        let translate = ctx.llm.client(&LlmSlot::TRANSLATE)?;
-        let glossary = ctx.llm.client(&LlmSlot::GLOSSARY)?;
-        execute(ctx, translate.as_ref(), glossary.as_ref())
+        let translate_client = ctx.llm.client(&LlmSlot::TRANSLATE)?;
+        let glossary_client = ctx.llm.client(&LlmSlot::GLOSSARY)?;
+        execute(
+            ctx,
+            translate_client.as_ref(),
+            glossary_client.as_ref(),
+            true,
+            true,
+            false,
+        )
             .instrument(span)
             .await
     }
 
-    fn supports_analysis(&self) -> bool {
-        true
+    fn actions(&self) -> Vec<PipelineAction> {
+        vec![PipelineAction {
+            key: ACTION_GLOSSARY,
+            label: "提取术语",
+            description: "只跑术语提取，不翻译",
+        }]
     }
 
-    async fn analysis_terms(
-        &self,
-        db: &DatabaseConnection,
-        novel_id: &str,
-    ) -> AppResult<Vec<AnalysisTerm>> {
-        // 没提取过、或状态版本对不上时就是没有术语，交给界面显示空态
-        let Some(state) = load_glossary_state(db, novel_id).await else {
-            return Ok(Vec::new());
-        };
-        Ok(state
-            .entries
-            .into_iter()
-            .map(|entry| AnalysisTerm {
-                source: entry.src,
-                target: entry.dst,
-                note: entry.info,
-            })
-            .collect())
+    async fn run_action(&self, ctx: &PipelineRunContext, key: &str) -> AppResult<()> {
+        if key != ACTION_GLOSSARY {
+            return Err(AppError::BadRequest(format!("unknown_action: {key}")));
+        }
+        let span = tracing::info_span!(
+            "jsonl_window_glossary",
+            pipeline = self.name()
+        );
+        let glossary = ctx.llm.client(&LlmSlot::GLOSSARY)?;
+        execute(ctx, glossary.as_ref(), glossary.as_ref(), false, true, true)
+            .instrument(span)
+            .await
+    }
+
+    fn glossary(&self) -> Option<&dyn GlossaryEditor> {
+        Some(&JsonlWindowGlossary)
     }
 
     async fn clear_translation_state(
@@ -137,10 +155,16 @@ impl TranslationPipeline for JsonlWindowPipeline {
 }
 
 /// 一次完整运行。`translate` 与 `glossary` 两个 completer 单独传入，测试里可以换成不联网的桩。
+///
+/// - `translate = false`：只跑术语提取（流水线动作 `glossary`），术语阶段结束后返回。
+/// - `stop_after_glossary = true`：术语阶段结束后返回且不把任务标为 `done`（动作由 worker 收尾）。
 pub(crate) async fn execute(
     ctx: &PipelineRunContext,
-    translate: &dyn Completer,
-    glossary: &dyn Completer,
+    translate_client: &dyn Completer,
+    glossary_client: &dyn Completer,
+    translate: bool,
+    glossary: bool,
+    stop_after_glossary: bool,
 ) -> AppResult<()> {
     let params = JsonlWindowParams::from_value(&ctx.options.params)?;
     let target_language = params
@@ -150,7 +174,7 @@ pub(crate) async fn execute(
     let db = &ctx.db;
 
     // 1. 投影：待译章节 + 已有的私有状态。取消检查放在所有写入之前：已经取消的运行不落任何东西
-    let pending = load_pending_story_chapters(db, &ctx.novel_id).await?;
+    let pending = load_pending_story_chapters(db, &ctx.novel_id, PIPELINE_NAME).await?;
     if ctx.cancel.is_cancelled() {
         tracing::info!("jsonl_window: cancelled before any request");
         return Ok(());
@@ -160,20 +184,29 @@ pub(crate) async fn execute(
     let mut runs = project_runs(db, &ctx.novel_id, &selected).await?;
     report_progress(db, &ctx.job_id, &runs).await?;
 
-    // 2. 术语。只跑预分析的任务到这里为止，不改任何章节
-    set_job_status(db, &ctx.job_id, premium_job_status::BOOTSRAP).await?;
-    let glossary = build_glossary(ctx, glossary, &params, &target_language, &runs).await?;
-    if ctx.options.bootstrap_only {
-        tracing::info!("jsonl_window: bootstrap_only requested, stopping after glossary");
-        return Ok(());
-    }
+    // 2. 术语。只跑术语提取的动作到这里为止，不改任何章节
+    report_job_stage(db, &ctx.job_id, premium_job_stage::GLOSSARY).await?;
+    let glossary = if glossary {
+        build_glossary(ctx, glossary_client, &params, &target_language, &runs).await?
+    } else {
+        CompiledGlossary::compile(&[])
+    };
     if ctx.cancel.is_cancelled() {
         tracing::info!("jsonl_window: cancelled after glossary, exit");
         return Ok(());
     }
+    // 只提取术语的动作到此为止：不翻任何章节，任务留给后续的翻译
+    if stop_after_glossary {
+        tracing::info!("jsonl_window: stopping after the glossary rounds");
+        return Ok(());
+    }
+    if !translate {
+        mark_job_done(db, &ctx.novel_id, &ctx.job_id).await?;
+        return Ok(());
+    }
 
     // 3. 翻译（任务推进到翻译阶段；术语阶段的进度以轮计，这里换回块）
-    set_job_status(db, &ctx.job_id, premium_job_status::TRANSLATING).await?;
+    report_job_stage(db, &ctx.job_id, premium_job_stage::TRANSLATING).await?;
     finalize_empty_chapters(db, &ctx.novel_id, &mut runs).await?;
     report_progress(db, &ctx.job_id, &runs).await?;
     let runs = Arc::new(runs);
@@ -184,7 +217,7 @@ pub(crate) async fn execute(
     let outcome = run_waves(
         &mut runs,
         queue,
-        translate,
+        translate_client,
         &templates,
         &glossary,
         &ctx.cancel,
@@ -585,17 +618,18 @@ mod tests {
         dummy_llm_and_config, insert_chapter, insert_novel, insert_premium_job, setup_test_db, uid,
     };
     use common::constants::{chapter_kind, chapter_status, premium_job_status};
+    use crate::pipeline::{GLOSSARY_ORIGIN_PIPELINE, GlossaryTerm};
     use common::doc_ir::strip_micro_markup;
+    use common::entities::chapter_translations;
     use common::doc_ir::{
         ChapterDocument, ChapterKind, DOC_IR_SCHEMA_VERSION, DocBlock, IllustrationLayout,
         SceneBreakStyle,
     };
     use common::entities::{
-        chapter_sections, chapters, glossary_entries, pipeline_states, translation_jobs,
+        chapter_sections, chapters, pipeline_states, translation_jobs,
     };
     use sea_orm::{
-        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-        QuerySelect,
+        ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -696,7 +730,16 @@ mod tests {
             status: &str,
             doc: &ChapterDocument,
         ) {
-            insert_chapter(&self.db, &self.novel_id, id, idx, kind, status, doc).await;
+            insert_chapter(&self.db, &self.novel_id, id, idx, kind, doc).await;
+            if !status.is_empty() {
+                crate::test_support::insert_translation(
+                    &self.db,
+                    id,
+                    PIPELINE_NAME,
+                    "",
+                    status,
+                ).await;
+            }
         }
 
         /// 插一条 story 章节。
@@ -711,6 +754,14 @@ mod tests {
                 .await
                 .expect("query chapter")
                 .expect("chapter exists")
+        }
+
+        /// 本流水线对某章的译文行。
+        async fn translation_row(&self, id: &str) -> chapter_translations::Model {
+            crate::contract::load_chapter_translation(&self.db, id, PIPELINE_NAME)
+                .await
+                .expect("query translation")
+                .expect("translation exists")
         }
 
         async fn job_row(&self) -> translation_jobs::Model {
@@ -812,7 +863,7 @@ mod tests {
     }
 
     async fn output_of(harness: &Harness, chapter_id: &str) -> ChapterTranslationOutput {
-        serde_json::from_str(&harness.chapter_row(chapter_id).await.translation_doc_json)
+            serde_json::from_str(&harness.translation_row(chapter_id).await.translation_doc_json)
             .expect("parse translation_doc_json")
     }
 
@@ -847,7 +898,7 @@ mod tests {
                 &c_illus,
                 3,
                 chapter_kind::ILLUSTRATION,
-                chapter_status::SKIPPED,
+                "",
                 &illustration_doc(),
             )
             .await;
@@ -875,7 +926,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("run");
 
@@ -913,7 +964,7 @@ mod tests {
             BTreeMap::from([("fn1".to_owned(), "译｜脚注原文".to_owned())])
         );
         assert_eq!(
-            harness.chapter_row(&c_rich).await.translation_status,
+            harness.translation_row(&c_rich).await.translation_status,
             chapter_status::TRANSLATED
         );
 
@@ -927,30 +978,31 @@ mod tests {
             vec![(0, "译｜セラは王女である。"), (1, "译｜関係のない文。")]
         );
         assert_eq!(
-            harness.chapter_row(&c_plain).await.translation_status,
+            harness.translation_row(&c_plain).await.translation_status,
             chapter_status::TRANSLATED
         );
 
         // 不属于本次运行的章节原样不动
         assert_eq!(
-            harness.chapter_row(&c_done).await.translation_status,
+            harness.translation_row(&c_done).await.translation_status,
             chapter_status::TRANSLATED
         );
         assert!(
             harness
-                .chapter_row(&c_done)
-                .await
-                .translation_doc_json
+                .translation_row(&c_done).await.translation_doc_json
                 .is_empty()
         );
-        assert_eq!(
-            harness.chapter_row(&c_illus).await.translation_status,
-            chapter_status::SKIPPED
+        assert!(
+            crate::contract::load_chapter_translation(&harness.db, &c_illus, PIPELINE_NAME)
+                .await
+                .unwrap()
+                .is_none(),
+            "非 story 章节不写译文行"
         );
 
         // 没有可译条目的章节以空译文收尾
         assert_eq!(
-            harness.chapter_row(&c_empty).await.translation_status,
+            harness.translation_row(&c_empty).await.translation_status,
             chapter_status::TRANSLATED
         );
         assert!(output_of(&harness, &c_empty).await.spans.is_empty());
@@ -1033,14 +1085,14 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect_err("重试预算用尽后运行失败");
         assert!(matches!(err, AppError::Internal(_)), "got {err:?}");
 
         // 章节没有落库，但进度都在私有状态里
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE
         );
         let stored = harness.items(&chapter_id).await.expect("items row saved");
@@ -1056,9 +1108,10 @@ mod tests {
         assert_eq!(stored.items[1].dst, "译｜よい");
         assert_eq!(
             harness.job_row().await.status,
-            premium_job_status::TRANSLATING,
+            premium_job_status::RUNNING,
             "失败的运行停在翻译阶段，不把任务标为 done"
         );
+        assert_eq!(harness.job_row().await.stage, premium_job_stage::TRANSLATING);
         let (translations, _) = counts(&completer);
         assert_eq!(translations, 3, "整块一次 + 单条两次");
 
@@ -1071,7 +1124,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("second run");
 
@@ -1086,7 +1139,7 @@ mod tests {
             vec![(0, "壊れた".to_owned())]
         );
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::TRANSLATED
         );
         assert_eq!(
@@ -1141,7 +1194,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("cancel is not an error");
 
@@ -1150,13 +1203,13 @@ mod tests {
         assert_eq!(stored.items[0].st, ItemStatus::Translated);
         assert_eq!(stored.items[1].st, ItemStatus::None);
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE
         );
         let job = harness.job_row().await;
         assert_eq!(
             job.status,
-            premium_job_status::TRANSLATING,
+            premium_job_status::RUNNING,
             "取消的运行停在翻译阶段，不把任务标为 done"
         );
         assert_eq!((job.progress_done, job.progress_total), (1, 3));
@@ -1198,7 +1251,7 @@ mod tests {
             &harness.ctx(token, options(params_json(serde_json::json!({})))),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("cancel is not an error");
 
@@ -1208,14 +1261,12 @@ mod tests {
             "不发请求就不落任何状态"
         );
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE
         );
         assert_eq!(
             harness
-                .chapter_row(&empty_chapter_id)
-                .await
-                .translation_status,
+                .translation_row(&empty_chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE,
             "空章节也不在取消的运行里被收尾"
         );
@@ -1240,22 +1291,21 @@ mod tests {
                 ),
             )
             .await;
-        let mut analyze = options(params_json(
+        let analyze = options(params_json(
             serde_json::json!({ "glossary_extract": false }),
         ));
-        analyze.bootstrap_only = true;
 
         let echo = echo_completer();
         execute(
             &harness.ctx(CancellationToken::new(), analyze),
             &echo,
             &echo,
-        )
+         true, true, true)
         .await
         .expect("analyze only run");
 
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE,
             "只跑预分析不收尾空章节"
         );
@@ -1301,7 +1351,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("run");
 
@@ -1311,7 +1361,7 @@ mod tests {
             "全书没有可译条目，也没有东西可提取"
         );
         assert_eq!(
-            harness.chapter_row(&only_break).await.translation_status,
+            harness.translation_row(&only_break).await.translation_status,
             chapter_status::TRANSLATED
         );
         assert!(output_of(&harness, &only_break).await.spans.is_empty());
@@ -1346,7 +1396,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("first run");
         assert_eq!(counts(&completer), (1, 2));
@@ -1374,14 +1424,13 @@ mod tests {
                 ),
             )
             .await;
-        let mut bootstrap_only = options(params_json(serde_json::json!({})));
-        bootstrap_only.bootstrap_only = true;
+        let bootstrap_only = options(params_json(serde_json::json!({})));
         let completer = echo_completer();
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only.clone()),
             &completer,
                 &completer,
-        )
+         true, true, true)
         .await
         .expect("bootstrap only");
         assert_eq!(
@@ -1390,7 +1439,7 @@ mod tests {
             "原文指纹变了就重新提取；bootstrap_only 不发翻译请求"
         );
         assert_eq!(
-            harness.chapter_row(&second).await.translation_status,
+            harness.translation_row(&second).await.translation_status,
             chapter_status::NO_TRANSLATE
         );
         assert!(
@@ -1404,7 +1453,7 @@ mod tests {
             &harness.ctx(CancellationToken::new(), bootstrap_only.clone()),
             &completer,
                 &completer,
-        )
+         true, true, true)
         .await
         .expect("bootstrap only again");
         assert_eq!(
@@ -1414,13 +1463,14 @@ mod tests {
         );
 
         // 强制重新提取
+        let mut bootstrap_only = bootstrap_only;
         bootstrap_only.params = params_json(serde_json::json!({ "glossary_force": true }));
         let completer = echo_completer();
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only),
             &completer,
                 &completer,
-        )
+         true, true, true)
         .await
         .expect("forced");
         assert_eq!(counts(&completer), (0, 2));
@@ -1458,13 +1508,12 @@ mod tests {
             .expect("seed ledger");
 
         let completer = echo_completer();
-        let mut bootstrap_only = options(params_json(serde_json::json!({})));
-        bootstrap_only.bootstrap_only = true;
+        let bootstrap_only = options(params_json(serde_json::json!({})));
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only),
             &completer,
                 &completer,
-        )
+         true, true, true)
         .await
         .expect("bootstrap only");
 
@@ -1518,7 +1567,7 @@ mod tests {
         let mut options = options(params_json(serde_json::json!({})));
         options.target_chapters = Some(vec![1]);
 
-        execute(&harness.ctx(CancellationToken::new(), options), &completer, &completer)
+        execute(&harness.ctx(CancellationToken::new(), options), &completer, &completer, true, true, false)
             .await
             .expect("run");
 
@@ -1528,12 +1577,12 @@ mod tests {
             "只翻译选中的章；术语面向全书提取"
         );
         assert_eq!(
-            harness.chapter_row(&c1).await.translation_status,
+            harness.translation_row(&c1).await.translation_status,
             chapter_status::TRANSLATED
         );
         for untouched in [&c0, &c2] {
             assert_eq!(
-                harness.chapter_row(untouched).await.translation_status,
+                harness.translation_row(untouched).await.translation_status,
                 chapter_status::NO_TRANSLATE
             );
             assert!(harness.items(untouched).await.is_none());
@@ -1616,7 +1665,7 @@ mod tests {
         ));
         options.target_chapters = Some(vec![0]);
 
-        execute(&harness.ctx(CancellationToken::new(), options), &completer, &completer)
+        execute(&harness.ctx(CancellationToken::new(), options), &completer, &completer, true, true, false)
             .await
             .expect("run");
 
@@ -1648,25 +1697,19 @@ mod tests {
                 &doc(vec![paragraph(0, "セラは笑った。")], BTreeMap::new()),
             )
             .await;
-        glossary_entries::ActiveModel {
-            id: Set(uid("g")),
-            scope_type: Set("global".into()),
-            scope_id: Set(None),
-            source_term: Set(Some("セラ".into())),
-            target_term: Set(Some("塞拉".into())),
-            term_type: Set("term".into()),
-            prompt_hint: Set(Some("用户指定的译名".into())),
-            description: Set(None),
-            status: Set("approved".into()),
-            origin: Set("user".into()),
-            priority: Set(0),
-            note: Set(None),
-            created_at: Set(0),
-            updated_at: Set(0),
-        }
-        .insert(&harness.db)
+        super::state::save_novel_state(
+            &harness.db,
+            &harness.novel_id,
+            super::state::STATE_KEY_GLOSSARY_USER,
+            &vec![super::glossary::UserGlossaryEntry {
+                id: uid("gt"),
+                src: "セラ".into(),
+                dst: "塞拉".into(),
+                info: "用户指定的译名".into(),
+            }],
+        )
         .await
-        .expect("insert glossary row");
+        .expect("seed user glossary");
         let completer = echo_completer();
 
         execute(
@@ -1676,7 +1719,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("run");
 
@@ -1721,7 +1764,7 @@ mod tests {
 
         assert_eq!(sink.unfinalizable, vec![c_bad.clone()]);
         assert_eq!(
-            harness.chapter_row(&c_bad).await.translation_status,
+            harness.translation_row(&c_bad).await.translation_status,
             chapter_status::NO_TRANSLATE
         );
         let stored = harness
@@ -1730,7 +1773,7 @@ mod tests {
             .expect("译文留在私有状态里等待下次落库");
         assert_eq!(stored.items[0].st, ItemStatus::Translated);
         assert_eq!(
-            harness.chapter_row(&c_good).await.translation_status,
+            harness.translation_row(&c_good).await.translation_status,
             chapter_status::TRANSLATED
         );
         assert!(harness.items(&c_good).await.is_none());
@@ -1747,7 +1790,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("second run");
         assert_eq!(
@@ -1756,7 +1799,7 @@ mod tests {
             "已收尾的章节不再请求，只重做被拒绝的那一章"
         );
         assert_eq!(
-            harness.chapter_row(&c_bad).await.translation_status,
+            harness.translation_row(&c_bad).await.translation_status,
             chapter_status::TRANSLATED
         );
         assert_eq!(harness.job_row().await.status, premium_job_status::DONE);
@@ -1784,7 +1827,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect_err("transport failure must abort");
 
@@ -1795,7 +1838,7 @@ mod tests {
             "提取阶段撞上传输层错误后立即中止"
         );
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE
         );
         assert!(
@@ -1804,9 +1847,10 @@ mod tests {
         );
         assert_eq!(
             harness.job_row().await.status,
-            premium_job_status::BOOTSRAP,
-            "中止在术语阶段"
+            premium_job_status::RUNNING,
+            "中止在术语阶段：任务仍是 running"
         );
+        assert_eq!(harness.job_row().await.stage, premium_job_stage::GLOSSARY);
     }
 
     #[tokio::test]
@@ -1822,20 +1866,21 @@ mod tests {
             )
             .await;
         let completer = echo_completer();
-        let mut bootstrap_only = options(params_json(serde_json::json!({})));
-        bootstrap_only.bootstrap_only = true;
+        let bootstrap_only = options(params_json(serde_json::json!({})));
 
         execute(
             &harness.ctx(CancellationToken::new(), bootstrap_only),
             &completer,
                 &completer,
-        )
+         true, true, true)
         .await
         .expect("analysis only");
 
         assert_eq!(counts(&completer), (0, 2), "只提取术语，不发翻译请求");
         let job = harness.job_row().await;
-        assert_eq!(job.status, premium_job_status::BOOTSRAP);
+        // 术语动作到此为止：不翻章节，任务状态留给 worker 收尾
+        assert_eq!(job.status, premium_job_status::RUNNING, "术语动作不翻任何章节");
+        assert_eq!(job.stage, premium_job_stage::GLOSSARY);
         assert_eq!(
             (
                 job.progress_done,
@@ -1846,21 +1891,22 @@ mod tests {
             "进度按轮上报：跑了 2 轮，上限 4 轮"
         );
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::NO_TRANSLATE
         );
 
         // 界面随后能读到提取结果
         let terms = JsonlWindowPipeline
-            .analysis_terms(&harness.db, &harness.novel_id)
-            .await
+            .glossary().unwrap().list(&harness.db, &harness.novel_id).await
             .expect("analysis terms");
         assert_eq!(
             terms,
-            vec![AnalysisTerm {
+            vec![GlossaryTerm {
+                id: String::new(),
                 source: "セラ".into(),
                 target: "赛拉".into(),
-                note: "女性角色".into(),
+                note: Some("女性角色".into()),
+                origin: GLOSSARY_ORIGIN_PIPELINE.to_string(),
             }]
         );
     }
@@ -1889,7 +1935,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("translate");
 
@@ -1921,8 +1967,7 @@ mod tests {
         // 没有术语的全新状态：界面读到空
         assert!(
             JsonlWindowPipeline
-                .analysis_terms(&harness.db, &harness.novel_id)
-                .await
+                .glossary().unwrap().list(&harness.db, &harness.novel_id).await
                 .expect("no terms yet")
                 .is_empty()
         );
@@ -1976,7 +2021,7 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect_err("unknown params must fail");
         assert!(matches!(err, AppError::BadRequest(_)), "got {err:?}");
@@ -2017,13 +2062,13 @@ mod tests {
             ),
             &completer,
                 &completer,
-        )
+         true, true, false)
         .await
         .expect("run");
 
         assert_eq!(counts(&completer), (0, 0), "没有待译条目就不发请求");
         assert_eq!(
-            harness.chapter_row(&chapter_id).await.translation_status,
+            harness.translation_row(&chapter_id).await.translation_status,
             chapter_status::TRANSLATED
         );
         assert_eq!(
@@ -2041,16 +2086,12 @@ mod tests {
             novel_id: "n".into(),
             chapter_idx: idx,
             title: None,
-            translated_title: None,
             chapter_kind: "story".into(),
             source_text: String::new(),
             normalized_text: String::new(),
             source_doc_json: String::new(),
             source_text_scalar_count: 0,
             summary: None,
-            translation_text: String::new(),
-            translation_doc_json: String::new(),
-            translation_status: chapter_status::NO_TRANSLATE.into(),
         };
         let pending = vec![row("a", 0), row("b", 1), row("c", 2)];
         let ids = |selected: Vec<chapters::Model>| {

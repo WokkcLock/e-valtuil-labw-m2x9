@@ -1,35 +1,52 @@
+//! `bootstrap_qa`：现行精翻流水线（全书抽样预分析 → 逐章分段翻译 → 规则 QA / Repair）。
+//!
+//! 产物与进度分开存放：
+//! - **预分析产物**（源语言 / 文风 / 角色 / 术语）→ [`product`]，是资产，重译与换流水线都保留；
+//! - **译文** → `chapter_translations`（按 `(chapter_id, pipeline_name)`），阅读器据此取书；
+//! - **块级中间态** → `chapter_sections`，重译时清掉重建；
+//! - **bootstrap 断点** → `translation_jobs.checkpoint_json`（见 [`bootstrap::BootStrapNode`]）。
+//!
+//! 对外动作：`run` = 整本翻译；`run_action("bootstrap")` = 只跑预分析。术语表只读（来自预分析产物）。
+
 pub mod agents;
-pub mod context;
-pub mod params;
-pub mod orchestrator;
 pub mod bootstrap;
+pub mod context;
+pub mod orchestrator;
+pub mod params;
+pub mod product;
 pub mod segment;
 pub mod types;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use common::constants::{chapter_kind, premium_job_stage};
+use common::error::{AppError, AppResult};
 use sea_orm::DatabaseConnection;
 use tracing::Instrument;
 
-use common::constants::{
-    chapter_kind, chapter_section_status, chapter_status, premium_job_status,
+use common::constants::{chapter_section_status, chapter_status};
+use crate::contract;
+use crate::pipeline::{
+    GlossaryEditor, GlossaryTerm, LlmSlot, PipelineAction, PipelineRunContext, TranslationPipeline,
 };
-use common::error::AppResult;
-use crate::pipeline::{AnalysisTerm, LlmSlot, PipelineRunContext, TranslationPipeline};
 use crate::pipelines::bootstrap_qa::bootstrap::BootStrapNode;
-use crate::pipelines::bootstrap_qa::params::BootstrapQaParams;
 use crate::pipelines::bootstrap_qa::orchestrator::Orchestrator;
+use crate::pipelines::bootstrap_qa::params::BootstrapQaParams;
 
-/// 现行精翻流水线的统一契约实现（注册名 `"bootstrap_qa"`）。
-///
-/// 流程：全书抽样预分析（Bootstrap）→ 逐章按 8k 分段翻译 → 机械 QA + 最多 2 轮 Repair → 章末拼接。
+/// 注册名。
+pub const PIPELINE_NAME: &str = "bootstrap_qa";
+
+/// 只跑预分析的动作键。
+pub const ACTION_BOOTSTRAP: &str = "bootstrap";
+
+/// 现行精翻流水线的统一契约实现（注册名 [`PIPELINE_NAME`]）。
 pub struct BootstrapQaPipeline;
 
 #[async_trait]
 impl TranslationPipeline for BootstrapQaPipeline {
     fn name(&self) -> &'static str {
-        "bootstrap_qa"
+        PIPELINE_NAME
     }
 
     fn description(&self) -> &'static str {
@@ -40,7 +57,50 @@ impl TranslationPipeline for BootstrapQaPipeline {
         vec![LlmSlot::BOOTSTRAP, LlmSlot::TRANSLATE]
     }
 
+    fn actions(&self) -> Vec<PipelineAction> {
+        vec![PipelineAction {
+            key: ACTION_BOOTSTRAP,
+            label: "预分析",
+            description: "只跑全书预分析（文风 / 角色 / 术语），不翻译",
+        }]
+    }
+
     async fn run(&self, ctx: &PipelineRunContext) -> AppResult<()> {
+        self.run_impl(ctx, true).await
+    }
+
+    async fn run_action(&self, ctx: &PipelineRunContext, key: &str) -> AppResult<()> {
+        if key != ACTION_BOOTSTRAP {
+            return Err(AppError::BadRequest(format!("unknown_action: {key}")));
+        }
+        self.run_impl(ctx, false).await
+    }
+
+    fn glossary(&self) -> Option<&dyn GlossaryEditor> {
+        Some(&BootstrapQaGlossary)
+    }
+
+    async fn clear_translation_state(
+        &self,
+        db: &DatabaseConnection,
+        novel_id: &str,
+    ) -> AppResult<()> {
+        use common::entities::chapter_sections;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        // chapter_sections 是本流水线私有的块级中间态；删掉后下次运行按需重建。
+        // 任务行里的 Bootstrap 断点与预分析产物不动：预分析结果继续复用。
+        chapter_sections::Entity::delete_many()
+            .filter(chapter_sections::Column::NovelId.eq(novel_id))
+            .exec(db)
+            .await?;
+        Ok(())
+    }
+}
+
+impl BootstrapQaPipeline {
+    /// `translate == false` 时只跑预分析（对应动作 `bootstrap`），否则预分析（幂等）后接着翻译。
+    async fn run_impl(&self, ctx: &PipelineRunContext, translate: bool) -> AppResult<()> {
         let span = tracing::info_span!(
             "task",
             task_id = %ctx.job_id,
@@ -76,14 +136,14 @@ impl TranslationPipeline for BootstrapQaPipeline {
             let job = node.get_or_create_job(&ctx.novel_id).await?;
             // 已经被取消的任务不再改阶段
             if !ctx.cancel.is_cancelled() {
-                crate::contract::set_job_status(&ctx.db, &ctx.job_id, premium_job_status::BOOTSRAP)
-                    .await?;
+                contract::report_job_stage(&ctx.db, &ctx.job_id, premium_job_stage::BOOTSTRAP).await?;
             }
             node.do_bootstrap(&job, &ctx.novel_id, ctx.cancel.clone())
                 .await?;
 
-            if ctx.options.bootstrap_only {
-                tracing::info!("bootstrap_qa: bootstrap_only requested, stopping after bootstrap");
+            if !translate {
+                tracing::info!("bootstrap_qa: bootstrap action requested, stopping after bootstrap");
+                contract::mark_job_done(&ctx.db, &ctx.novel_id, &ctx.job_id).await?;
                 return Ok(());
             }
 
@@ -92,8 +152,7 @@ impl TranslationPipeline for BootstrapQaPipeline {
                 return Ok(());
             }
             // 本次运行的任务进入翻译阶段（Bootstrap 断点可能记在更早的那条任务行上）
-            crate::contract::set_job_status(&ctx.db, &ctx.job_id, premium_job_status::TRANSLATING)
-                .await?;
+            contract::report_job_stage(&ctx.db, &ctx.job_id, premium_job_stage::TRANSLATING).await?;
 
             // 3. 翻译续跑（支持 target_chapters 切片过滤，每章完成后同步进度）
             let orch = Orchestrator::new(
@@ -110,7 +169,7 @@ impl TranslationPipeline for BootstrapQaPipeline {
             )
             .await?;
 
-            // 结束前再同步一次最终进度（含已跳过/取消前落库的块）
+            // 结束前再同步一次最终进度（含取消前落库的块）
             sync_novel_job_progress(
                 &ctx.db,
                 &ctx.novel_id,
@@ -119,91 +178,58 @@ impl TranslationPipeline for BootstrapQaPipeline {
             )
             .await?;
 
-            // 4. 未取消且全部 story 章节 settled（无 no_translate/translating/premium_translate_running）时标当前 job 为 done
+            // 4. 未取消且全部 story 章节 settled 时标当前 job 为 done
             if !ctx.cancel.is_cancelled() && all_chapters_settled(&ctx.db, &ctx.novel_id).await? {
-                crate::contract::mark_job_done(&ctx.db, &ctx.novel_id, &ctx.job_id).await?;
+                contract::mark_job_done(&ctx.db, &ctx.novel_id, &ctx.job_id).await?;
             }
             Ok(())
         }
         .instrument(span)
         .await
     }
+}
 
-    fn supports_analysis(&self) -> bool {
-        true
+/// `bootstrap_qa` 的术语表：只读，内容是预分析产物里的术语。
+///
+/// 要改术语请重跑预分析（动作 `bootstrap`）。
+struct BootstrapQaGlossary;
+
+#[async_trait]
+impl GlossaryEditor for BootstrapQaGlossary {
+    fn editable(&self) -> bool {
+        false
     }
 
-    async fn analysis_terms(
-        &self,
-        db: &DatabaseConnection,
-        novel_id: &str,
-    ) -> AppResult<Vec<AnalysisTerm>> {
-        use common::constants::{glossary_origin, glossary_scope_type, glossary_status};
-        use common::entities::glossary_entries;
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-
-        // Bootstrap 写进公共术语表的本小说条目有三种：术语行，以及把文风提示、角色信息整段塞在
-        // prompt_hint 里的伪条目。后两种没有原文，不是术语，不交给术语表界面。
-        let rows = glossary_entries::Entity::find()
-            .filter(glossary_entries::Column::ScopeType.eq(glossary_scope_type::NOVEL))
-            .filter(glossary_entries::Column::ScopeId.eq(novel_id))
-            .filter(glossary_entries::Column::Origin.is_in([
-                glossary_origin::BOOTSTRAP_AGENT,
-                glossary_origin::REVIEW_AGENT,
-            ]))
-            .filter(
-                glossary_entries::Column::Status
-                    .is_not_in([glossary_status::REJECTED, glossary_status::SUPERSEDED]),
-            )
-            .order_by_desc(glossary_entries::Column::Priority)
-            .all(db)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .filter(|row| {
-                row.source_term
-                    .as_deref()
-                    .is_some_and(|term| !term.trim().is_empty())
-            })
-            .map(|row| AnalysisTerm {
-                source: row.source_term.unwrap_or_default().trim().to_owned(),
-                target: row.target_term.unwrap_or_default().trim().to_owned(),
-                note: row
-                    .prompt_hint
-                    .or(row.description)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned(),
+    async fn list(&self, db: &DatabaseConnection, novel_id: &str) -> AppResult<Vec<GlossaryTerm>> {
+        let Some(product) = product::load_product(db, novel_id).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(product
+            .terminology
+            .iter()
+            .map(|entry| GlossaryTerm {
+                id: String::new(),
+                source: entry.term.trim().to_owned(),
+                target: entry.target_term.trim().to_owned(),
+                note: (!entry.description.trim().is_empty()).then(|| entry.description.trim().to_owned()),
+                origin: crate::pipeline::GLOSSARY_ORIGIN_PIPELINE.to_owned(),
             })
             .collect())
     }
 
-    async fn clear_translation_state(
+    async fn upsert(
         &self,
-        db: &DatabaseConnection,
-        novel_id: &str,
-    ) -> AppResult<()> {
-        use common::entities::chapter_sections;
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        _db: &DatabaseConnection,
+        _novel_id: &str,
+        _input: crate::pipeline::GlossaryTermInput,
+    ) -> AppResult<GlossaryTerm> {
+        Err(AppError::BadRequest("glossary_read_only: bootstrap_qa".into()))
+    }
 
-        // chapter_sections 是本流水线私有的块级中间态；删掉后下次运行按需重建。
-        // 任务行里的 Bootstrap 断点不动：预分析结果继续复用。
-        chapter_sections::Entity::delete_many()
-            .filter(chapter_sections::Column::NovelId.eq(novel_id))
-            .exec(db)
-            .await?;
-        Ok(())
+    async fn delete(&self, _db: &DatabaseConnection, _novel_id: &str, _term_id: &str) -> AppResult<()> {
+        Err(AppError::BadRequest("glossary_read_only: bootstrap_qa".into()))
     }
 }
-
-// ── helpers（free function 形式，便于单测直接构造 db 即可验证）──
-
-/// 惰性初始化某小说所有待翻译 `story` 章节的块级 `chapter_sections`（幂等且并发安全）。
-///
-/// 仅处理 `chapter_kind == "story"`、`translation_status != "skipped"` 且 `translation_status != "translated"`、
-/// 尚未建 section 的章节：按 `ChapterTranslationInput::iter_blocks()` 以 1 `TranslatableBlock` = 1 `chapter_section`
-/// 写入 `section_idx = block_idx` 及来自 `doc.block_plain_offsets()` 的精确 scalar 区间。
-///
 /// 并发安全：SQLite WAL 下 `db.begin()` 为 `DEFERRED` 事务；先对目标 chapter 行做幂等写锁获取
 /// `RESERVED` 锁，再重查 `existing_in_txn`，避免两个并发调用同时先读后写触发 `SQLITE_BUSY_SNAPSHOT`。
 pub async fn ensure_story_chapter_sections(
@@ -220,7 +246,7 @@ pub async fn ensure_story_chapter_sections(
         TransactionTrait,
     };
 
-    let chapters = load_pending_story_chapters(db, novel_id).await?;
+    let chapters = load_pending_story_chapters(db, novel_id, PIPELINE_NAME).await?;
 
     for ch in chapters {
         let existing_count = S::Entity::find()
@@ -290,7 +316,7 @@ pub async fn ensure_story_chapter_sections(
     Ok(())
 }
 
-/// 将 novel 当前（仅限非 `skipped` 的 `story` 章节；若指定 `target_chapters` 则按章节索引过滤）
+/// 将 novel 当前（仅限 `story` 章节；若指定 `target_chapters` 则按章节索引过滤）
 /// 的 block 级翻译进度同步到 `translation_jobs`（若 job_id 不存在则安全 no-op）。
 pub(crate) async fn sync_novel_job_progress(
     db: &DatabaseConnection,
@@ -304,7 +330,6 @@ pub(crate) async fn sync_novel_job_progress(
     let chapter_rows: Vec<(String, i64)> = C::Entity::find()
         .filter(C::Column::NovelId.eq(novel_id))
         .filter(C::Column::ChapterKind.eq(chapter_kind::STORY))
-        .filter(C::Column::TranslationStatus.ne(chapter_status::SKIPPED))
         .select_only()
         .column(C::Column::Id)
         .column(C::Column::ChapterIdx)
@@ -352,7 +377,7 @@ pub(crate) async fn sync_novel_job_progress(
 /// 并同步把对应含 failed section 且处于 `qa_failed` 状态的父章节重置回 `no_translate`，
 /// 便于续跑时重试且让 `all_chapters_settled` 准确反映待重试状态。
 async fn reset_failed_sections(db: &DatabaseConnection, novel_id: &str) -> AppResult<()> {
-    use common::entities::{chapter_sections as S, chapters as C};
+    use common::entities::chapter_sections as S;
     use sea_orm::sea_query::Expr;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
     use std::collections::HashSet;
@@ -381,36 +406,27 @@ async fn reset_failed_sections(db: &DatabaseConnection, novel_id: &str) -> AppRe
         .exec(db)
         .await?;
 
-    if !affected_chapter_ids.is_empty() {
-        C::Entity::update_many()
-            .col_expr(
-                C::Column::TranslationStatus,
-                Expr::value(chapter_status::NO_TRANSLATE),
+    for chapter_id in affected_chapter_ids {
+        let is_qa_failed = contract::load_chapter_translation(db, &chapter_id, PIPELINE_NAME)
+            .await?
+            .is_some_and(|row| row.translation_status == chapter_status::QA_FAILED);
+        if is_qa_failed {
+            contract::set_chapter_translation_status(
+                db,
+                &chapter_id,
+                PIPELINE_NAME,
+                chapter_status::NO_TRANSLATE,
             )
-            .filter(C::Column::Id.is_in(affected_chapter_ids))
-            .filter(C::Column::TranslationStatus.eq(chapter_status::QA_FAILED))
-            .exec(db)
             .await?;
+        }
     }
     Ok(())
 }
 
-/// 全部 `story` 章节是否都已 settled（无 no_translate / translating / premium_translate_running；
-/// `skipped` / 非 `story` 章节不阻塞结算）。
+/// 全部 `story` 章节在本流水线下是否都已 settled（每章都有 `translated` / `qa_failed` 的译文行；
+/// 非 `story` 章节不参与）。
 async fn all_chapters_settled(db: &DatabaseConnection, novel_id: &str) -> AppResult<bool> {
-    use common::entities::chapters as C;
-    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
-    let unsettled = C::Entity::find()
-        .filter(C::Column::NovelId.eq(novel_id))
-        .filter(C::Column::ChapterKind.eq(chapter_kind::STORY))
-        .filter(C::Column::TranslationStatus.is_in(vec![
-            chapter_status::NO_TRANSLATE.to_string(),
-            chapter_status::TRANSLATING.to_string(),
-            chapter_status::PREMIUM_TRANSLATE_RUNNING.to_string(),
-        ]))
-        .count(db)
-        .await?;
-    Ok(unsettled == 0)
+    Ok(contract::count_unsettled_story_chapters(db, novel_id, PIPELINE_NAME).await? == 0)
 }
 
 #[cfg(test)]
@@ -431,7 +447,6 @@ mod resume_helpers_tests {
     use common::splitter::slice_by_scalar_range;
     use sea_orm::{
         ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, ActiveValue::Set,
-        sea_query::Expr,
     };
     use std::collections::BTreeMap;
 
@@ -447,20 +462,19 @@ mod resume_helpers_tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(idx),
             title: Set(Some("t".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set("".into()),
             normalized_text: Set("".into()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(0),
             summary: Set(None),
-            translation_text: Set("".into()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(status.into()),
         }
         .insert(db)
         .await
         .unwrap();
+        if !status.is_empty() {
+            crate::test_support::insert_translation(db, chapter_id, super::PIPELINE_NAME, "", status).await;
+        }
     }
 
     async fn insert_section(
@@ -540,15 +554,14 @@ mod resume_helpers_tests {
         assert!(!all_chapters_settled(&db, &novel_id).await.unwrap());
 
         // 把 c1 推进到 translated → 全部 settled
-        chapters::Entity::update_many()
-            .col_expr(
-                chapters::Column::TranslationStatus,
-                Expr::value(chapter_status::TRANSLATED),
-            )
-            .filter(chapters::Column::Id.eq(c1.clone()))
-            .exec(&db)
-            .await
-            .unwrap();
+        crate::contract::set_chapter_translation_status(
+            &db,
+            &c1,
+            super::PIPELINE_NAME,
+            chapter_status::TRANSLATED,
+        )
+        .await
+        .unwrap();
         assert!(all_chapters_settled(&db, &novel_id).await.unwrap());
     }
 
@@ -625,14 +638,14 @@ mod resume_helpers_tests {
         let ch_illus = uid("ch");
         let ch_meta = uid("ch");
         let ch_story = uid("ch");
-        let ch_story_skipped = uid("ch");
+        let ch_story_done = uid("ch");
 
         for (id, idx, kind, status, doc, plain) in [
             (
                 &ch_illus,
                 0,
                 chapter_kind::ILLUSTRATION,
-                chapter_status::SKIPPED,
+                "",
                 &illus_doc,
                 illus_doc.to_plain_text(),
             ),
@@ -640,7 +653,7 @@ mod resume_helpers_tests {
                 &ch_meta,
                 1,
                 chapter_kind::META,
-                chapter_status::SKIPPED,
+                "",
                 &meta_doc,
                 meta_doc.to_plain_text(),
             ),
@@ -653,10 +666,10 @@ mod resume_helpers_tests {
                 story_plain.clone(),
             ),
             (
-                &ch_story_skipped,
+                &ch_story_done,
                 3,
                 chapter_kind::STORY,
-                chapter_status::SKIPPED,
+                chapter_status::TRANSLATED,
                 &story_doc,
                 story_plain.clone(),
             ),
@@ -666,28 +679,27 @@ mod resume_helpers_tests {
                 novel_id: Set(novel_id.clone()),
                 chapter_idx: Set(idx),
                 title: Set(Some(format!("ch{idx}"))),
-                translated_title: Set(None),
                 chapter_kind: Set(kind.into()),
                 source_text: Set(plain.clone()),
                 normalized_text: Set(plain.clone()),
                 source_doc_json: Set(serde_json::to_string(doc).unwrap()),
                 source_text_scalar_count: Set(plain.chars().count() as i64),
                 summary: Set(None),
-                translation_text: Set(String::new()),
-                translation_doc_json: Set(String::new()),
-                translation_status: Set(status.into()),
             }
             .insert(&db)
             .await
             .unwrap();
+            if !status.is_empty() {
+                crate::test_support::insert_translation(&db, id, super::PIPELINE_NAME, "", status).await;
+            }
         }
 
         ensure_story_chapter_sections(&db, &novel_id)
             .await
             .expect("first ensure_story_chapter_sections");
 
-        // Illustration / Meta / skipped story chapters must have 0 sections
-        for skipped_id in [&ch_illus, &ch_meta, &ch_story_skipped] {
+        // Illustration / Meta / already-translated story chapters must have 0 sections
+        for skipped_id in [&ch_illus, &ch_meta, &ch_story_done] {
             let rows = chapter_sections::Entity::find()
                 .filter(chapter_sections::Column::ChapterId.eq(skipped_id.as_str()))
                 .all(&db)
@@ -695,7 +707,7 @@ mod resume_helpers_tests {
                 .unwrap();
             assert!(
                 rows.is_empty(),
-                "skipped/non-story chapter {skipped_id} should have 0 sections"
+                "non-story/translated chapter {skipped_id} should have 0 sections"
             );
         }
 
@@ -754,7 +766,7 @@ mod resume_helpers_tests {
     }
 
     #[tokio::test]
-    async fn all_chapters_settled_treats_skipped_chapters_as_settled() {
+    async fn all_chapters_settled_treats_non_story_chapters_as_settled() {
         let db = setup_test_db().await;
         let novel_id = uid("n");
         insert_novel(&db, &novel_id).await;
@@ -765,8 +777,8 @@ mod resume_helpers_tests {
         let c_story_qa_failed = uid("ch");
 
         for (id, idx, kind, status) in [
-            (&c_illus, 0, chapter_kind::ILLUSTRATION, chapter_status::SKIPPED),
-            (&c_meta, 1, chapter_kind::META, chapter_status::SKIPPED),
+            (&c_illus, 0, chapter_kind::ILLUSTRATION, ""),
+            (&c_meta, 1, chapter_kind::META, ""),
             (&c_story_done, 2, chapter_kind::STORY, chapter_status::TRANSLATED),
             (&c_story_qa_failed, 3, chapter_kind::STORY, chapter_status::QA_FAILED),
         ] {
@@ -775,23 +787,22 @@ mod resume_helpers_tests {
                 novel_id: Set(novel_id.clone()),
                 chapter_idx: Set(idx),
                 title: Set(Some("t".into())),
-                translated_title: Set(None),
                 chapter_kind: Set(kind.into()),
                 source_text: Set(String::new()),
                 normalized_text: Set(String::new()),
                 source_doc_json: Set(String::new()),
                 source_text_scalar_count: Set(0),
                 summary: Set(None),
-                translation_text: Set(String::new()),
-                translation_doc_json: Set(String::new()),
-                translation_status: Set(status.into()),
             }
             .insert(&db)
             .await
             .unwrap();
+            if !status.is_empty() {
+                crate::test_support::insert_translation(&db, id, super::PIPELINE_NAME, "", status).await;
+            }
         }
 
-        // Skipped illustration/meta + translated/qa_failed story → settled
+        // Non-story illustration/meta + translated/qa_failed story → settled
         assert!(all_chapters_settled(&db, &novel_id).await.unwrap());
 
         // Adding a story chapter stuck in premium_translate_running → unsettled
@@ -809,16 +820,15 @@ mod resume_helpers_tests {
             "premium_translate_running story chapter must block settlement"
         );
 
-        // Moving it to skipped → settled again
-        chapters::Entity::update_many()
-            .col_expr(
-                chapters::Column::TranslationStatus,
-                Expr::value(chapter_status::SKIPPED),
-            )
-            .filter(chapters::Column::Id.eq(&c_running))
-            .exec(&db)
-            .await
-            .unwrap();
+        // Moving it to translated → settled again
+        crate::contract::set_chapter_translation_status(
+            &db,
+            &c_running,
+            super::PIPELINE_NAME,
+            chapter_status::TRANSLATED,
+        )
+        .await
+        .unwrap();
         assert!(all_chapters_settled(&db, &novel_id).await.unwrap());
     }
 
@@ -835,7 +845,7 @@ mod resume_helpers_tests {
             &job_id,
             &novel_id,
             "bootstrap_qa",
-            premium_job_status::TRANSLATING,
+            premium_job_status::RUNNING,
         )
         .await
         .into();
@@ -873,16 +883,12 @@ mod resume_helpers_tests {
             novel_id: Set(novel_id.clone()),
             chapter_idx: Set(2),
             title: Set(Some("illus".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::ILLUSTRATION.into()),
             source_text: Set(String::new()),
             normalized_text: Set(String::new()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(0),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::SKIPPED.into()),
         }
         .insert(&db)
         .await
@@ -981,20 +987,19 @@ mod resume_helpers_tests {
                 novel_id: Set(novel_id.clone()),
                 chapter_idx: Set(idx),
                 title: Set(Some(format!("ch{idx}"))),
-                translated_title: Set(None),
                 chapter_kind: Set(chapter_kind::STORY.into()),
                 source_text: Set(plain.clone()),
                 normalized_text: Set(plain.clone()),
                 source_doc_json: Set(doc_json.clone()),
                 source_text_scalar_count: Set(plain.chars().count() as i64),
                 summary: Set(None),
-                translation_text: Set(String::new()),
-                translation_doc_json: Set(String::new()),
-                translation_status: Set(status.into()),
             }
             .insert(&db)
             .await
             .unwrap();
+            if !status.is_empty() {
+                crate::test_support::insert_translation(&db, cid, super::PIPELINE_NAME, "", status).await;
+            }
         }
 
         // Concurrent calls on SQLite WAL pool must both succeed with zero SQLITE_BUSY_SNAPSHOT
@@ -1061,12 +1066,11 @@ mod resume_helpers_tests {
         let status_of = |cid: String| {
             let db = db.clone();
             async move {
-                chapters::Entity::find_by_id(cid)
-                    .one(&db)
+                crate::contract::load_chapter_translation(&db, &cid, super::PIPELINE_NAME)
                     .await
                     .unwrap()
-                    .unwrap()
-                    .translation_status
+                    .map(|row| row.translation_status)
+                    .expect("translation row")
             }
         };
         assert_eq!(
@@ -1118,7 +1122,7 @@ mod resume_helpers_tests {
         for (jid, status) in [
             (&job_cancelled, premium_job_status::CANCELLED),
             (&job_failed, premium_job_status::FAILED),
-            (&job_active, premium_job_status::TRANSLATING),
+            (&job_active, premium_job_status::RUNNING),
         ] {
             // 夹具插的是空 checkpoint；这里补成「bootstrap 已完成」，后续运行不应再动它
             let mut row: translation_jobs::ActiveModel =
@@ -1152,7 +1156,7 @@ mod resume_helpers_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(active_after_cancel.status, premium_job_status::TRANSLATING);
+        assert_eq!(active_after_cancel.status, premium_job_status::RUNNING);
 
         // Case 2: uncancelled run targeting a DB-cancelled job (HTTP cancel race) must preserve CANCELLED
         let ctx_race = PipelineRunContext {
@@ -1245,6 +1249,7 @@ mod resume_helpers_tests {
             created_at: Set(now),
             updated_at: Set(now),
             job_kind: Set("premium".into()),
+            stage: Set(String::new()),
             checkpoint_json: Set(serde_json::to_string(&completed_ck).unwrap()),
             pipeline_name: Set("bootstrap_qa".into()),
             mode: Set("translate".into()),
@@ -1281,16 +1286,12 @@ mod resume_helpers_tests {
             novel_id: Set(novel_id.clone()),
             chapter_idx: Set(0),
             title: Set(Some("插画".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::ILLUSTRATION.into()),
             source_text: Set(String::new()),
             normalized_text: Set(String::new()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(0),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::SKIPPED.into()),
         }
         .insert(&db)
         .await
@@ -1301,16 +1302,12 @@ mod resume_helpers_tests {
             novel_id: Set(novel_id.clone()),
             chapter_idx: Set(1),
             title: Set(Some("序章".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set(story_plain.clone()),
             normalized_text: Set(story_plain.clone()),
             source_doc_json: Set(serde_json::to_string(&story_doc).unwrap()),
             source_text_scalar_count: Set(story_plain.chars().count() as i64),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::NO_TRANSLATE.into()),
         }
         .insert(&db)
         .await
@@ -1323,17 +1320,14 @@ mod resume_helpers_tests {
             llm: LlmSlots::uniform(llm_client),
             novel_id: novel_id.clone(),
             job_id: job_id.clone(),
-            options: PipelineRunOptions {
-                bootstrap_only: true,
-                ..Default::default()
-            },
+            options: PipelineRunOptions::default(),
             cancel: CancellationToken::new(),
         };
 
         BootstrapQaPipeline
             .run(&ctx)
             .await
-            .expect("pipeline run with bootstrap_only and completed checkpoint");
+            .expect("pipeline run with completed checkpoint");
 
         let story_sections = chapter_sections::Entity::find()
             .filter(chapter_sections::Column::ChapterId.eq(&ch_story))
@@ -1357,6 +1351,121 @@ mod resume_helpers_tests {
             .unwrap();
         assert_eq!(job.progress_total, 2);
         assert_eq!(job.progress_done, 0);
+
         assert_eq!(job.progress_unit, "block");
+    }
+
+    mod actions_and_glossary {
+        use super::super::{BootstrapQaPipeline, ACTION_BOOTSTRAP, PIPELINE_NAME};
+        use crate::pipeline::{
+            GlossaryTermInput, LlmSlots, PipelineRunContext, PipelineRunOptions, TranslationPipeline,
+            GLOSSARY_ORIGIN_PIPELINE,
+        };
+        #[allow(unused_imports)]
+        use crate::pipeline::GlossaryEditor as _GlossaryEditor;
+
+        async fn harness_job_row(
+            db: &sea_orm::DatabaseConnection,
+            job_id: &str,
+        ) -> common::entities::translation_jobs::Model {
+            use sea_orm::EntityTrait;
+            common::entities::translation_jobs::Entity::find_by_id(job_id)
+                .one(db)
+                .await
+                .unwrap()
+                .expect("job exists")
+        }
+        use crate::pipelines::bootstrap_qa::product::{save_product, BootstrapProduct};
+        use crate::test_support::{dummy_llm_and_config, insert_novel, insert_premium_job, setup_test_db, uid};
+        use crate::pipelines::bootstrap_qa::bootstrap::TerminologyEntry;
+        use common::error::AppError;
+        use tokio_util::sync::CancellationToken;
+
+        #[test]
+        fn bootstrap_action_is_declared_and_unknown_action_is_rejected() {
+            let pipeline = BootstrapQaPipeline;
+            let actions = pipeline.actions();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].key, "bootstrap");
+            assert_eq!(actions[0].label, "预分析");
+            assert!(!actions[0].description.is_empty());
+        }
+
+        #[tokio::test]
+        async fn unknown_action_key_is_bad_request() {
+            let db = setup_test_db().await;
+            let (llm, config) = dummy_llm_and_config();
+            let ctx = PipelineRunContext {
+                db,
+                config,
+                llm: LlmSlots::uniform(llm),
+                novel_id: "n".into(),
+                job_id: "j".into(),
+                options: PipelineRunOptions::default(),
+                cancel: CancellationToken::new(),
+            };
+            let err = BootstrapQaPipeline.run_action(&ctx, "glossary").await.unwrap_err();
+            assert!(matches!(err, AppError::BadRequest(ref msg) if msg == "unknown_action: glossary"), "{err:?}");
+        }
+
+        #[tokio::test]
+        async fn bootstrap_action_on_a_cancelled_run_touches_nothing() {
+            let db = setup_test_db().await;
+            let novel_id = uid("n");
+            let job_id = uid("j");
+            insert_novel(&db, &novel_id).await;
+            insert_premium_job(&db, &job_id, &novel_id, PIPELINE_NAME, common::constants::premium_job_status::RUNNING).await;
+            let (llm, config) = dummy_llm_and_config();
+            // 已取消的 token：run_action 不应碰数据库（译文行 / 阶段）
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let ctx = PipelineRunContext {
+                db: db.clone(),
+                config,
+                llm: LlmSlots::uniform(llm),
+                novel_id: novel_id.clone(),
+                job_id: job_id.clone(),
+                options: PipelineRunOptions::default(),
+                cancel,
+            };
+            BootstrapQaPipeline.run_action(&ctx, ACTION_BOOTSTRAP).await.unwrap();
+            assert!(crate::contract::load_chapter_translation(&db, "none", PIPELINE_NAME).await.unwrap().is_none());
+            let job = harness_job_row(&db, &job_id).await;
+            assert_eq!(job.stage, "", "cancelled run reports no stage");
+        }
+
+        #[tokio::test]
+        async fn bootstrap_glossary_is_read_only() {
+            let db = setup_test_db().await;
+            insert_novel(&db, "n1").await;
+            save_product(&db, "n1", &BootstrapProduct {
+                source_language: "english".into(),
+                style_notes: String::new(),
+                characters: vec![],
+                terminology: vec![TerminologyEntry {
+                    term: "Hogwarts".into(),
+                    target_term: "霍格沃茨".into(),
+                    category: "location".into(),
+                    description: "magic school".into(),
+                }],
+            }).await.unwrap();
+
+            let editor = BootstrapQaPipeline.glossary().expect("bootstrap_qa exposes a glossary");
+            assert!(!editor.editable());
+            let terms = editor.list(&db, "n1").await.unwrap();
+            assert_eq!(terms.len(), 1);
+            assert_eq!(terms[0].source, "Hogwarts");
+            assert_eq!(terms[0].target, "霍格沃茨");
+            assert_eq!(terms[0].note.as_deref(), Some("magic school"));
+            assert_eq!(terms[0].origin, GLOSSARY_ORIGIN_PIPELINE);
+            assert!(editor.list(&db, "no_product").await.unwrap().is_empty());
+
+            let err = editor.upsert(&db, "n1", GlossaryTermInput {
+                id: None, source: "a".into(), target: "b".into(), note: None,
+            }).await.unwrap_err();
+            assert!(matches!(err, AppError::BadRequest(ref msg) if msg == "glossary_read_only: bootstrap_qa"), "{err:?}");
+            let err = editor.delete(&db, "n1", "x").await.unwrap_err();
+            assert!(matches!(err, AppError::BadRequest(ref msg) if msg == "glossary_read_only: bootstrap_qa"), "{err:?}");
+        }
     }
 }

@@ -144,7 +144,7 @@ pub struct CheckpointState {
     pub bootstrap_completed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterEntry {
     /// Character name. Keep verbatim in the original language; do NOT translate.
     pub name: String,
@@ -160,7 +160,7 @@ pub struct CharacterEntry {
     pub voice: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TerminologyEntry {
     /// Proper noun or domain-specific term. Keep verbatim in the original language; do NOT translate.
     pub term: String,

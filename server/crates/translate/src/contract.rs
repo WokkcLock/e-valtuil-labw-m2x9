@@ -8,43 +8,44 @@
 //! - [`resolve_chapter_source_doc`]：把 `chapters` 行还原为 [`ChapterDocument`]（无 `source_doc_json`
 //!   的老章节走纯文本兼容解析）。
 //! - [`load_story_chapters`] / [`load_pending_story_chapters`]：按 `chapter_idx` 升序列出 story 章节，
-//!   后者再排除 `skipped` / `translated`。
+//!   后者再排除本流水线已 `translated` 的章节。
 //! - [`ChapterTranslationInput::from_doc`]：把文档按结构锚点（标题、场景分隔、插画、引文组）划分为
 //!   [`AnchorGroup`]，同组内允许自由合段/拆段，跨组禁止合并；
 //!   [`ChapterTranslationInput::iter_blocks`] 给出块粒度的可译单元。
-//! - [`load_user_glossary_rows`]：读取用户手工维护的术语行，术语表接口与各流水线共用同一范围规则。
 //!
 //! # 后向契约（流水线输出 → 数据库）
 //! - [`ChapterTranslationOutput`] 通过有序不重叠的 [`TranslationSpan`] 描述译文块映射，
 //!   [`validate_and_sanitize_output`] / [`persist_chapter_translation`] 在落库前强制校验并清洗行内微标记，
-//!   写入 `chapters.translated_title` / `translation_doc_json` / `translation_text` / `translation_status`。
+//!   按 `(chapter_id, pipeline_name)` upsert 到 `chapter_translations`：每条流水线各有自己的一整份译文，互不覆盖。
+//! - 阅读端按流水线取用：[`load_chapter_translation`] 取单章、[`chapter_translation_statuses`] 取整本状态，
+//!   [`pipeline_translation_summaries`] / [`primary_pipeline`] 给出每条流水线的进度与该书的「主」流水线。
+//! - 清场：[`clear_chapter_translations`] 只清某条流水线的译文行；[`load_pending_story_chapters`] /
+//!   [`count_unsettled_story_chapters`] 把 `translated` / `qa_failed` 视为已结算。
 //! - 流水线私有中间态只写 `pipeline_states`（见 `common::pipeline_state::PipelineStateStore`），
-//!   按 `(pipeline_name, scope_type, scope_id, state_key)` 隔离；最终译文一律经 `chapters` 落库。
+//!   按 `(pipeline_name, scope_type, scope_id, state_key)` 隔离。
 //! - `chapter_sections` 是 `bootstrap_qa` 的私有表，其他流水线不得读写。
 //!
 //! # 任务契约
 //! - [`report_job_progress`]：把进度写到 `translation_jobs`（job 不存在时安全 no-op）。
-//! - [`set_job_status`]：流水线进入新阶段（预分析 / 翻译）时更新任务状态，不覆盖已结束的任务。
+//! - [`report_job_stage`]：流水线进入新阶段（预分析 / 术语 / 翻译）时写 `stage`，任务状态保持通用；
+//!   不覆盖已结束的任务。
 //! - [`mark_job_done`]：全部章节结算后把 job 标为 `done`（不覆盖已 `cancelled` / `failed` 的任务）。
-//! - [`clear_novel_translation`]：整本重译前清空公共译文；流水线私有状态由流水线自己清。
 //! - 取消协作：在关键检查点检查 `ctx.cancel.is_cancelled()`，被取消时提交已完成部分后尽快安全退出。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use common::constants::{
-    chapter_kind, chapter_status, glossary_origin, glossary_scope_type, glossary_status,
-    premium_job_status,
-};
+use common::constants::{chapter_kind, chapter_status, premium_job_status};
 use common::doc_ir::{
     ChapterDocument, DOC_IR_SCHEMA_VERSION, DocBlock, is_safe_fn_id, sanitize_micro_markup,
     strip_micro_markup,
 };
-use common::entities::{chapters, glossary_entries, translation_jobs};
+use common::entities::{chapter_translations, chapters, translation_jobs};
 use common::error::{AppError, AppResult};
 use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
+    DatabaseConnection, EntityTrait, JsonValue, QueryFilter, QueryOrder, Statement,
 };
 use serde::{Deserialize, Serialize};
 
@@ -426,6 +427,99 @@ pub fn validate_and_sanitize_output(
     Ok((output, plain_text))
 }
 
+
+/// 以 `chapter_id` 为键取 JSON 的原始查询（`chapter_translations` 没有 `novel_id`，按小说取行要 JOIN `chapters`）。
+async fn query_rows(
+    db: &DatabaseConnection,
+    sql: &str,
+    values: Vec<sea_orm::sea_query::Value>,
+) -> AppResult<Vec<JsonValue>> {
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            sql,
+            values,
+        ))
+        .await?
+        .into_iter()
+        .map(|row| {
+            let mut map = serde_json::Map::new();
+            for (idx, column) in row.column_names().iter().enumerate() {
+                // SQLite 动态类型：整数列（COUNT / MAX）按 i64 读，其余按文本读
+                let value = row
+                    .try_get_by::<Option<i64>, _>(idx)
+                    .ok()
+                    .flatten()
+                    .map(JsonValue::from)
+                    .or_else(|| {
+                        row.try_get_by::<Option<String>, _>(idx)
+                            .ok()
+                            .flatten()
+                            .map(JsonValue::String)
+                    })
+                    .unwrap_or(JsonValue::Null);
+                map.insert(column.to_owned(), value);
+            }
+            JsonValue::Object(map)
+        })
+        .collect();
+    Ok(rows)
+}
+
+fn row_str(row: &JsonValue, key: &str) -> String {
+    row.get(key)
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn row_i64(row: &JsonValue, key: &str) -> i64 {
+    row.get(key).and_then(JsonValue::as_i64).unwrap_or(0)
+}
+
+/// 把一条流水线对某章的整章译文 upsert 进 `chapter_translations`（主键 `(chapter_id, pipeline_name)`）。
+pub async fn upsert_chapter_translation(
+    db: &DatabaseConnection,
+    chapter_id: &str,
+    pipeline_name: &str,
+    translation_text: String,
+    translation_doc_json: String,
+    translated_title: Option<String>,
+    status: &str,
+) -> AppResult<()> {
+    let now = chrono::Utc::now().timestamp();
+    let row = chapter_translations::ActiveModel {
+        chapter_id: Set(chapter_id.to_owned()),
+        pipeline_name: Set(pipeline_name.to_owned()),
+        translation_text: Set(translation_text),
+        translation_doc_json: Set(translation_doc_json),
+        translation_status: Set(status.to_owned()),
+        translated_title: Set(translated_title.clone()),
+        updated_at: Set(now),
+    };
+    // 已有行：覆盖正文与状态；标题只在本次给了显式标题时覆盖（None 保留旧值）
+    let on_conflict = OnConflict::columns([
+        chapter_translations::Column::ChapterId,
+        chapter_translations::Column::PipelineName,
+    ])
+    .update_columns([
+        chapter_translations::Column::TranslationText,
+        chapter_translations::Column::TranslationDocJson,
+        chapter_translations::Column::TranslationStatus,
+        chapter_translations::Column::UpdatedAt,
+    ])
+    .to_owned();
+    let mut on_conflict = on_conflict;
+    if let Some(title) = translated_title {
+        on_conflict.value(chapter_translations::Column::TranslatedTitle, title);
+    }
+    chapter_translations::Entity::insert(row)
+        .on_conflict(on_conflict)
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 pub async fn persist_chapter_translation(
     db: &DatabaseConnection,
     chapter_id: &str,
@@ -447,20 +541,255 @@ pub async fn persist_chapter_translation(
         ))
     })?;
 
-    let chapter = chapters::Entity::find_by_id(chapter_id)
+    // 章节必须存在：译文行以 chapter_id 为键，没有章节的译文无从归属
+    chapters::Entity::find_by_id(chapter_id)
         .one(db)
         .await?
         .ok_or_else(|| AppError::NotFound("chapter".into()))?;
 
-    let mut active: chapters::ActiveModel = chapter.into();
-    if let Some(title) = sanitized_output.translated_title {
-        active.translated_title = Set(Some(title));
+    upsert_chapter_translation(
+        db,
+        chapter_id,
+        &sanitized_output.pipeline_name,
+        translation_text,
+        translation_doc_json,
+        sanitized_output.translated_title,
+        status,
+    )
+    .await
+}
+
+/// 只改某条流水线对某章的译文状态；该章还没有译文行时建一条空文本行占位。
+pub async fn set_chapter_translation_status(
+    db: &DatabaseConnection,
+    chapter_id: &str,
+    pipeline_name: &str,
+    status: &str,
+) -> AppResult<()> {
+    let status = status.trim();
+    if status.is_empty() {
+        return Err(AppError::BadRequest(
+            "chapter translation status must not be empty".into(),
+        ));
     }
-    active.translation_doc_json = Set(translation_doc_json);
-    active.translation_text = Set(translation_text);
-    active.translation_status = Set(status.to_owned());
-    active.update(db).await?;
+    let now = chrono::Utc::now().timestamp();
+    let row = chapter_translations::ActiveModel {
+        chapter_id: Set(chapter_id.to_owned()),
+        pipeline_name: Set(pipeline_name.to_owned()),
+        translation_text: Set(String::new()),
+        translation_doc_json: Set(String::new()),
+        translation_status: Set(status.to_owned()),
+        translated_title: Set(None),
+        updated_at: Set(now),
+    };
+    chapter_translations::Entity::insert(row)
+    .on_conflict(
+        OnConflict::columns([
+            chapter_translations::Column::ChapterId,
+            chapter_translations::Column::PipelineName,
+        ])
+        .value(chapter_translations::Column::TranslationStatus, Expr::value(status))
+        .value(chapter_translations::Column::UpdatedAt, Expr::value(now))
+        .to_owned(),
+    )
+    .exec(db)
+    .await?;
     Ok(())
+}
+
+/// 某条流水线对某章的译文行。
+pub async fn load_chapter_translation(
+    db: &DatabaseConnection,
+    chapter_id: &str,
+    pipeline_name: &str,
+) -> AppResult<Option<chapter_translations::Model>> {
+    chapter_translations::Entity::find_by_id((chapter_id.to_owned(), pipeline_name.to_owned()))
+        .one(db)
+        .await
+        .map_err(AppError::from)
+}
+
+/// 某本书在某条流水线下的 `chapter_id → translation_status`（没有译文行的章节不在表里）。
+pub async fn chapter_translation_statuses(
+    db: &DatabaseConnection,
+    novel_id: &str,
+    pipeline_name: &str,
+) -> AppResult<HashMap<String, String>> {
+    let rows = query_rows(
+        db,
+        "SELECT ct.chapter_id AS chapter_id, ct.translation_status AS translation_status \
+         FROM chapter_translations ct JOIN chapters c ON c.id = ct.chapter_id \
+         WHERE c.novel_id = ? AND ct.pipeline_name = ?",
+        vec![novel_id.into(), pipeline_name.into()],
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row_str(row, "chapter_id"), row_str(row, "translation_status")))
+        .collect())
+}
+
+/// 某本书 story 章节的总数。
+pub async fn count_story_chapters(db: &DatabaseConnection, novel_id: &str) -> AppResult<u64> {
+    let rows = query_rows(
+        db,
+        "SELECT COUNT(*) AS n FROM chapters WHERE novel_id = ? AND chapter_kind = ?",
+        vec![novel_id.into(), chapter_kind::STORY.into()],
+    )
+    .await?;
+    Ok(rows.first().map(|r| row_i64(r, "n")).unwrap_or(0) as u64)
+}
+
+/// 某本书在某条流水线下尚未结算（既非 `translated` 也非 `qa_failed`）的 story 章节数。
+pub async fn count_unsettled_story_chapters(
+    db: &DatabaseConnection,
+    novel_id: &str,
+    pipeline_name: &str,
+) -> AppResult<u64> {
+    let rows = query_rows(
+        db,
+        "SELECT COUNT(*) AS n FROM chapters c \
+         WHERE c.novel_id = ? AND c.chapter_kind = ? AND NOT EXISTS (\
+             SELECT 1 FROM chapter_translations ct WHERE ct.chapter_id = c.id AND ct.pipeline_name = ? \
+             AND ct.translation_status IN ('translated', 'qa_failed'))",
+        vec![
+            novel_id.into(),
+            chapter_kind::STORY.into(),
+            pipeline_name.into(),
+        ],
+    )
+    .await?;
+    Ok(rows.first().map(|r| row_i64(r, "n")).unwrap_or(0) as u64)
+}
+
+/// 某条流水线在某本书上已结算的 `(pipeline_name, 已结算章数)` 列表（只列出至少有一章已译的流水线）。
+pub async fn translated_pipelines(
+    db: &DatabaseConnection,
+    novel_id: &str,
+) -> AppResult<Vec<(String, i64)>> {
+    let rows = query_rows(
+        db,
+        "SELECT ct.pipeline_name AS pipeline_name, COUNT(*) AS n \
+         FROM chapter_translations ct JOIN chapters c ON c.id = ct.chapter_id \
+         WHERE c.novel_id = ? AND c.chapter_kind = ? AND ct.translation_status IN ('translated', 'qa_failed') \
+         GROUP BY ct.pipeline_name ORDER BY ct.pipeline_name",
+        vec![novel_id.into(), chapter_kind::STORY.into()],
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row_str(row, "pipeline_name"), row_i64(row, "n")))
+        .collect())
+}
+
+/// 清掉某条流水线在某本书上的全部译文行，返回删除的行数。
+pub async fn clear_chapter_translations(
+    db: &DatabaseConnection,
+    novel_id: &str,
+    pipeline_name: &str,
+) -> AppResult<u64> {
+    let res = db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "DELETE FROM chapter_translations WHERE pipeline_name = ? \
+             AND chapter_id IN (SELECT id FROM chapters WHERE novel_id = ?)",
+            vec![pipeline_name.into(), novel_id.into()],
+        ))
+        .await?;
+    Ok(res.rows_affected())
+}
+
+/// 一条流水线在某本书上的章节进度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineChapterSummary {
+    pub pipeline_name: String,
+    /// story 章节总数。
+    pub chapter_total: i64,
+    /// 状态为 `translated` / `qa_failed` 的章数。
+    pub chapter_translated: i64,
+    /// 还没结算的章数（`chapter_total - chapter_translated`，不小于 0）。
+    pub chapter_pending: i64,
+}
+
+/// 多本书的进度：`novel_id → 各流水线的进度`（按 `pipeline_name` 排序；只列出至少有一行译文的流水线）。
+pub async fn pipeline_translation_summaries(
+    db: &DatabaseConnection,
+    novel_ids: &[String],
+) -> AppResult<HashMap<String, Vec<PipelineChapterSummary>>> {
+    let mut summaries: HashMap<String, Vec<PipelineChapterSummary>> = HashMap::new();
+    if novel_ids.is_empty() {
+        return Ok(summaries);
+    }
+    // 第一个占位符是 chapter_kind，其后才是 novel_id 列表
+    let id_values = |ids: &[String]| -> Vec<sea_orm::sea_query::Value> {
+        std::iter::once(chapter_kind::STORY.into())
+            .chain(ids.iter().map(|id| id.as_str().into()))
+            .collect()
+    };
+
+    let totals = query_rows(
+        db,
+        &format!(
+            "SELECT novel_id, COUNT(*) AS n FROM chapters WHERE chapter_kind = ? AND novel_id IN ({}) \
+             GROUP BY novel_id",
+            placeholders(novel_ids.len())
+        ),
+        id_values(novel_ids),
+    )
+    .await?;
+    let mut story_totals: HashMap<String, i64> = HashMap::new();
+    for row in &totals {
+        story_totals.insert(row_str(row, "novel_id"), row_i64(row, "n"));
+    }
+
+    let rows = query_rows(
+        db,
+        &format!(
+            "SELECT c.novel_id AS novel_id, ct.pipeline_name AS pipeline_name, COUNT(*) AS total, \
+             SUM(CASE WHEN ct.translation_status IN ('translated', 'qa_failed') THEN 1 ELSE 0 END) AS translated \
+             FROM chapter_translations ct JOIN chapters c ON c.id = ct.chapter_id \
+             WHERE c.chapter_kind = ? AND c.novel_id IN ({}) \
+             GROUP BY c.novel_id, ct.pipeline_name ORDER BY c.novel_id, ct.pipeline_name",
+            placeholders(novel_ids.len())
+        ),
+        id_values(novel_ids),
+    )
+    .await?;
+    for row in &rows {
+        let novel_id = row_str(row, "novel_id");
+        let pipeline_name = row_str(row, "pipeline_name");
+        let story_total = story_totals.get(&novel_id).copied().unwrap_or(0);
+        let translated = row_i64(row, "translated").max(0);
+        summaries.entry(novel_id).or_default().push(PipelineChapterSummary {
+            pipeline_name,
+            chapter_total: story_total,
+            chapter_translated: translated,
+            chapter_pending: story_total.saturating_sub(translated),
+        });
+    }
+    Ok(summaries)
+}
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(", ")
+}
+
+/// 某本书的「主」流水线：已结算章数最多者；并列时取最近更新者，再并列按名称顺序。
+/// 一行译文都没有时退到 [`DEFAULT_PIPELINE_NAME`](crate::pipeline::DEFAULT_PIPELINE_NAME)。
+pub async fn primary_pipeline(db: &DatabaseConnection, novel_id: &str) -> AppResult<String> {
+    let rows = query_rows(
+        db,
+        "SELECT ct.pipeline_name AS pipeline_name, COUNT(*) AS n, MAX(ct.updated_at) AS latest \
+         FROM chapter_translations ct JOIN chapters c ON c.id = ct.chapter_id \
+         WHERE c.novel_id = ? AND c.chapter_kind = ? AND ct.translation_status IN ('translated', 'qa_failed') \
+         GROUP BY ct.pipeline_name ORDER BY n DESC, latest DESC, ct.pipeline_name ASC LIMIT 1",
+        vec![novel_id.into(), chapter_kind::STORY.into()],
+    )
+    .await?;
+    Ok(rows
+        .first()
+        .map(|row| row_str(row, "pipeline_name"))
+        .unwrap_or_else(|| crate::pipeline::DEFAULT_PIPELINE_NAME.to_owned()))
 }
 
 pub async fn report_job_progress(
@@ -488,18 +817,19 @@ pub async fn report_job_progress(
     Ok(())
 }
 
-/// 更新任务所处的阶段状态（`running` / `bootstrap` / `translating`），供界面显示。
+/// 更新任务所处的阶段（自由文本，常见值见 `constants::premium_job_stage`：`bootstrap` / `glossary` / `translating`），
+/// 供界面显示。任务状态本身保持通用（`running`），不被阶段覆盖。
 ///
 /// 只对还没结束的任务生效：已被取消或已结束的任务不会被流水线的阶段更新盖回去。
 /// 任务不存在时安全 no-op。
-pub async fn set_job_status(db: &DatabaseConnection, job_id: &str, status: &str) -> AppResult<()> {
-    let status = status.trim();
-    if status.is_empty() {
-        return Err(AppError::BadRequest("job status must not be empty".into()));
+pub async fn report_job_stage(db: &DatabaseConnection, job_id: &str, stage: &str) -> AppResult<()> {
+    let stage = stage.trim();
+    if stage.is_empty() {
+        return Err(AppError::BadRequest("job stage must not be empty".into()));
     }
     let now = chrono::Utc::now().timestamp();
     translation_jobs::Entity::update_many()
-        .col_expr(translation_jobs::Column::Status, Expr::value(status))
+        .col_expr(translation_jobs::Column::Stage, Expr::value(stage))
         .col_expr(translation_jobs::Column::UpdatedAt, Expr::value(now))
         .filter(translation_jobs::Column::Id.eq(job_id))
         .filter(translation_jobs::Column::Status.is_not_in([
@@ -512,36 +842,10 @@ pub async fn set_job_status(db: &DatabaseConnection, job_id: &str, status: &str)
     Ok(())
 }
 
-/// 清空某本书的公开翻译产物，让它回到「未翻译」，供整本重译前调用。
-///
-/// 只动 `story` 章节里非 `skipped` 的那些：状态回到 `no_translate`，整章译文、译文 IR 与译题清空。
-/// 预分析产物（章节摘要、术语）不归这里管；流水线的私有中间态由各流水线的
-/// [`TranslationPipeline::clear_translation_state`](crate::pipeline::TranslationPipeline::clear_translation_state) 自己清。
-/// 返回受影响的章节行数。
-pub async fn clear_novel_translation(db: &DatabaseConnection, novel_id: &str) -> AppResult<u64> {
-    let res = chapters::Entity::update_many()
-        .col_expr(
-            chapters::Column::TranslationStatus,
-            Expr::value(chapter_status::NO_TRANSLATE),
-        )
-        .col_expr(chapters::Column::TranslationText, Expr::value(""))
-        .col_expr(chapters::Column::TranslationDocJson, Expr::value(""))
-        .col_expr(
-            chapters::Column::TranslatedTitle,
-            Expr::value(None::<String>),
-        )
-        .filter(chapters::Column::NovelId.eq(novel_id))
-        .filter(chapters::Column::ChapterKind.eq(chapter_kind::STORY))
-        .filter(chapters::Column::TranslationStatus.ne(chapter_status::SKIPPED))
-        .exec(db)
-        .await?;
-    Ok(res.rows_affected)
-}
-
 /// 列出 novel 下全部 `story` 章节（按 `chapter_idx` 升序），供流水线做前向投影。
 ///
-/// 不过滤翻译状态：已 `skipped` / `translated` 的章节仍是上下文参考、全书术语统计等分析的语料来源。
-/// 只取待翻译章节请用 [`load_pending_story_chapters`]。
+/// 不过滤翻译状态：已译章节仍是上下文参考、全书术语统计等分析的语料来源。
+/// 只取本流水线待翻译章节请用 [`load_pending_story_chapters`]。
 pub async fn load_story_chapters(
     db: &DatabaseConnection,
     novel_id: &str,
@@ -555,51 +859,20 @@ pub async fn load_story_chapters(
         .map_err(AppError::from)
 }
 
-/// 列出 novel 下待翻译的 `story` 章节（按 `chapter_idx` 升序）。
+/// 列出 novel 下本流水线待翻译的 `story` 章节（按 `chapter_idx` 升序）：没有该流水线 `translated` 译文行的章节。
 ///
-/// 排除 `skipped` 与 `translated`；`no_translate` / `translating` / `qa_failed` 等都算待翻译，
-/// 流水线据自己的私有状态决定哪些块真正需要送入模型。
+/// `no_translate` / `translating` / `qa_failed` 等都算待翻译，流水线据自己的私有状态决定哪些块真正需要送入模型。
 pub async fn load_pending_story_chapters(
     db: &DatabaseConnection,
     novel_id: &str,
+    pipeline_name: &str,
 ) -> AppResult<Vec<chapters::Model>> {
-    chapters::Entity::find()
-        .filter(chapters::Column::NovelId.eq(novel_id))
-        .filter(chapters::Column::ChapterKind.eq(chapter_kind::STORY))
-        .filter(chapters::Column::TranslationStatus.ne(chapter_status::SKIPPED))
-        .filter(chapters::Column::TranslationStatus.ne(chapter_status::TRANSLATED))
-        .order_by_asc(chapters::Column::ChapterIdx)
-        .all(db)
-        .await
-        .map_err(AppError::from)
-}
-
-/// 用户手工维护的术语：来源为 `user` / `manual`，未被驳回或取代，作用域为全局或本小说。
-/// 术语表接口和各流水线的运行时共用这一条规则，避免各处范围不一致。
-pub async fn load_user_glossary_rows(
-    db: &DatabaseConnection,
-    novel_id: &str,
-) -> AppResult<Vec<glossary_entries::Model>> {
-    glossary_entries::Entity::find()
-        .filter(
-            glossary_entries::Column::Origin
-                .is_in([glossary_origin::USER, glossary_origin::MANUAL]),
-        )
-        .filter(
-            glossary_entries::Column::Status
-                .is_not_in([glossary_status::REJECTED, glossary_status::SUPERSEDED]),
-        )
-        .filter(
-            glossary_entries::Column::ScopeType
-                .eq(glossary_scope_type::GLOBAL)
-                .or(glossary_entries::Column::ScopeType
-                    .eq(glossary_scope_type::NOVEL)
-                    .and(glossary_entries::Column::ScopeId.eq(novel_id))),
-        )
-        .order_by_desc(glossary_entries::Column::Priority)
-        .all(db)
-        .await
-        .map_err(AppError::from)
+    let statuses = chapter_translation_statuses(db, novel_id, pipeline_name).await?;
+    let chapters = load_story_chapters(db, novel_id).await?;
+    Ok(chapters
+        .into_iter()
+        .filter(|chapter| statuses.get(&chapter.id).map(String::as_str) != Some(chapter_status::TRANSLATED))
+        .collect())
 }
 
 /// 把归属 `novel_id` 的指定 premium job 标记为 `done`。
@@ -627,9 +900,10 @@ pub async fn mark_job_done(db: &DatabaseConnection, novel_id: &str, job_id: &str
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::ActiveModelTrait;
     use super::*;
     use crate::test_support::{setup_test_db, uid};
-    use common::constants::{chapter_kind, chapter_status, premium_job_status};
+    use common::constants::{chapter_kind, chapter_status, premium_job_stage, premium_job_status};
     use common::doc_ir::{ChapterKind, IllustrationLayout, SceneBreakStyle};
 
     fn make_chapter_model(
@@ -644,16 +918,12 @@ mod tests {
             novel_id: "novel_1".into(),
             chapter_idx: 0,
             title: title.map(str::to_string),
-            translated_title: None,
             chapter_kind: chapter_kind::STORY.into(),
             source_text: source_text.into(),
             normalized_text: normalized_text.into(),
             source_doc_json: source_doc_json.into(),
             source_text_scalar_count: 0,
             summary: None,
-            translation_text: String::new(),
-            translation_doc_json: String::new(),
-            translation_status: chapter_status::NO_TRANSLATE.into(),
         }
     }
 
@@ -1519,16 +1789,12 @@ mod tests {
             novel_id: Set("n_1".into()),
             chapter_idx: Set(0),
             title: Set(Some("第一章 黎明".into())),
-            translated_title: Set(None),
             chapter_kind: Set(chapter_kind::STORY.into()),
             source_text: Set("第一章 黎明\n原文一段\n原文二段".into()),
             normalized_text: Set("第一章 黎明\n原文一段\n原文二段".into()),
             source_doc_json: Set(source_doc_json),
             source_text_scalar_count: Set(13),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(chapter_status::NO_TRANSLATE.into()),
         }
         .insert(&db)
         .await
@@ -1574,11 +1840,10 @@ mod tests {
         .await
         .expect("persist should succeed");
 
-        let saved = chapters::Entity::find_by_id(&chapter_id)
-            .one(&db)
+        let saved = load_chapter_translation(&db, &chapter_id, "bootstrap_qa")
             .await
-            .expect("query chapter")
-            .expect("chapter exists");
+            .unwrap()
+            .unwrap();
 
         assert_eq!(saved.translation_status, chapter_status::TRANSLATED);
         assert_eq!(saved.translated_title.as_deref(), Some("第一章 黎明"));
@@ -1621,8 +1886,7 @@ mod tests {
         )
         .await
         .expect("persist with explicit title");
-        let saved_explicit = chapters::Entity::find_by_id(&chapter_id)
-            .one(&db)
+        let saved_explicit = load_chapter_translation(&db, &chapter_id, "bootstrap_qa")
             .await
             .unwrap()
             .unwrap();
@@ -1653,8 +1917,7 @@ mod tests {
         )
         .await
         .expect("persist h3 doc");
-        let saved_h3 = chapters::Entity::find_by_id(&chapter_id)
-            .one(&db)
+        let saved_h3 = load_chapter_translation(&db, &chapter_id, "bootstrap_qa")
             .await
             .unwrap()
             .unwrap();
@@ -1686,8 +1949,7 @@ mod tests {
         .await
         .expect_err("invalid output must fail");
         assert!(matches!(bad_err, AppError::BadRequest(_)));
-        let untouched = chapters::Entity::find_by_id(&chapter_id)
-            .one(&db)
+        let untouched = load_chapter_translation(&db, &chapter_id, "bootstrap_qa")
             .await
             .unwrap()
             .unwrap();
@@ -1738,7 +2000,7 @@ mod tests {
             id: Set(job_id.clone()),
             user_id: Set("u_1".into()),
             novel_id: Set("n_1".into()),
-            status: Set(premium_job_status::TRANSLATING.into()),
+            status: Set(premium_job_status::RUNNING.into()),
             created_at: Set(1000),
             updated_at: Set(1000),
             job_kind: Set("premium".into()),
@@ -1748,6 +2010,7 @@ mod tests {
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
+            stage: Set(String::new()),
         }
         .insert(&db)
         .await
@@ -1829,20 +2092,19 @@ mod tests {
             novel_id: Set(novel_id.into()),
             chapter_idx: Set(idx),
             title: Set(Some("t".into())),
-            translated_title: Set(None),
             chapter_kind: Set(kind.into()),
             source_text: Set("src".into()),
             normalized_text: Set("src".into()),
             source_doc_json: Set(String::new()),
             source_text_scalar_count: Set(3),
             summary: Set(None),
-            translation_text: Set(String::new()),
-            translation_doc_json: Set(String::new()),
-            translation_status: Set(status.into()),
         }
         .insert(db)
         .await
         .expect("insert chapter");
+        if !status.is_empty() {
+            let _ = crate::test_support::insert_translation(db, id, "bootstrap_qa", "", status).await;
+        }
     }
 
     #[tokio::test]
@@ -1854,7 +2116,7 @@ mod tests {
         insert_bare_chapter(&db, &uid("ch"), &novel_id, 3, chapter_kind::STORY, chapter_status::NO_TRANSLATE).await;
         insert_bare_chapter(&db, &uid("ch"), &novel_id, 1, chapter_kind::STORY, chapter_status::TRANSLATED).await;
         insert_bare_chapter(&db, &uid("ch"), &novel_id, 2, chapter_kind::STORY, chapter_status::QA_FAILED).await;
-        insert_bare_chapter(&db, &uid("ch"), &novel_id, 0, chapter_kind::STORY, chapter_status::SKIPPED).await;
+        insert_bare_chapter(&db, &uid("ch"), &novel_id, 0, chapter_kind::STORY, chapter_status::NO_TRANSLATE).await;
         insert_bare_chapter(&db, &uid("ch"), &novel_id, 4, chapter_kind::ILLUSTRATION, chapter_status::NO_TRANSLATE).await;
         insert_bare_chapter(&db, &uid("ch"), &other_novel, 0, chapter_kind::STORY, chapter_status::NO_TRANSLATE).await;
 
@@ -1868,23 +2130,22 @@ mod tests {
             "non-story chapters and other novels are excluded, ordered by chapter_idx"
         );
 
-        let pending = load_pending_story_chapters(&db, &novel_id)
+        let pending = load_pending_story_chapters(&db, &novel_id, "bootstrap_qa")
             .await
             .expect("load pending chapters");
         let pending_idxs: Vec<i64> = pending.iter().map(|c| c.chapter_idx).collect();
-        let pending_statuses: Vec<&str> = pending
-            .iter()
-            .map(|c| c.translation_status.as_str())
-            .collect();
         assert_eq!(
             pending_idxs,
-            vec![2, 3],
-            "skipped and translated chapters are excluded"
+            vec![0, 2, 3],
+            "只有本流水线 translated 的章节被排除"
         );
         assert_eq!(
-            pending_statuses,
-            vec![chapter_status::QA_FAILED, chapter_status::NO_TRANSLATE],
-            "qa_failed / no_translate still count as pending"
+            load_pending_story_chapters(&db, &novel_id, "jsonl_window")
+                .await
+                .unwrap()
+                .len(),
+            4,
+            "别的流水线没有译文行，每章都待翻译"
         );
     }
 
@@ -1905,6 +2166,7 @@ mod tests {
             progress_total: Set(0),
             progress_done: Set(0),
             progress_unit: Set("block".into()),
+            stage: Set(String::new()),
         }
         .insert(db)
         .await
@@ -1922,14 +2184,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_job_status_moves_active_jobs_but_never_touches_finished_ones() {
+    async fn report_job_stage_marks_active_jobs_but_never_touches_finished_ones() {
         let db = setup_test_db().await;
-        let active = [
-            premium_job_status::QUEUED,
-            premium_job_status::RUNNING,
-            premium_job_status::BOOTSRAP,
-            premium_job_status::TRANSLATING,
-        ];
+        let active = [premium_job_status::QUEUED, premium_job_status::RUNNING];
         let finished = [
             premium_job_status::DONE,
             premium_job_status::FAILED,
@@ -1941,127 +2198,203 @@ mod tests {
         }
 
         for (job_id, _) in &jobs {
-            set_job_status(&db, job_id, premium_job_status::BOOTSRAP)
+            report_job_stage(&db, job_id, premium_job_stage::BOOTSTRAP)
                 .await
-                .expect("set status");
+                .expect("report stage");
         }
 
         for (job_id, before) in jobs {
             let expected = if finished.contains(&before) {
-                before
+                ""
             } else {
-                premium_job_status::BOOTSRAP
+                premium_job_stage::BOOTSTRAP
             };
             assert_eq!(
-                job_status_of(&db, &job_id).await,
+                job_stage_of(&db, &job_id).await,
                 expected,
-                "{before} → {expected}"
+                "{before} → {expected:?}"
             );
+            assert_eq!(job_status_of(&db, &job_id).await, before, "阶段不改状态");
         }
 
         assert!(
             matches!(
-                set_job_status(&db, "j_blank", "   ").await,
+                report_job_stage(&db, "j_blank", "   ").await,
                 Err(AppError::BadRequest(_))
             ),
-            "空状态被拒绝"
+            "空阶段被拒绝"
         );
-        set_job_status(&db, "bench_missing_job", premium_job_status::TRANSLATING)
+        report_job_stage(&db, "bench_missing_job", premium_job_stage::TRANSLATING)
             .await
             .expect("missing job row should be a no-op");
     }
 
     #[tokio::test]
-    async fn clear_novel_translation_resets_unskipped_story_chapters_of_that_novel_only() {
+    async fn clear_chapter_translations_removes_only_that_pipelines_rows_on_that_novel() {
         let db = setup_test_db().await;
         let (novel_id, other_novel) = (uid("novel"), uid("novel"));
-        let (translated, qa_failed, other_chapter, skipped_story) =
+        let (translated, qa_failed, other_chapter, other_pipeline) =
             (uid("ch"), uid("ch"), uid("ch"), uid("ch"));
-        insert_bare_chapter(
-            &db,
-            &translated,
-            &novel_id,
-            0,
-            chapter_kind::STORY,
-            chapter_status::TRANSLATED,
-        )
-        .await;
-        insert_bare_chapter(
-            &db,
-            &qa_failed,
-            &novel_id,
-            1,
-            chapter_kind::STORY,
-            chapter_status::QA_FAILED,
-        )
-        .await;
-        insert_bare_chapter(
-            &db,
-            &skipped_story,
-            &novel_id,
-            2,
-            chapter_kind::STORY,
-            chapter_status::SKIPPED,
-        )
-        .await;
-        insert_bare_chapter(
-            &db,
-            &other_chapter,
-            &other_novel,
-            0,
-            chapter_kind::STORY,
-            chapter_status::TRANSLATED,
-        )
-        .await;
-        for chapter_id in [&translated, &qa_failed, &other_chapter] {
-            chapters::Entity::update_many()
-                .col_expr(chapters::Column::TranslationText, Expr::value("旧译文"))
-                .col_expr(chapters::Column::TranslationDocJson, Expr::value("{}"))
-                .col_expr(chapters::Column::TranslatedTitle, Expr::value(Some("译题")))
-                .filter(chapters::Column::Id.eq(chapter_id.as_str()))
-                .exec(&db)
-                .await
-                .expect("seed translation");
+        for (id, novel, idx, status) in [
+            (&translated, &novel_id, 0, chapter_status::TRANSLATED),
+            (&qa_failed, &novel_id, 1, chapter_status::QA_FAILED),
+            (&other_pipeline, &novel_id, 2, chapter_status::TRANSLATED),
+            (&other_chapter, &other_novel, 0, chapter_status::TRANSLATED),
+        ] {
+            insert_bare_chapter(&db, id, novel, idx, chapter_kind::STORY, status).await;
         }
+        crate::test_support::insert_translation(&db, &other_pipeline, "jsonl_window", "别家译文", chapter_status::TRANSLATED).await;
 
-        let cleared = clear_novel_translation(&db, &novel_id)
+        let cleared = clear_chapter_translations(&db, &novel_id, "bootstrap_qa")
             .await
             .expect("clear");
-        assert_eq!(cleared, 2, "translated 与 qa_failed 两章被清");
+        assert_eq!(cleared, 3, "本流水线在本小说上的三行被清");
 
-        let row = |chapter_id: &str| {
-            let db = db.clone();
-            let chapter_id = chapter_id.to_owned();
-            async move {
-                chapters::Entity::find_by_id(chapter_id)
-                    .one(&db)
-                    .await
-                    .expect("query chapter")
-                    .expect("chapter exists")
-            }
-        };
-        for chapter_id in [&translated, &qa_failed] {
-            let reset = row(chapter_id).await;
-            assert_eq!(reset.translation_status, chapter_status::NO_TRANSLATE);
-            assert!(reset.translation_text.is_empty());
-            assert!(reset.translation_doc_json.is_empty());
-            assert!(reset.translated_title.is_none());
-        }
-        assert_eq!(
-            row(&skipped_story).await.translation_status,
-            chapter_status::SKIPPED,
-            "跳过的章节不动"
+        assert!(load_chapter_translation(&db, &translated, "bootstrap_qa")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(load_chapter_translation(&db, &qa_failed, "bootstrap_qa")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            load_chapter_translation(&db, &other_pipeline, "jsonl_window")
+                .await
+                .unwrap()
+                .is_some(),
+            "别的流水线的译文不动"
         );
-        let untouched = row(&other_chapter).await;
-        assert_eq!(untouched.translation_status, chapter_status::TRANSLATED);
-        assert_eq!(untouched.translation_text, "旧译文", "别的小说不受影响");
+        assert!(
+            load_chapter_translation(&db, &other_chapter, "bootstrap_qa")
+                .await
+                .unwrap()
+                .is_some(),
+            "别的小说不动"
+        );
 
         assert_eq!(
-            clear_novel_translation(&db, &uid("novel"))
+            clear_chapter_translations(&db, &novel_id, "bootstrap_qa")
                 .await
                 .expect("clear nothing"),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn pipeline_summaries_count_translated_rows_per_pipeline() {
+        let db = setup_test_db().await;
+        let novel_id = uid("novel");
+        for idx in 0..3 {
+            insert_bare_chapter(&db, &uid("ch"), &novel_id, idx, chapter_kind::STORY, "").await;
+        }
+        let chapters = load_story_chapters(&db, &novel_id).await.unwrap();
+        for (idx, chapter) in chapters.iter().enumerate() {
+            let (status, pipeline) = match idx {
+                0 => (chapter_status::TRANSLATED, "bootstrap_qa"),
+                1 => (chapter_status::QA_FAILED, "bootstrap_qa"),
+                2 => (chapter_status::TRANSLATING, "jsonl_window"),
+                _ => unreachable!(),
+            };
+            crate::test_support::insert_translation(&db, &chapter.id, pipeline, "", status).await;
+        }
+
+        assert_eq!(count_story_chapters(&db, &novel_id).await.unwrap(), 3);
+        assert_eq!(count_unsettled_story_chapters(&db, &novel_id, "bootstrap_qa").await.unwrap(), 1);
+        assert_eq!(count_unsettled_story_chapters(&db, &novel_id, "jsonl_window").await.unwrap(), 3);
+        assert_eq!(
+            translated_pipelines(&db, &novel_id).await.unwrap(),
+            // jsonl_window 那行是 translating，不算已译
+            vec![("bootstrap_qa".to_owned(), 2)]
+        );
+        assert_eq!(primary_pipeline(&db, &novel_id).await.unwrap(), "bootstrap_qa");
+        assert_eq!(primary_pipeline(&db, &uid("novel")).await.unwrap(), crate::pipeline::DEFAULT_PIPELINE_NAME);
+
+        let statuses = chapter_translation_statuses(&db, &novel_id, "bootstrap_qa").await.unwrap();
+        assert_eq!(statuses.get(&chapters[0].id).map(String::as_str), Some(chapter_status::TRANSLATED));
+        assert!(!statuses.contains_key(&chapters[2].id));
+
+        let summaries = pipeline_translation_summaries(&db, &[novel_id.clone()]).await.unwrap();
+        let rows = &summaries[&novel_id];
+        assert_eq!(
+            rows.iter().map(|r| (r.pipeline_name.as_str(), r.chapter_translated, r.chapter_pending)).collect::<Vec<_>>(),
+            vec![("bootstrap_qa", 2, 1), ("jsonl_window", 0, 3)]
+        );
+        assert!(pipeline_translation_summaries(&db, &[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn per_pipeline_translations_never_overwrite_each_other() {
+        let db = setup_test_db().await;
+        let chapter_id = uid("ch");
+        let chapter = make_chapter_model(&chapter_id, Some("第一章 黎明"), "第一章 黎明\n原文一段", "第一章 黎明\n原文一段", "");
+        chapters::ActiveModel {
+            id: Set(chapter_id.clone()),
+            novel_id: Set(chapter.novel_id.clone()),
+            chapter_idx: Set(0),
+            title: Set(chapter.title.clone()),
+            chapter_kind: Set(chapter.chapter_kind.clone()),
+            source_text: Set(chapter.source_text.clone()),
+            normalized_text: Set(chapter.normalized_text.clone()),
+            source_doc_json: Set(chapter.source_doc_json.clone()),
+            source_text_scalar_count: Set(0),
+            summary: Set(None),
+        }
+        .insert(&db)
+        .await
+        .expect("insert chapter");
+        let source_doc = ChapterDocument::new(
+            ChapterKind::Story,
+            vec![DocBlock::Heading { idx: 0, level: 1, text: "第一章 黎明".into() }],
+            BTreeMap::new(),
+        );
+        for pipeline in ["bootstrap_qa", "jsonl_window"] {
+            persist_chapter_translation(
+                &db,
+                &chapter_id,
+                &source_doc,
+                ChapterTranslationOutput::from_one_to_one(
+                    pipeline,
+                    None,
+                    BTreeMap::from([(0, format!("{pipeline} 标题"))]),
+                    BTreeMap::new(),
+                ),
+                chapter_status::TRANSLATED,
+            )
+            .await
+            .unwrap();
+        }
+        let a = load_chapter_translation(&db, &chapter_id, "bootstrap_qa").await.unwrap().unwrap();
+        let b = load_chapter_translation(&db, &chapter_id, "jsonl_window").await.unwrap().unwrap();
+        assert_eq!(a.translation_text, "bootstrap_qa 标题");
+        assert_eq!(b.translation_text, "jsonl_window 标题");
+        assert_eq!(load_chapter_translation(&db, &chapter_id, "none").await.unwrap(), None);
+
+        set_chapter_translation_status(&db, &chapter_id, "jsonl_window", chapter_status::QA_FAILED)
+            .await
+            .unwrap();
+        let b = load_chapter_translation(&db, &chapter_id, "jsonl_window").await.unwrap().unwrap();
+        assert_eq!(b.translation_status, chapter_status::QA_FAILED);
+        assert_eq!(b.translation_text, "jsonl_window 标题", "只改状态不动正文");
+
+        // 没有译文行的章节：建一条空占位
+        let fresh = uid("ch");
+        insert_bare_chapter(&db, &fresh, &chapter.novel_id, 1, chapter_kind::STORY, "").await;
+        set_chapter_translation_status(&db, &fresh, "jsonl_window", chapter_status::NO_TRANSLATE)
+            .await
+            .unwrap();
+        let row = load_chapter_translation(&db, &fresh, "jsonl_window").await.unwrap().unwrap();
+        assert_eq!(row.translation_status, chapter_status::NO_TRANSLATE);
+        assert!(row.translation_text.is_empty());
+    }
+
+    async fn job_stage_of(db: &DatabaseConnection, job_id: &str) -> String {
+        translation_jobs::Entity::find_by_id(job_id)
+            .one(db)
+            .await
+            .expect("query job")
+            .expect("job exists")
+            .stage
     }
 
     #[tokio::test]
@@ -2095,6 +2428,7 @@ mod tests {
                 progress_total: Set(0),
                 progress_done: Set(0),
                 progress_unit: Set("block".into()),
+                stage: Set(String::new()),
             }
             .insert(&db)
             .await

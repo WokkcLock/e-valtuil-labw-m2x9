@@ -16,6 +16,9 @@ use aho_corasick::AhoCorasick;
 use common::error::AppResult;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
+
+use super::state::STATE_KEY_GLOSSARY_USER;
+use crate::pipeline::GlossaryTerm;
 use unicode_normalization::UnicodeNormalization;
 
 /// 全书域术语状态的结构版本；不一致的状态视为缺失并重新提取。
@@ -295,41 +298,177 @@ pub fn merge_runtime(user: Vec<GlossaryEntry>, extracted: &[GlossaryEntry]) -> V
     merged
 }
 
-/// 读取用户手工维护的约束行（范围规则统一见 [`crate::contract::load_user_glossary_rows`]），
-/// 映射成运行时条目。原文为空的行忽略。
+/// 用户手工维护的术语行（novel 域状态键 [`STATE_KEY_GLOSSARY_USER`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserGlossaryEntry {
+    /// 稳定 id，删除与编辑时定位。
+    pub id: String,
+    pub src: String,
+    pub dst: String,
+    pub info: String,
+}
+
+/// 读取本小说的用户术语并映射成运行时条目。原文为空的行忽略。
 pub async fn load_user_entries(
     db: &DatabaseConnection,
     novel_id: &str,
 ) -> AppResult<Vec<GlossaryEntry>> {
-    let rows = crate::contract::load_user_glossary_rows(db, novel_id).await?;
-
+    let rows = load_user_rows(db, novel_id).await;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let src = row.source_term?.trim().to_owned();
+            let src = row.src.trim().to_owned();
             if src.is_empty() {
                 return None;
             }
             Some(GlossaryEntry {
                 src,
-                dst: row.target_term.unwrap_or_default().trim().to_owned(),
-                info: row
-                    .prompt_hint
-                    .or(row.description)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned(),
+                dst: row.dst.trim().to_owned(),
+                info: row.info.trim().to_owned(),
                 case_sensitive: false,
             })
         })
         .collect())
 }
 
+async fn load_user_rows(db: &DatabaseConnection, novel_id: &str) -> Vec<UserGlossaryEntry> {
+    super::state::load_novel_state::<Vec<UserGlossaryEntry>>(db, novel_id, STATE_KEY_GLOSSARY_USER)
+        .await
+        .unwrap_or_default()
+}
+
+async fn save_user_rows(
+    db: &DatabaseConnection,
+    novel_id: &str,
+    rows: &[UserGlossaryEntry],
+) -> AppResult<()> {
+    super::state::save_novel_state(db, novel_id, STATE_KEY_GLOSSARY_USER, &rows).await
+}
+
+/// `jsonl_window` 的术语表能力：用户术语可增删改，提取到的术语只读。
+///
+/// 用户术语存在 novel 域状态 `glossary_user`，提取结果留在 `glossary` 状态；合并时用户术语优先
+/// （[`merge_runtime`]）。
+pub struct JsonlWindowGlossary;
+
+#[async_trait::async_trait]
+impl crate::pipeline::GlossaryEditor for JsonlWindowGlossary {
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn list(&self, db: &DatabaseConnection, novel_id: &str) -> AppResult<Vec<GlossaryTerm>> {
+        use crate::pipeline::{GLOSSARY_ORIGIN_PIPELINE, GLOSSARY_ORIGIN_USER};
+        let user = load_user_rows(db, novel_id).await;
+        let user_keys: Vec<String> = user
+            .iter()
+            .filter_map(|row| {
+                let entry = GlossaryEntry::new(row.src.trim(), row.dst.trim(), row.info.trim());
+                (!entry.src.is_empty()).then(|| entry.match_key())
+            })
+            .collect();
+        let mut terms: Vec<GlossaryTerm> = user
+            .iter()
+            .filter(|row| !row.src.trim().is_empty())
+            .map(|row| GlossaryTerm {
+                id: row.id.clone(),
+                source: row.src.trim().to_owned(),
+                target: row.dst.trim().to_owned(),
+                note: (!row.info.trim().is_empty()).then(|| row.info.trim().to_owned()),
+                origin: GLOSSARY_ORIGIN_USER.to_string(),
+            })
+            .collect();
+        if let Some(state) = super::state::load_glossary_state(db, novel_id).await {
+            terms.extend(state.entries.iter().filter_map(|entry| {
+                let key = entry.match_key();
+                if key.is_empty() || user_keys.contains(&key) {
+                    return None;
+                }
+                Some(GlossaryTerm {
+                    id: String::new(),
+                    source: entry.src.clone(),
+                    target: entry.dst.clone(),
+                    note: (!entry.info.is_empty()).then(|| entry.info.clone()),
+                    origin: GLOSSARY_ORIGIN_PIPELINE.to_string(),
+                })
+            }));
+        }
+        Ok(terms)
+    }
+
+    async fn upsert(
+        &self,
+        db: &DatabaseConnection,
+        novel_id: &str,
+        input: crate::pipeline::GlossaryTermInput,
+    ) -> AppResult<GlossaryTerm> {
+        use crate::pipeline::{GLOSSARY_ORIGIN_USER, GlossaryTerm};
+        let source = input.source.trim().to_owned();
+        let target = input.target.trim().to_owned();
+        let note = input.note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        if source.is_empty() || target.is_empty() {
+            return Err(common::error::AppError::BadRequest(
+                "glossary_term_requires_source_and_target".into(),
+            ));
+        }
+        let mut rows = load_user_rows(db, novel_id).await;
+        let probe = GlossaryEntry::new(source.clone(), target.clone(), "");
+        let key = probe.match_key();
+        // 带 id：改那条用户术语；不带或 id 不存在：原文相同的用户术语被替换（保留 id），否则追加
+        let index = match input.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => rows.iter().position(|row| row.id == id),
+            None => None,
+        }
+        .or_else(|| {
+            rows.iter().position(|row| {
+                GlossaryEntry::new(row.src.trim(), "", "").match_key() == key
+            })
+        });
+        let id = match index {
+            Some(index) => {
+                let row = &mut rows[index];
+                row.src = source.clone();
+                row.dst = target.clone();
+                row.info = note.clone().unwrap_or_default();
+                row.id.clone()
+            }
+            None => {
+                let id = format!("gt_{}", uuid::Uuid::now_v7());
+                rows.push(UserGlossaryEntry {
+                    id: id.clone(),
+                    src: source.clone(),
+                    dst: target.clone(),
+                    info: note.clone().unwrap_or_default(),
+                });
+                id
+            }
+        };
+        save_user_rows(db, novel_id, &rows).await?;
+        Ok(GlossaryTerm {
+            id,
+            source,
+            target,
+            note,
+            origin: GLOSSARY_ORIGIN_USER.to_string(),
+        })
+    }
+
+    async fn delete(&self, db: &DatabaseConnection, novel_id: &str, term_id: &str) -> AppResult<()> {
+        let mut rows = load_user_rows(db, novel_id).await;
+        let before = rows.len();
+        rows.retain(|row| row.id != term_id);
+        if rows.len() == before {
+            return Err(common::error::AppError::NotFound(format!(
+                "glossary_term_not_found: {term_id}"
+            )));
+        }
+        save_user_rows(db, novel_id, &rows).await
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::entities::glossary_entries;
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
 
     fn entry(src: &str, dst: &str, info: &str) -> GlossaryEntry {
         GlossaryEntry::new(src, dst, info)
@@ -484,145 +623,124 @@ mod tests {
         assert!(legacy.seeds.is_empty());
         assert_eq!(legacy.entries, vec![entry("a", "b", "")]);
     }
+    #[tokio::test]
+    async fn user_glossary_upsert_delete_roundtrip() {
+        use crate::pipeline::{GlossaryEditor, GlossaryTermInput, GLOSSARY_ORIGIN_USER};
+        use crate::test_support::{insert_novel, setup_test_db, uid};
+        let db = setup_test_db().await;
+        let novel_id = uid("novel");
+        let other = uid("novel");
+        insert_novel(&db, &novel_id).await;
+        insert_novel(&db, &other).await;
+        let editor = JsonlWindowGlossary;
+        assert!(editor.editable());
+        assert!(editor.list(&db, &novel_id).await.unwrap().is_empty());
 
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_glossary_row(
-        db: &DatabaseConnection,
-        id: &str,
-        scope_type: &str,
-        scope_id: Option<&str>,
-        status: &str,
-        origin: &str,
-        priority: i64,
-        source_term: Option<&str>,
-    ) {
-        glossary_entries::ActiveModel {
-            id: Set(id.into()),
-            scope_type: Set(scope_type.into()),
-            scope_id: Set(scope_id.map(str::to_owned)),
-            source_term: Set(source_term.map(str::to_owned)),
-            target_term: Set(Some("译文".into())),
-            term_type: Set("term".into()),
-            prompt_hint: Set(Some("提示".into())),
-            description: Set(Some("描述".into())),
-            status: Set(status.into()),
-            origin: Set(origin.into()),
-            priority: Set(priority),
-            note: Set(None),
-            created_at: Set(0),
-            updated_at: Set(0),
+        let added = editor
+            .upsert(
+                &db,
+                &novel_id,
+                GlossaryTermInput {
+                    id: None,
+                    source: "  セラ ".into(),
+                    target: " 赛拉 ".into(),
+                    note: Some(" 人名 ".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(added.id.starts_with("gt_"), "{}", added.id);
+        assert_eq!(added.source, "セラ");
+        assert_eq!(added.target, "赛拉");
+        assert_eq!(added.note.as_deref(), Some("人名"));
+        assert_eq!(added.origin, GLOSSARY_ORIGIN_USER);
+
+        // 原文或译文为空 → 400
+        for (source, target) in [("", "x"), ("x", ""), ("  ", "x")] {
+            let err = editor
+                .upsert(
+                    &db,
+                    &novel_id,
+                    GlossaryTermInput { id: None, source: source.into(), target: target.into(), note: None },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, common::error::AppError::BadRequest(ref m) if m == "glossary_term_requires_source_and_target"), "{err:?}");
         }
-        .insert(db)
-        .await
-        .expect("insert glossary row");
+
+        // 用户术语进入运行时条目，且按书隔离
+        let runtime = load_user_entries(&db, &novel_id).await.unwrap();
+        assert_eq!(runtime, vec![GlossaryEntry::new("セラ", "赛拉", "人名")]);
+        assert!(load_user_entries(&db, &other).await.unwrap().is_empty());
+
+        // 删除不存在的 id → 404；删除后列表与状态都清空
+        let err = editor.delete(&db, &novel_id, "nope").await.unwrap_err();
+        assert!(matches!(err, common::error::AppError::NotFound(ref m) if m == "glossary_term_not_found: nope"), "{err:?}");
+        editor.delete(&db, &novel_id, &added.id).await.unwrap();
+        assert!(editor.list(&db, &novel_id).await.unwrap().is_empty());
+        assert!(load_user_entries(&db, &novel_id).await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn load_user_entries_filters_by_origin_status_and_scope() {
-        let db = crate::test_support::setup_test_db().await;
-        insert_glossary_row(
-            &db,
-            "g_user_global",
-            "global",
-            None,
-            "approved",
-            "user",
-            999999,
-            Some("セラ"),
-        )
-        .await;
-        insert_glossary_row(
-            &db,
-            "g_manual_novel",
-            "novel",
-            Some("n1"),
-            "approved",
-            "manual",
-            9999,
-            Some("王都"),
-        )
-        .await;
-        insert_glossary_row(
-            &db,
-            "g_user_other_novel",
-            "novel",
-            Some("n2"),
-            "approved",
-            "user",
-            999999,
-            Some("別の街"),
-        )
-        .await;
-        insert_glossary_row(
-            &db,
-            "g_rejected",
-            "global",
-            None,
-            "rejected",
-            "user",
-            999999,
-            Some("驳回的"),
-        )
-        .await;
-        insert_glossary_row(
-            &db,
-            "g_superseded",
-            "global",
-            None,
-            "superseded",
-            "manual",
-            9999,
-            Some("取代的"),
-        )
-        .await;
-        insert_glossary_row(
-            &db,
-            "g_agent",
-            "novel",
-            Some("n1"),
-            "approved",
-            "bootstrap_agent",
-            5599,
-            Some("提取的"),
-        )
-        .await;
-        // 原文只有空白的行：即使其他条件都满足也不该出现
-        insert_glossary_row(
-            &db,
-            "g_blank",
-            "global",
-            None,
-            "approved",
-            "user",
-            999999,
-            Some("  "),
-        )
-        .await;
+    async fn upsert_replaces_same_source_entry_keeping_id() {
+        use crate::pipeline::{GlossaryEditor, GlossaryTermInput, GLOSSARY_ORIGIN_PIPELINE, GLOSSARY_ORIGIN_USER};
+        use crate::test_support::{insert_novel, setup_test_db, uid};
+        let db = setup_test_db().await;
+        let novel_id = uid("novel");
+        insert_novel(&db, &novel_id).await;
+        let editor = JsonlWindowGlossary;
+        let input = |id: Option<&str>, source: &str, target: &str| GlossaryTermInput {
+            id: id.map(str::to_owned),
+            source: source.into(),
+            target: target.into(),
+            note: None,
+        };
+        let first = editor.upsert(&db, &novel_id, input(None, "王都", "王城")).await.unwrap();
+        // 不带 id、原文相同（大小写不敏感）→ 替换而不是追加，id 不变
+        let second = editor.upsert(&db, &novel_id, input(None, "王都", "首都")).await.unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.target, "首都");
+        // 带 id → 改那条
+        let third = editor.upsert(&db, &novel_id, input(Some(&first.id), "王都", "都城")).await.unwrap();
+        assert_eq!(third.id, first.id);
+        // 原文不同 → 追加
+        let other = editor.upsert(&db, &novel_id, input(None, "セラ", "赛拉")).await.unwrap();
+        assert_ne!(other.id, first.id);
 
-        let loaded = load_user_entries(&db, "n1")
+        // 提取到的术语出现在列表里、来源为流水线、不可编辑（没有 id）；被用户覆盖的提取条目不重复列出
+        let state = GlossaryState {
+            v: STATE_VERSION,
+            source_fp: "fp".into(),
+            completed_rounds: 1,
+            entries: vec![GlossaryEntry::new("王都", "旧译", ""), GlossaryEntry::new("魔法", "魔力", "")],
+            seeds: BTreeMap::new(),
+        };
+        super::super::state::save_novel_state(&db, &novel_id, crate::pipelines::jsonl_window::state::STATE_KEY_GLOSSARY, &state)
             .await
-            .expect("load user entries");
+            .unwrap();
+        let terms = editor.list(&db, &novel_id).await.unwrap();
+        let rendered: Vec<(&str, &str, &str, &str)> = terms
+            .iter()
+            .map(|t| (t.id.as_str(), t.source.as_str(), t.target.as_str(), t.origin.as_str()))
+            .collect();
         assert_eq!(
-            loaded,
+            rendered,
             vec![
-                GlossaryEntry {
-                    src: "セラ".into(),
-                    dst: "译文".into(),
-                    info: "提示".into(),
-                    case_sensitive: false,
-                },
-                GlossaryEntry {
-                    src: "王都".into(),
-                    dst: "译文".into(),
-                    info: "提示".into(),
-                    case_sensitive: false,
-                },
-            ],
-            "只取 user / manual、未驳回或取代、全局或本小说的条目；优先级高的在前"
+                (first.id.as_str(), "王都", "都城", GLOSSARY_ORIGIN_USER),
+                (other.id.as_str(), "セラ", "赛拉", GLOSSARY_ORIGIN_USER),
+                ("", "魔法", "魔力", GLOSSARY_ORIGIN_PIPELINE),
+            ]
         );
-        assert!(
-            load_user_entries(&db, "n_unknown").await.unwrap().len() == 1,
-            "换个小说只剩全局的那条"
+
+        // 用户术语删除后，同原文的提取条目重新可见；merge_runtime 仍是用户优先
+        editor.delete(&db, &novel_id, &first.id).await.unwrap();
+        let terms = editor.list(&db, &novel_id).await.unwrap();
+        assert!(terms.iter().any(|t| t.source == "王都" && t.origin == GLOSSARY_ORIGIN_PIPELINE));
+        let merged = merge_runtime(
+            vec![GlossaryEntry::new("セラ", "赛拉", "")],
+            &[GlossaryEntry::new("セラ", "Sera", ""), GlossaryEntry::new("魔法", "魔力", "")],
         );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].dst, "赛拉");
     }
 }
