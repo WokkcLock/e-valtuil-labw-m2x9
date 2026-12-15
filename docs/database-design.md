@@ -10,7 +10,7 @@
    不同流水线的数据形态差异极大（例如 `bootstrap_qa` 按 1,000 字句群切 `chapter_sections`，仿 LinguaGacha 路线按自然段切 `items` + 6 维警告 + 自启发种子账本，两阶段润色有初稿/终稿）。强行合并只会导致 Schema 膨胀且改一条线牵连全库。
 2. **三层硬边界：公共业务壳层 + 极窄翻译 I/O 契约 + 流水线私有状态**
    - **A 层（应用业务表）**：账号、书架、系列、阅读进度、审计日志、用户 LLM provider 与流水线装载（2026-12 新增，见 4.12 / 4.13）。与翻译算法完全无关。
-   - **B 层（翻译公共契约表）**：只保留 **3 张核心表**（`novels` / `chapters` / `translation_jobs`）+ 可选用户手写术语（`glossary_entries`）。阅读器、任务列表、`bench` 评测只依赖这层。
+   - **B 层（翻译公共契约表）**：保留 **4 张核心表**：`novels` / `chapters` / `translation_jobs` + `chapter_translations`（按 `(chapter_id, pipeline_name)` 存每条流水线自己的整章译文，**阅读器与 `bench` 唯一必读的译文表**）。任务列表、阅读器、`bench` 评测只依赖这层；术语表不再有公共表（各流水线自己存 `pipeline_states`）。
    - **C 层（流水线私有状态层）**：新增 **1 张通用 KV/JSON 表 `pipeline_states`**，按 `pipeline_name` 物理隔离，承接所有新流水线的切片、中间稿、警告、审校账本与断点状态；现有 `chapter_sections` 收口为 `bootstrap_qa` 历史专用表。
 3. **认证极简化：无状态 JWT + 纯后台 CLI 建号**
    - 取消前端自助注册与邮箱验证码发信流程，直接删除 `email_verification_codes` 与 `sessions` 两张表及 SMTP 配置。
@@ -76,7 +76,8 @@ erDiagram
     novels ||--o{ reading_progress : tracked_by
     novels ||--o{ translation_jobs : processed_by
     novels ||--o{ pipeline_states : stores_private_state
-    chapters ||--o{ chapter_sections : "legacy_bootstrap_qa_only"
+    chapters ||--o{ chapter_translations : translated_per_pipeline
+    chapters ||--o{ chapter_sections : "bootstrap_qa_private"
 
     users {
         TEXT id PK
@@ -119,13 +120,22 @@ erDiagram
         TEXT novel_id FK
         INTEGER idx
         TEXT title
-        TEXT translated_title
+        TEXT chapter_kind
         TEXT source_text
         TEXT normalized_text
+        TEXT source_doc_json
         INTEGER source_text_scalar_count
         TEXT summary
+    }
+
+    chapter_translations {
+        TEXT chapter_id PK
+        TEXT pipeline_name PK
         TEXT translation_text
+        TEXT translation_doc_json
         TEXT translation_status
+        TEXT translated_title
+        INTEGER updated_at
     }
 
     translation_jobs {
@@ -135,13 +145,14 @@ erDiagram
         TEXT pipeline_name
         TEXT job_kind
         TEXT status
+        TEXT mode
+        TEXT stage
         INTEGER progress_total
         INTEGER progress_done
         TEXT progress_unit
         TEXT checkpoint_json
         INTEGER created_at
         INTEGER updated_at
-        TEXT mode
     }
 
     user_llm_providers {
@@ -182,20 +193,6 @@ erDiagram
         TEXT state_key
         TEXT payload_json
         INTEGER updated_at
-    }
-
-    glossary_entries {
-        TEXT id PK
-        TEXT scope_type
-        TEXT scope_id
-        TEXT source_term
-        TEXT target_term
-        TEXT term_type
-        TEXT prompt_hint
-        TEXT description
-        TEXT status
-        TEXT origin
-        INTEGER priority
     }
 
     reading_progress {
@@ -314,24 +311,23 @@ CREATE TABLE novels (
 CREATE INDEX idx_novels_user_created ON novels(user_id, created_at DESC);
 ```
 
-#### 4.7 `chapters`（章节原文与最终译文 — 公共输入 & 公共输出）
+#### 4.7 `chapters`（章节原文 — 公共输入）
 ```sql
 CREATE TABLE chapters (
     id                       TEXT    PRIMARY KEY,
     novel_id                 TEXT    NOT NULL,
     idx                      INTEGER NOT NULL, -- 0-based 章节序
     title                    TEXT,             -- 原文章节标题
-    translated_title         TEXT,             -- [可选扩展] 译文章节标题（NULL 时前端回退显示 title）
+    chapter_kind             TEXT    NOT NULL DEFAULT 'story', -- story | illustration | meta（只有 story 参与翻译与阅读进度）
     source_text              TEXT    NOT NULL, -- 公共原文输入
-    normalized_text          TEXT    NOT NULL, -- 归一化原文
+    normalized_text          TEXT    NOT NULL DEFAULT '', -- 归一化原文
+    source_doc_json          TEXT    NOT NULL DEFAULT '', -- 原文 JSON IR（`common::doc_ir`）
     source_text_scalar_count INTEGER NOT NULL,
-    summary                  TEXT,             -- [可选] 章节摘要
-    translation_text         TEXT    NOT NULL DEFAULT '',             -- 公共最终译文输出（阅读器与 bench 唯一必读）
-    translation_status       TEXT    NOT NULL DEFAULT 'no_translate'  -- no_translate | translating | translated | qa_failed
+    summary                  TEXT              -- [可选] 章节摘要
 );
 CREATE INDEX idx_chapters_novel_idx ON chapters(novel_id, idx);
 ```
-- **核心契约**：阅读器（`GET /api/v1/novels/{id}/toc`、`GET /api/v1/translation/chapter/{chapter_id}`）与 `bench` 评测对齐器只强依赖 `chapters.translation_text` 与 `chapters.translation_status`。任何新流水线只要把整章最终译文写回这里，即可无缝接入前端阅读与评测体系。
+- **只放原文**：`20261216000003` 删掉了 `translated_title` / `translation_text` / `translation_doc_json` / `translation_status` 四列，译文迁到 `chapter_translations`（见 4.14）。
 
 #### 4.8 `translation_jobs`（统一翻译任务与通用进度 — 核心解耦表）
 ```sql
@@ -341,42 +337,23 @@ CREATE TABLE translation_jobs (
     novel_id        TEXT    NOT NULL,
     pipeline_name   TEXT    NOT NULL DEFAULT 'bootstrap_qa', -- 绑定创建该任务的流水线名，防重启错配
     job_kind        TEXT    NOT NULL DEFAULT 'premium',      -- 兼容存量接口查询
-    mode            TEXT    NOT NULL DEFAULT 'translate',    -- translate | analyze | retranslate（20261215000001 新增）
-    status          TEXT    NOT NULL DEFAULT 'queued',       -- queued | bootstrap | translating | done | cancelled | failed
+    mode            TEXT    NOT NULL DEFAULT 'translate',    -- translate | retranslate | <流水线动作键>（20261215000001 新增）
+    status          TEXT    NOT NULL DEFAULT 'queued',       -- queued | running | done | cancelled | failed（通用，不含阶段信息）
     progress_total  INTEGER NOT NULL DEFAULT 0,              -- 通用总单元数（由流水线自行上报）
     progress_done   INTEGER NOT NULL DEFAULT 0,              -- 通用已完成单元数
-    progress_unit   TEXT    NOT NULL DEFAULT 'section',      -- 'section' | 'paragraph' | 'chapter'
+    progress_unit   TEXT    NOT NULL DEFAULT 'block',        -- 由流水线自定
     checkpoint_json TEXT    NOT NULL DEFAULT '',             -- 轻量级任务断点（大量状态放 pipeline_states）
     created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at      INTEGER NOT NULL DEFAULT (unixepoch())
+    updated_at      INTEGER NOT NULL DEFAULT (unixepoch()),
+    stage           TEXT    NOT NULL DEFAULT ''              -- 20261216000003 新增：流水线自报的自由文本阶段
 );
 CREATE INDEX idx_jobs_user_status ON translation_jobs(user_id, status, created_at DESC);
 ```
+- **`mode`**：`translate` 只译待翻译章节；`retranslate` 先清本流水线自己的译文与进度再整本重译；其他值是流水线在 `TranslationPipeline::actions()` 里声明的动作键（今天只有 `bootstrap`（bootstrap_qa：只跑预分析）和 `glossary`（jsonl_window：只提取术语）），接口层校验 key，未声明 → 400 `unknown_mode`。
+- **`stage`**：`status` 只是通用状态机，流水线通过 `translate::contract::report_job_stage` 自报当前阶段（常量 `premium_job_stage`：`bootstrap` / `glossary` / `translating`），前端据此显示「预分析中 / 提取术语中 / 翻译中」。worker 领取任务时把 `stage` 清空。迁移把旧库里塞在 `status` 的 `bootstrap` / `translating` 归一化为 `status='running'` + `stage`，旧 `mode='analyze'` 按流水线名改写为动作键。
 - **解决的问题**：此前 `GET /api/v1/tasks/{id}` 硬编码执行 `SELECT COUNT(*) FROM chapter_sections` 来算进度，导致不走 `chapter_sections` 的新流水线永远显示进度异常。改为读取 `progress_total / progress_done`（老任务 `progress_total == 0` 时回退数 `chapter_sections`）后，`api` 层与具体流水线彻底解耦。
 
-#### 4.9 `glossary_entries`（公共用户术语约束 — 沿用现状，厘清边界）
-```sql
-CREATE TABLE glossary_entries (
-    id          TEXT    PRIMARY KEY,
-    scope_type  TEXT    NOT NULL, -- 'global' | 'series' | 'novel' | 'chapter'
-    scope_id    TEXT,             -- global 时为 NULL
-    source_term TEXT,
-    target_term TEXT,
-    term_type   TEXT    NOT NULL, -- 'person' | 'place' | 'term' | 'style' | 'alias'
-    prompt_hint TEXT,
-    description TEXT,
-    status      TEXT    NOT NULL, -- 'approved' | 'frozen' | 'rejected' | 'superseded'
-    origin      TEXT    NOT NULL, -- 'user' | 'manual' | 'bootstrap_agent' | 'review_agent'
-    priority    INTEGER NOT NULL DEFAULT 0,
-    note        TEXT,
-    created_at  INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at  INTEGER NOT NULL DEFAULT (unixepoch())
-);
-CREATE INDEX idx_glossary_scope ON glossary_entries(scope_type, scope_id, status, priority DESC);
-```
-- **边界约定**：
-  - `origin IN ('user', 'manual')`：属于**用户手工指定的公共约束**，所有流水线均应尊重读取。
-  - `origin = 'bootstrap_agent'`：属于 `bootstrap_qa` 私有产出；新流水线可忽略它，把自己的动态术语存在 `pipeline_states` 中，避免不同流水线的自动术语互相污染。
+- **术语表没有公共表**：`glossary_entries` 已由 `20261216000003` 删除。术语是各流水线的私有机能（`TranslationPipeline::glossary()` → `GlossaryEditor`），落在 `pipeline_states`：`bootstrap_qa` 的术语在预分析产物 `bootstrap` 里、只读；`jsonl_window` 把提取结果存 `glossary`、用户手写术语存 `glossary_user`（同一原文以用户术语优先）、可增删。读写走 `/api/v1/novels/{novel_id}/pipelines/{pipeline_name}/glossary`，不声明术语表的流水线 → 404 `glossary_not_supported`。
 
 ---
 
@@ -400,19 +377,24 @@ CREATE INDEX idx_pipeline_states_novel
     ON pipeline_states(novel_id, pipeline_name, scope_type);
 ```
 
+**现行两条流水线的落点**：`bootstrap_qa` 的预分析产物（`BootstrapProduct`，`novel` 域、key `bootstrap`）与 `jsonl_window` 的提取术语（key `glossary`）/ 用户术语（key `glossary_user`）都在这里。全书域（`novel`）的行是**资产**：重译、切换流水线都不删；章节域（`chapter`）的行是**进度**：重译或被其他流水线抢占时整书清掉。
+
 **不同流水线的私有状态映射示例**：
 
 | 流水线 | `scope_type` | `scope_id` | `state_key` | `payload_json` 内容 |
 | --- | --- | --- | --- | --- |
+| `bootstrap_qa` | `novel` | `n_xxx` | `bootstrap` | 全书预分析产物 `BootstrapProduct`（文风 / 角色 / 术语），只读术语表的数据源 |
+| --- | --- | --- | --- | --- |
 | `jsonl_window`（仿 LinguaGacha） | `chapter` | `ch_xxx` | `items` | 本章自然段列表 `[{idx, src, dst, status, retry_count}]`（支持部分落库与断点续跑） |
 | `jsonl_window` | `chapter` | `ch_xxx` | `warnings` | 6 维程序警告结果 `[{item_idx, code, detail}]` |
 | `jsonl_window` | `novel` | `n_xxx` | `glossary` | 本流水线提取的术语与适用条件 |
+| `jsonl_window` | `novel` | `n_xxx` | `glossary_user` | 用户在术语表弹窗里增删的术语（id 形如 `gt_<uuidv7>`）；同一原文用户术语覆盖提取术语 |
 | `jsonl_window` | `novel` | `n_xxx` | `review_seeds` | 自启发审校种子账本 `{completed_rounds, seeds}` |
 | `two_pass_polish`（初翻+润色） | `chapter` | `ch_xxx` | `draft` | 第 1 阶段直译初稿 + 术语命中记录 |
 | `two_pass_polish` | `chapter` | `ch_xxx` | `polished` | 第 2 阶段文学润色终稿 |
 
 #### 4.11 `chapter_sections`（存量表 — 收口为 `bootstrap_qa` 私有过程表）
-- 保持现有结构不变以兼容老库和 `bootstrap_qa` 流水线。
+- 保持现有结构不变以兼容老库和 `bootstrap_qa` 流水线（块级中间态；重译 / 切流水线时由 `clear_translation_state` 整书删除后按需重建）。
 - **解耦建议**：
   - 新流水线一律不读写 `chapter_sections`；
   - 后续若主推新流水线，可把上传 EPUB 时预切 `chapter_sections` 的逻辑移入 `BootstrapQaPipeline::run` 内按需惰性初始化，使上传入库只写 `novels` + `chapters`。
@@ -464,24 +446,55 @@ CREATE TABLE user_pipeline_bindings (
 - **就绪判定**：`GET /api/v1/pipelines` 对每条流水线给出 `configured`（所有槽位都已绑定、provider 仍存在且配置合法）；未就绪的流水线 `POST /tasks` 直接 400，前端用这个标志禁用按钮并提示「去设置」。
 - **组装时机**：`task_man::start` 的校验与 worker 的执行都走 `ProviderResolver::resolve(db, user_id, pipeline)` → `LlmSlots`（槽位 → `Arc<LlmClient>`），两边看到同一份配置；bench / 测试用 `ProviderResolver::fixed(client)`，所有槽位同一客户端、不查库。
 
+#### 4.14 `chapter_translations`（按流水线存储的整章译文 — 阅读器与 bench 唯一必读，migration `20261216000003`）
+```sql
+CREATE TABLE IF NOT EXISTS chapter_translations (
+    chapter_id          TEXT    NOT NULL,
+    pipeline_name       TEXT    NOT NULL,
+    translation_text    TEXT    NOT NULL DEFAULT '',
+    translation_doc_json TEXT    NOT NULL DEFAULT '',
+    translation_status  TEXT    NOT NULL DEFAULT 'no_translate',
+    translated_title    TEXT,
+    updated_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (chapter_id, pipeline_name)
+);
+```
+- **一行 = 某条流水线对某一章的整章最终译文**，主键 `(chapter_id, pipeline_name)`。写入口是 `translate::contract::persist_chapter_translation`（按 (chapter, pipeline) upsert）与 `set_chapter_translation_status`；同一本书可以同时保留多条流水线各自完整译完的结果。
+- **阅读按流水线**：`GET /novels/{id}/toc`、`GET /translation/chapter/{id}` 接受可选 `?pipeline=`，不传时用 `primary_pipeline`（已译 story 章最多的流水线，平手取最近更新）。小说详情返回 `translations[]`（每条流水线的 `pipeline_name / chapter_total / chapter_translated / chapter_pending`），前端据此渲染阅读器里的流水线切换下拉。
+- **清理规则**（`translate/worker.rs`）：
+  - `retranslate`：`clear_for_retranslation` 只清本流水线自己的译文行 + 章节域进度（各流水线的 `clear_translation_state`），资产保留，整本重跑。
+  - `translate`：开跑前 `clear_incomplete_other_pipelines(db, novel, keep)` 清掉同一本书上**其他没译完**的流水线（已结算 story 章数 < 总数）的译文行 + 章节域进度；资产保留；已译完的其他流水线不动。本流水线续跑自己的进度。
+  - 删书：连同 `chapter_translations` 一起级联删除。
+- **无回填**：迁移不把 `chapters` 四列的旧译文搬过来，旧译文直接丢弃（用户决定不要旧数据）。
+
 ---
 
 ## 5. 各角色读写契约矩阵
 
 | 模块 / 角色 | 读哪些表 | 写哪些表 |
 | --- | --- | --- |
-| **前端阅读器 / 目录 (`api/reader`)** | `novels`, `chapters`, `reading_progress` | `reading_progress` |
+| **前端阅读器 / 目录 (`api/reader`)** | `novels`, `chapters`, `chapter_translations`（按 `?pipeline=`，缺省 `primary_pipeline`）, `reading_progress` | `reading_progress` |
 | **任务管理 (`api/task_man`)** | `novels`, `translation_jobs` | `translation_jobs` |
-| **小说管理 / 删除 (`api/novel`)** | `novels`, `folders`, `series` | `novels`, `chapters`, 删书级联清理 `translation_jobs` / `pipeline_states` / `chapter_sections` / `glossary_entries` / `reading_progress` |
-| **旧流水线 (`bootstrap_qa`)** | `novels`, `chapters`, `chapter_sections`, `glossary_entries`, `translation_jobs` | `chapters`, `chapter_sections`, `glossary_entries`, `translation_jobs` |
-| **任意新流水线（如 `jsonl_window`）** | `novels`, `chapters`, `glossary_entries(user)`, `pipeline_states` | `chapters`（最终译文）, `translation_jobs`（通用进度）, `pipeline_states`（私有中间态） |
+| **小说管理 / 删除 (`api/novel`)** | `novels`, `folders`, `series`, `chapter_translations`（详情里的 `translations[]`） | `novels`, `chapters`, 删书级联清理 `translation_jobs` / `pipeline_states` / `chapter_sections` / `chapter_translations` / `reading_progress` |
+| **流水线 / 术语表 (`api/pipeline`)** | `pipeline_states`（经 `GlossaryEditor`） | `pipeline_states`（可编辑术语表的 PUT / DELETE） |
+| **`bootstrap_qa`** | `novels`, `chapters`, `chapter_sections`, `pipeline_states`(bootstrap), `translation_jobs` | `chapter_sections`, `chapter_translations`, `pipeline_states`(bootstrap), `translation_jobs`（进度 + stage） |
+| **`jsonl_window`** | `novels`, `chapters`, `pipeline_states`(`items` / `glossary` / `glossary_user`), `translation_jobs` | `chapter_translations`, `pipeline_states`(`items` / `glossary` / `glossary_user`), `translation_jobs`（进度 + stage） |
 | **设置页 LLM 配置 (`api/llm`)** | `user_llm_providers`, `user_pipeline_bindings` | `user_llm_providers`, `user_pipeline_bindings` |
 | **`ProviderResolver`（任务开始校验 / worker 执行共用）** | `user_llm_providers`, `user_pipeline_bindings` | —（只读；内存缓存 `LlmClient`） |
-| **评测引擎 (`crates/bench`)** | `novels`, `chapters`, 可选 `chapter_sections` / `glossary_entries` | 独立 `runs/<tag>/bench.db`（不污染生产库） |
+| **评测引擎 (`crates/bench`)** | `novels`, `chapters`, `chapter_translations`（经 `contract::load_chapter_translation` 按流水线读） | `chapter_translations`（reset 时删本次运行流水线的行），独立 `runs/<tag>/bench.db`（不污染生产库） |
 
 ---
 
-## 6. 建议的分步迁移路径（零风险落地）
+## 6. 迁移路径
+
+### 已完成（`server/migrations/`，共 14 个文件）
+
+- `20261213000001`：`translation_jobs` 加 `pipeline_name` + 通用进度列；新建 `pipeline_states`。
+- `20261215000001`：`translation_jobs.mode`。
+- `20261216000001` / `20261216000002`：用户 LLM provider 表；去掉 provider 的两个分段长度列。
+- `20261216000003_per_pipeline_translations.sql`：新建 `chapter_translations`；`translation_jobs` 加 `stage`，旧库里塞在 `status` 的 `bootstrap` / `translating` 归一化为 `status='running'` + `stage`，旧 `mode='analyze'` 按流水线名改写为动作键（`jsonl_window` → `glossary`，其余 → `bootstrap`）；删 `chapters` 的 `translated_title` / `translation_text` / `translation_doc_json` / `translation_status`；`DROP TABLE glossary_entries`。**不回填**：旧译文随四列一起丢弃（用户决定不要旧数据）。
+
+### 以下为早期规划（保留作背景，未全部实施）
 
 ### Step 1：解耦多流水线（1 个小 Migration，不破坏任何现有功能）
 1. `translation_jobs` 新增 `pipeline_name`、`progress_total`、`progress_done`、`progress_unit` 4 列；
