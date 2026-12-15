@@ -46,6 +46,8 @@
       <button v-if="!active && canRetranslate" class="btn-link" :disabled="blocked" @click="confirming = true">重译</button>
       <button v-if="pipeline && pipelines.hasGlossary(pipeline)" class="btn-link" @click="emit('glossary', novel.id, pipeline)">术语表</button>
       <router-link v-if="notConfigured" class="btn-link warn" to="/settings" title="这条流水线还没装载 LLM provider">未装载 LLM，去设置</router-link>
+      <!-- 拿不到流水线列表就不知道该发给谁：说明一下为什么按钮点不了 -->
+      <span v-else-if="!pipeline" class="btn-link warn">流水线列表加载失败，刷新重试</span>
       <button class="btn-link danger" @click="emit('remove', novel.id)">删除</button>
     </div>
 

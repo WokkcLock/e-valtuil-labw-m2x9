@@ -41,7 +41,8 @@ const novelId = route.params.novelId as string
 let scrollTimer: ReturnType<typeof setTimeout> | null = null
 const detail = ref<NovelDetail | null>(null)
 // 有译文的流水线
-const translations = computed(() => (detail.value?.translations ?? []).map(t => t.pipeline_name))
+// 有译文的流水线
+const translations = computed(() => (detail.value?.translations ?? []).filter(t => t.chapter_translated > 0).map(t => t.pipeline_name))
 
 async function onSelectChapter(idx: number) {
   await reader.loadChapter(idx)

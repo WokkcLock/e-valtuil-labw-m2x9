@@ -115,6 +115,7 @@ describe('BookCard：流水线声明的动作', () => {
     expect(button('预分析')!.attributes('disabled')).toBeDefined()
     expect(button('开始翻译')!.attributes('disabled')).toBeDefined()
     expect(wrapper.find('a.warn').text()).toBe('未装载 LLM，去设置')
+    expect(wrapper.text()).not.toContain('流水线列表加载失败')
 
     // 提交请求一直没返回：按钮保持禁用，挡住连点
     const { mock: busyMock, button: busyButton } = await mountCard(novel())
@@ -192,6 +193,7 @@ describe('BookCard：流水线声明的动作', () => {
     expect(button('术语表')).toBeUndefined()
     // 不知道该发给哪条流水线：不能发起任务
     expect(button('开始翻译')!.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.minor .warn').text()).toBe('流水线列表加载失败，刷新重试')
   })
 
   it('「删除」把书 id 交给页面', async () => {
