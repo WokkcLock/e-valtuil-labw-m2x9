@@ -282,7 +282,9 @@ pub async fn clear_incomplete_other_pipelines(
             novel_id,
             pipeline = %name,
             chapters = cleared,
-            "pipeline incomplete on novel: intermediate results cleared"
+            "pipeline '{}' incomplete on novel {}: intermediate results cleared",
+            name,
+            novel_id
         );
     }
     Ok(())
@@ -1306,8 +1308,68 @@ mod run_job_tests {
         assert!(window_glossary_exists(&fixture2.db, &fixture2.novel_id).await);
     }
 
+
+    /// A 开始翻译但一章都没结算（行全是 translating）：用 B 开始时 A 的译文行 + 章节 section 都要被清。
+    #[tokio::test]
+    async fn translate_clears_a_pipeline_that_settled_nothing_and_its_sections() {
+        let fixture = Fixture::new(true, Outcome::Ok).await;
+        let chapters = [
+            fixture.story_chapter(0, "一").await,
+            fixture.story_chapter(1, "二").await,
+        ];
+        for chapter in &chapters {
+            insert_translation(&fixture.db, chapter, "bootstrap_qa", "", common::constants::chapter_status::TRANSLATING).await;
+            insert_bare_section(&fixture.db, chapter, &fixture.novel_id, 0).await;
+        }
+        insert_translation(&fixture.db, &chapters[0], "jsonl_window", "b", common::constants::chapter_status::TRANSLATED).await;
+        assert_eq!(
+            crate::contract::translated_pipelines(&fixture.db, &fixture.novel_id).await.unwrap(),
+            vec![("bootstrap_qa".to_owned(), 0), ("jsonl_window".to_owned(), 1)]
+        );
+
+        clear_incomplete_other_pipelines(&fixture.db, &fixture.novel_id, "jsonl_window")
+            .await
+            .expect("clear");
+
+        assert_eq!(translation_rows(&fixture.db, &fixture.novel_id, "bootstrap_qa").await, 0, "零结算的其他流水线被清");
+        assert_eq!(translation_rows(&fixture.db, &fixture.novel_id, "jsonl_window").await, 1, "发起方不动");
+        let sections = section_rows(&fixture.db, &fixture.novel_id).await;
+        assert_eq!(sections, 0, "清场包含章节级中间态（section）");
+    }
+
+    async fn insert_bare_section(db: &DatabaseConnection, chapter_id: &str, novel_id: &str, idx: i64) {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+        common::entities::chapter_sections::ActiveModel {
+            id: Set(uuid::Uuid::now_v7().to_string()),
+            chapter_id: Set(chapter_id.to_owned()),
+            novel_id: Set(novel_id.to_owned()),
+            section_idx: Set(idx),
+            source_text_scalar_start: Set(0),
+            source_text_scalar_end: Set(0),
+            source_text: Set(String::new()),
+            source_text_scalar_count: Set(0),
+            status: Set("active".into()),
+            translation_text: Set(String::new()),
+            translation_status: Set(String::new()),
+            created_at: Set(0),
+        }
+        .insert(db)
+        .await
+        .expect("insert section");
+    }
+
+    async fn section_rows(db: &DatabaseConnection, novel_id: &str) -> u64 {
+        use sea_orm::PaginatorTrait;
+        common::entities::chapter_sections::Entity::find()
+            .filter(common::entities::chapter_sections::Column::NovelId.eq(novel_id))
+            .count(db)
+            .await
+            .expect("count sections")
+    }
+
     #[test]
     fn job_mode_parse_and_satisfaction() {
+
         assert_eq!(JobMode::parse("bootstrap"), Some(JobMode::Action("bootstrap".into())));
         assert!(JobMode::Translate.is_satisfied_by(JobMode::Retranslate), "书已重译过也算翻译过了");
         assert!(!JobMode::Action("x".into()).is_satisfied_by(JobMode::Translate), "动作任务不能被一次翻译顶替");

@@ -669,9 +669,10 @@ pub async fn translated_pipelines(
 ) -> AppResult<Vec<(String, i64)>> {
     let rows = query_rows(
         db,
-        "SELECT ct.pipeline_name AS pipeline_name, COUNT(*) AS n \
+        "SELECT ct.pipeline_name AS pipeline_name, \
+                SUM(CASE WHEN ct.translation_status IN ('translated', 'qa_failed') THEN 1 ELSE 0 END) AS n \
          FROM chapter_translations ct JOIN chapters c ON c.id = ct.chapter_id \
-         WHERE c.novel_id = ? AND c.chapter_kind = ? AND ct.translation_status IN ('translated', 'qa_failed') \
+         WHERE c.novel_id = ? AND c.chapter_kind = ? \
          GROUP BY ct.pipeline_name ORDER BY ct.pipeline_name",
         vec![novel_id.into(), chapter_kind::STORY.into()],
     )
@@ -2304,8 +2305,8 @@ mod tests {
         assert_eq!(count_unsettled_story_chapters(&db, &novel_id, "jsonl_window").await.unwrap(), 3);
         assert_eq!(
             translated_pipelines(&db, &novel_id).await.unwrap(),
-            // jsonl_window 那行是 translating，不算已译
-            vec![("bootstrap_qa".to_owned(), 2)]
+            // jsonl_window 那行是 translating：流水线仍在列表里，已结算数为 0
+            vec![("bootstrap_qa".to_owned(), 2), ("jsonl_window".to_owned(), 0)]
         );
         assert_eq!(primary_pipeline(&db, &novel_id).await.unwrap(), "bootstrap_qa");
         assert_eq!(primary_pipeline(&db, &uid("novel")).await.unwrap(), crate::pipeline::DEFAULT_PIPELINE_NAME);
