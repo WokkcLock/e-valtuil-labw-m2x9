@@ -462,7 +462,7 @@ CREATE TABLE IF NOT EXISTS chapter_translations (
 );
 ```
 - **一行 = 某条流水线对某一章的整章最终译文**，主键 `(chapter_id, pipeline_name)`。写入口是 `translate::contract::persist_chapter_translation`（按 (chapter, pipeline) upsert）与 `set_chapter_translation_status`；同一本书可以同时保留多条流水线各自完整译完的结果。
-- **`translation_status`**：取值来自 `constants::chapter_status`；「已结算」= `translated` / `qa_failed`（`contract.rs` 的 `load_pending_story_chapters` / `count_unsettled_story_chapters` / `primary_pipeline` 都按这个口径算）。
+- **`translation_status`**：取值来自 `constants::chapter_status`；「已结算」= `translated` / `qa_failed`（`contract.rs` 的 `count_unsettled_story_chapters` / `primary_pipeline` 按这个口径算；`load_pending_story_chapters` 只排除 `translated`，`qa_failed` 仍算待翻译）。
 - **阅读按流水线**：`GET /novels/{id}/toc`、`GET /translation/chapter/{id}` 接受可选 `?pipeline=`，不传时用 `primary_pipeline`（已结算（translated / qa_failed）的 story 章最多的流水线，平手取最近更新）。小说详情返回 `translations[]`（每条流水线的 `pipeline_name / chapter_total / chapter_translated / chapter_pending`），前端据此渲染阅读器里的流水线切换下拉。
 - **清理规则**（`translate/worker.rs`）：
   - `retranslate`：`clear_for_retranslation` 只清本流水线自己的译文行 + 章节域进度（各流水线的 `clear_translation_state`），资产保留，整本重跑。
