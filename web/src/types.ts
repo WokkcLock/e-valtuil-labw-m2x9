@@ -9,7 +9,19 @@ interface NovelBase {
 }
 export interface NovelItem extends NovelBase {
   // 正文（story）章节的翻译概况；插画章不计入，跳过的章节不算待翻译
-  chapter_total: number; chapter_translated: number; chapter_pending: number
+  // 正文（story）章节总数
+  chapter_total: number
+  // 各流水线下的翻译概况：只有至少有一条译文的流水线才会出现（其中 chapter_translated 可能为 0）
+  translations: PipelineChapterSummary[]
+}
+export interface PipelineChapterSummary {
+  pipeline_name: string
+  // 正文（story）章节总数；插画章不计入
+  chapter_total: number
+  // 已有译文的正文章节数
+  chapter_translated: number
+  // 仍待翻译的正文章节数
+  chapter_pending: number
 }
 export interface NovelDetail extends NovelBase {
   source_filename: string; updated_at: number
@@ -21,12 +33,20 @@ export interface FolderItem { id: string; name: string; created_at: number }
 export interface PipelineSlot { key: string; label: string; description: string }
 export interface PipelineInfo {
   name: string; description: string
-  // 是否包含可以单独运行的预分析阶段（能「训练」）
-  supports_analysis: boolean
-  // 旧后端没有 slots / configured：按「不限制」处理
-  slots?: PipelineSlot[]
+  // 可以单独运行动作（预分析、提取术语……）；mode 就传动作的 key
+  actions: PipelineAction[]
+  capabilities: PipelineCapabilities
+  // 旧后端没有 slots / configured：按「不限制」处理；新后端没有槽位时为 null
+  slots?: PipelineSlot[] | null
   // 所有槽位都装载了 provider 才为 true；没装好不能开始任务
   configured?: boolean
+}
+export interface PipelineAction { key: string; label: string; description: string }
+export interface PipelineCapabilities {
+  // 这条流水线用不用术语表
+  glossary: boolean
+  // 术语表能不能让用户改（bootstrap_qa 只读）
+  glossary_editable: boolean
 }
 export interface PipelineList { active: string; items: PipelineInfo[] }
 
@@ -59,11 +79,16 @@ export interface LlmProvider extends Omit<LlmProviderBody, 'api_key'> {
 export interface LlmTestResult { ok: boolean; model: string; latency_ms: number | null; error: string | null }
 export interface LlmBinding { pipeline_name: string; slot: string; provider_id: string | null; model: string | null }
 export interface LlmBindingInput { slot: string; provider_id: string; model: string | null }
-// origin：pipeline（该流水线预分析得到）/ user / manual
-export interface GlossaryTerm { source: string; target: string; note: string; origin: string; term_type: string | null }
+// origin：pipeline（该流水线产出）/ user（用户自己加的）；流水线产出的术语 id 为空串
+export interface GlossaryTerm { id: string; source: string; target: string; note: string | null; origin: 'user' | 'pipeline' }
+// PUT 时回传 id 表示改那一条用户术语；不传是新增
+export interface GlossaryTermInput { id?: string; source: string; target: string; note?: string }
 export interface Glossary {
   novel_id: string; pipeline: string
-  terms: GlossaryTerm[]; user_terms: GlossaryTerm[]
+  // 用户术语在前、流水线产出的在后
+  terms: GlossaryTerm[]
+  // false 时 PUT / DELETE 都会被服务端拒绝
+  editable: boolean
 }
 
 // ===== reader =====
@@ -71,25 +96,31 @@ export interface TocItem {
   id: string; chapter_idx: number; title: string | null
   source_text_scalar_count: number; translation_status: string
 }
+export interface TocResponse {
+  // 这些状态来自哪条流水线（不传 pipeline 参数时是服务端选的那条）
+  pipeline: string; items: TocItem[]; total: number
+}
 export interface ChapterTranslation {
   id: string; chapter_idx: number; title: string | null
   translation_text: string; total_chapters: number
   translation_status: string
-  // 产出这份译文的流水线；老数据没有译文 IR 时为 null
-  pipeline_name: string | null
+  // 产出这份译文的流水线
+  pipeline_name: string
 }
 export interface Progress {
   novel_id: string; section_idx: number; scroll_y: number; updated_at: number | null
 }
 
 // ===== tasks =====
-export type TaskStatus = 'queued' | 'running' | 'bootstrap' | 'translating' | 'done' | 'failed' | 'cancelled'
-// translate：只译待翻译章节；analyze：只跑预分析（训练）；retranslate：清空译文后整本重译
-export type TaskMode = 'translate' | 'analyze' | 'retranslate'
+export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+// 任务当前所处的阶段（只是 running 时的细分说明）：bootstrap 预分析 / glossary 提取术语 / translating 翻译；没有阶段为空串
+export type TaskStage = 'bootstrap' | 'glossary' | 'translating' | ''
+// translate：只译待翻译章节；retranslate：清空译文后整本重译；其余是流水线声明的动作 key（见 PipelineAction）
+export type TaskMode = 'translate' | 'retranslate' | string
 // unit：block（块与脚注）/ round（术语提取轮次）/ section（旧任务）
 export interface TaskProgress { unit: string; done: number; total: number }
 export interface TaskDetail {
-  job_id: string; status: TaskStatus; novel_id: string; pipeline_name: string; mode: TaskMode
+  job_id: string; status: TaskStatus; novel_id: string; pipeline_name: string; mode: TaskMode; stage: string
   created_at: number; updated_at: number
   progress: TaskProgress
 }

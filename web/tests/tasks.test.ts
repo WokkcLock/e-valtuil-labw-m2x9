@@ -31,7 +31,7 @@ describe('tasks store：发起任务与轮询', () => {
     mock.onGet('/tasks/j1').reply(() => {
       calls++
       return envelope(calls >= 2 ? detail({ status: 'done', progress: { unit: 'block', done: 10, total: 10 } })
-        : detail({ status: 'translating' }))
+        : detail({ status: 'running' }))
     })
 
     await tasks.start('n1', { pipeline: 'jsonl_window', mode: 'translate' })
@@ -40,7 +40,7 @@ describe('tasks store：发起任务与轮询', () => {
     expect(tasks.pipelineOf('n1')).toBe('jsonl_window', '翻译任务用的流水线就是现有译文的来源')
 
     await vi.advanceTimersByTimeAsync(3001) // 第1次轮询 → translating，带回了进度
-    expect(tasks.statusOf('n1')).toBe('translating')
+    expect(tasks.statusOf('n1')).toBe('running')
 
     await vi.advanceTimersByTimeAsync(3001) // 第2次轮询 → done
     expect(tasks.statusOf('n1')).toBe('done')
@@ -50,14 +50,23 @@ describe('tasks store：发起任务与轮询', () => {
     expect(mock.history.get.length).toBe(before) // 结束后不再轮询
   })
 
-  it('训练任务不会被记成译文的来源；没有流水线列表时请求里不带 pipeline_name', async () => {
+  it('流水线动作（如预分析）不会被记成译文的来源；没有流水线列表时请求里不带 pipeline_name', async () => {
     const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
-    mock.onPost('/tasks').reply(() => envelope(started({ mode: 'analyze' })))
+    mock.onPost('/tasks').reply(() => envelope(started({ mode: 'bootstrap' })))
 
-    await tasks.start('n1', { mode: 'analyze' })
-    expect(JSON.parse(mock.history.post[0].data)).toEqual({ novel_id: 'n1', mode: 'analyze' })
-    expect(tasks.jobOf('n1')?.mode).toBe('analyze')
+    await tasks.start('n1', { mode: 'bootstrap' })
+    expect(JSON.parse(mock.history.post[0].data)).toEqual({ novel_id: 'n1', mode: 'bootstrap' })
+    expect(tasks.jobOf('n1')?.mode).toBe('bootstrap')
     expect(tasks.pipelineOf('n1')).toBeUndefined()
+  })
+
+  it('isActive：只有 queued / running 算活跃，阶段名不算状态', async () => {
+    const { isActive } = await import('../src/stores/tasks')
+    expect(isActive('queued')).toBe(true)
+    expect(isActive('running')).toBe(true)
+    expect(isActive('done')).toBe(false)
+    expect(isActive('bootstrap')).toBe(false)
+    expect(isActive(undefined)).toBe(false)
   })
 
   it('同一本书的重复点击只发出一次请求', async () => {
@@ -118,10 +127,10 @@ describe('tasks store：恢复已有任务', () => {
     mock.onGet('/tasks/page').reply(() => envelope({
       page: 1, per_page: 100, total: 4,
       items: [
-        item({ job_id: 'j4', novel_id: 'n1', status: 'done', mode: 'analyze', pipeline_name: 'bootstrap_qa', created_at: 400 }),
+        item({ job_id: 'j4', novel_id: 'n1', status: 'done', mode: 'bootstrap', stage: '', pipeline_name: 'bootstrap_qa', created_at: 400 }),
         item({ job_id: 'j3', novel_id: 'n1', status: 'cancelled', mode: 'translate', pipeline_name: 'bootstrap_qa', created_at: 300 }),
         item({ job_id: 'j1', novel_id: 'n1', status: 'failed', mode: 'translate', pipeline_name: 'jsonl_window', created_at: 100 }),
-        item({ job_id: 'j2', novel_id: 'n2', status: 'translating', mode: 'translate', pipeline_name: 'jsonl_window', created_at: 200,
+        item({ job_id: 'j2', novel_id: 'n2', status: 'running', stage: 'translating', mode: 'translate', pipeline_name: 'jsonl_window', created_at: 200,
           progress: { unit: 'round', done: 1, total: 4 } }),
       ],
     }))
@@ -131,12 +140,23 @@ describe('tasks store：恢复已有任务', () => {
 
     expect(tasks.jobOf('n1')?.job_id).toBe('j4')
     expect(tasks.statusOf('n1')).toBe('done')
-    expect(tasks.pipelineOf('n1')).toBe('bootstrap_qa', '训练任务不算，取最新那条翻译任务的流水线')
+    expect(tasks.pipelineOf('n1')).toBe('bootstrap_qa', '动作任务不算，取最新那条翻译任务的流水线')
 
     await vi.advanceTimersByTimeAsync(3001)
     const urls = mock.history.get.map(h => h.url)
     expect(urls).toContain('/tasks/j2') // 活跃 → 启动轮询
     expect(urls.filter(u => u === '/tasks/page')).toHaveLength(1)
+  })
+
+  it('apply：只有翻译 / 重译任务更新 translatedBy，动作任务不动它', async () => {
+    const tasks = await import('../src/stores/tasks').then(m => m.useTasksStore())
+    tasks.apply(detail({ job_id: 'a', mode: 'translate', pipeline_name: 'jsonl_window' }))
+    expect(tasks.pipelineOf('n1')).toBe('jsonl_window')
+    tasks.apply(detail({ job_id: 'b', created_at: 200, mode: 'bootstrap', stage: '', pipeline_name: 'bootstrap_qa' }))
+    expect(tasks.jobOf('n1')?.job_id).toBe('b')
+    expect(tasks.pipelineOf('n1')).toBe('jsonl_window')
+    tasks.apply(detail({ job_id: 'c', created_at: 300, mode: 'retranslate', pipeline_name: 'bootstrap_qa' }))
+    expect(tasks.pipelineOf('n1')).toBe('bootstrap_qa')
   })
 
   it('创建时间相同（只精确到秒）时按 id 决定谁更新', async () => {

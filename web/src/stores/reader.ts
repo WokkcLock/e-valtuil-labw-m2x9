@@ -8,21 +8,32 @@ export const useReaderStore = defineStore('reader', () => {
   const novelId = ref('')
   const title = ref('')
   const toc = ref<TocItem[]>([])
+  // 目录与章节译文来自哪条流水线；空串表示还没定（交给服务端用这本书的主流水线）
+  const pipeline = ref('')
   const currentChapter = ref<ChapterTranslation | null>(null)
   const currentIdx = ref(0)
   const loading = ref(false)
   const lastSavedIdx = ref<number | null>(null)
   const lastSavedScroll = ref<number | null>(null)
 
-  async function loadToc(id: string, t: string) {
-    novelId.value = id; title.value = t
+  async function loadToc(id: string, t: string, p: string = '') {
+    novelId.value = id; title.value = t; pipeline.value = p
     await reloadToc()
   }
 
-  // 翻译还在进行时刷新各章状态；章节 id 不变，所以不影响正在读的那一章
+  // 换一条流水线读：重新拉目录，正在读的章节位置不变（章节本身由调用方按需重新加载）
+  async function switchPipeline(name: string) {
+    if (name === pipeline.value) return
+    pipeline.value = name
+    await reloadToc()
+  }
+
+  // 翻译还在进行时刷新各章状态；章节 id 不变，所以不影响正在读的那一章。
+  // 没指定流水线时由服务端选，并把选中的那条记下来，之后的请求都显式带上它。
   async function reloadToc() {
     if (!novelId.value) return
-    const res = await readerApi.getToc(novelId.value)
+    const res = await readerApi.getToc(novelId.value, pipeline.value || undefined)
+    pipeline.value = res.data.pipeline
     toc.value = res.data.items
   }
 
@@ -50,7 +61,7 @@ export const useReaderStore = defineStore('reader', () => {
     if (!item) return
     loading.value = true
     try {
-      const res = await readerApi.getChapterTranslation(item.id)
+      const res = await readerApi.getChapterTranslation(item.id, pipeline.value || undefined)
       currentChapter.value = res.data
       currentIdx.value = idx
     } finally { loading.value = false }
@@ -74,8 +85,8 @@ export const useReaderStore = defineStore('reader', () => {
     lastSavedScroll.value = scrollY
   }
 
-  async function resume(id: string, t: string) {
-    await loadToc(id, t)
+  async function resume(id: string, t: string, pipelineName: string = '') {
+    await loadToc(id, t, pipelineName)
     const p = await loadProgress()
     const last = Math.max(toc.value.length - 1, 0)
     const saved = Math.min(Math.max(p?.section_idx ?? 0, 0), last)
@@ -92,6 +103,6 @@ export const useReaderStore = defineStore('reader', () => {
   async function next() { if (currentIdx.value < toc.value.length - 1) await loadChapter(currentIdx.value + 1) }
   async function prev() { if (currentIdx.value > 0) await loadChapter(currentIdx.value - 1) }
 
-  return { novelId, title, toc, currentChapter, currentIdx, loading, currentReadable,
-    loadToc, reloadToc, nextReadableIdx, loadChapter, loadProgress, saveProgress, resume, next, prev }
+  return { novelId, title, toc, pipeline, currentChapter, currentIdx, loading, currentReadable,
+    loadToc, switchPipeline, reloadToc, nextReadableIdx, loadChapter, loadProgress, saveProgress, resume, next, prev }
 })

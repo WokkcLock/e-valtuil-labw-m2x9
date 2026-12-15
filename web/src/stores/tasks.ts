@@ -12,7 +12,12 @@ const PAGE_SIZE = 100
 const MAX_PAGES = 10
 
 export function isActive(status: TaskStatus | undefined): boolean {
-  return !!status && ['queued', 'running', 'bootstrap', 'translating'].includes(status)
+  return status === 'queued' || status === 'running'
+}
+
+// 动笔翻译的任务（普通翻译 / 重译）：只有它们的流水线才算「现有译文是谁产出的」，动作任务（预分析、提取术语）不算
+function isTranslation(mode: string): boolean {
+  return mode === 'translate' || mode === 'retranslate'
 }
 
 // 与服务端列表的排序一致：创建时间只精确到秒，相同时再比 id，保证「谁更新」是稳定的
@@ -30,7 +35,7 @@ function nowSec(): number {
 export const useTasksStore = defineStore('tasks', () => {
   // novel_id -> 最新的那条任务（不分模式）
   const byNovel = ref<Map<string, JobState>>(new Map())
-  // novel_id -> 最近一条动笔翻译的任务（翻译 / 重译）所用的流水线，即「现有译文是谁产出的」
+  // novel_id -> 最近一条动笔翻译的任务所用的流水线，即「现有译文是谁产出的」
   const translatedBy = ref<Map<string, string>>(new Map())
   // 正在提交「开始」请求的书，用来挡住连点
   const starting = ref<Set<string>>(new Set())
@@ -55,7 +60,7 @@ export const useTasksStore = defineStore('tasks', () => {
     const cur = byNovel.value.get(job.novel_id)
     if (cur && cur.job_id !== job.job_id && !isNewer(job, cur)) return
     byNovel.value.set(job.novel_id, { ...job })
-    if (job.mode !== 'analyze') translatedBy.value.set(job.novel_id, job.pipeline_name)
+    if (isTranslation(job.mode)) translatedBy.value.set(job.novel_id, job.pipeline_name)
   }
 
   async function start(
@@ -77,6 +82,7 @@ export const useTasksStore = defineStore('tasks', () => {
         status: job.status,
         pipeline_name: job.pipeline_name,
         mode: job.mode,
+        stage: '',
         progress: { done: 0, total: 0, unit: 'block' },
         created_at: nowSec(),
         updated_at: nowSec(),
@@ -137,12 +143,12 @@ export const useTasksStore = defineStore('tasks', () => {
   }
 
   // 进页面时：拉取已有任务，每本书取最新的一条为权威状态。
-  //   - 活跃态(queued/running/bootstrap/translating)：填状态 + 启动轮询
+  //   - 活跃态(queued/running)：填状态 + 启动轮询
   //   - 终态(done/failed/cancelled)：只填状态，不轮询
   //   - 没有任务记录的书：jobOf 返回 undefined，书卡按「未翻译」处理
   async function bootstrap() {
     const latest = new Map<string, TaskListItem>()
-    // 列表最新的在前：每本书第一条遇到的非训练任务就是现有译文的产出者
+    // 列表最新的在前：每本书第一条遇到的翻译任务就是现有译文的产出者
     const translators = new Map<string, string>()
     try {
       for (let page = 1; page <= MAX_PAGES; page++) {
@@ -150,7 +156,7 @@ export const useTasksStore = defineStore('tasks', () => {
         for (const item of res.data.items) {
           const cur = latest.get(item.novel_id)
           if (!cur || isNewer(item, cur)) latest.set(item.novel_id, item)
-          if (item.mode !== 'analyze' && !translators.has(item.novel_id)) {
+          if (isTranslation(item.mode) && !translators.has(item.novel_id)) {
             translators.set(item.novel_id, item.pipeline_name)
           }
         }
@@ -169,7 +175,7 @@ export const useTasksStore = defineStore('tasks', () => {
   // starting / timers 只在 store 内部用，不对外暴露
   return {
     byNovel, translatedBy,
-    jobOf, statusOf, pipelineOf, isStarting,
+    jobOf, statusOf, pipelineOf, isStarting, apply,
     start, cancel, pollOnce, stopAllPolling, reset, bootstrap,
   }
 })

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { pipelinesApi } from '../api/pipelines'
-import type { PipelineInfo } from '../types'
+import type { PipelineAction, PipelineInfo } from '../types'
 
 const CHOICE_KEY = 'elab.pipeline'
 
@@ -24,8 +24,16 @@ export const usePipelinesStore = defineStore('pipelines', () => {
   const selectable = computed(() => loaded.value && items.value.length > 0)
   const known = (name: string) => items.value.some(p => p.name === name)
   const infoOf = (name: string) => items.value.find(p => p.name === name)
-  function supportsAnalysis(name: string): boolean {
-    return infoOf(name)?.supports_analysis ?? false
+  // 这条流水线可以单独运行的动作（预分析、提取术语……），旧后端没有就是空
+  function actionsOf(name: string): PipelineAction[] {
+    return infoOf(name)?.actions ?? []
+  }
+  function hasGlossary(name: string): boolean {
+    return infoOf(name)?.capabilities?.glossary ?? false
+  }
+  // 术语表能不能让用户改；旧后端没有这个字段，不拦
+  function glossaryEditable(name: string): boolean {
+    return infoOf(name)?.capabilities?.glossary_editable ?? true
   }
   // 这条流水线的槽位是否都装载了 LLM provider；旧后端没有这个字段，不拦
   function isConfigured(name: string): boolean {
@@ -84,5 +92,5 @@ export const usePipelinesStore = defineStore('pipelines', () => {
   }
 
   // active / loaded / choice 只在 store 内部用，不对外暴露
-  return { items, selectable, selected, pick, markUsed, load, reload, supportsAnalysis, isConfigured }
+  return { items, selectable, selected, pick, markUsed, load, reload, actionsOf, hasGlossary, glossaryEditable, isConfigured }
 })

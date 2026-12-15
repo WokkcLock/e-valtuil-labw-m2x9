@@ -1,4 +1,4 @@
-import type { TaskDetail, TaskMode, TaskProgress, TaskStatus } from '../types'
+import type { PipelineInfo, TaskDetail, TaskProgress, TaskStatus } from '../types'
 
 // 内置流水线在界面上的简称；没收录的流水线直接显示注册名
 const PIPELINE_LABELS: Record<string, string> = {
@@ -29,21 +29,20 @@ export function statusClass(status: string): string {
   return 'b-run'
 }
 
-const MODE_LABELS: Record<TaskMode, string> = {
+const MODE_LABELS: Record<string, string> = {
   translate: '翻译',
-  analyze: '训练',
   retranslate: '重译',
 }
 
-export function modeLabel(mode: string): string {
-  return MODE_LABELS[mode as TaskMode] ?? mode
+// 任务的 mode：内置的两个有固定叫法，动作（预分析、提取术语……）用流水线自己声明的 label，
+// 流水线列表没拉到（或没有这个动作）时直接显示 key
+export function modeLabel(mode: string, pipeline?: Pick<PipelineInfo, 'actions'> | null): string {
+  return pipeline?.actions?.find(a => a.key === mode)?.label ?? MODE_LABELS[mode] ?? mode
 }
 
 const STATUS_LABELS: Record<TaskStatus, string> = {
   queued: '排队中',
-  running: '准备中',
-  bootstrap: '预分析中',
-  translating: '翻译中',
+  running: '运行中',
   done: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -51,6 +50,18 @@ const STATUS_LABELS: Record<TaskStatus, string> = {
 
 export function statusLabel(status: string): string {
   return STATUS_LABELS[status as TaskStatus] ?? status
+}
+
+// running 任务按 stage 细分的叫法；不认识的阶段仍叫「运行中」
+export const STAGE_LABELS: Record<string, string> = {
+  bootstrap: '预分析中',
+  glossary: '提取术语中',
+  translating: '翻译中',
+}
+
+// 一条任务现在显示成什么：进行中看阶段，其余看状态
+export function stageLabel(job: Pick<TaskDetail, 'status' | 'stage'>): string {
+  return job.status === 'running' ? (STAGE_LABELS[job.stage] ?? STATUS_LABELS.running) : statusLabel(job.status)
 }
 
 const UNIT_WORDS: Record<string, string> = {
@@ -74,10 +85,10 @@ export function progressPct(progress: TaskProgress): number {
 }
 
 // 一条任务当前阶段的进度文案；没有可显示的进度时返回空串，调用方据此省掉这一段。
-// 预分析阶段（bootstrap）流水线可能已经先报出后面翻译阶段的块数，那不是这个阶段的进度，
+// 预分析阶段（stage = bootstrap）流水线可能已经先报出后面翻译阶段的块数，那不是这个阶段的进度，
 // 只有按轮上报的才算数；总数为 0（还没上报，或流水线不上报）也不写成「0 / 0」。
-export function stageProgressText(job: Pick<TaskDetail, 'status' | 'progress'>): string {
-  if (job.status === 'bootstrap' && job.progress.unit !== 'round') return ''
+export function stageProgressText(job: Pick<TaskDetail, 'status' | 'stage' | 'progress'>): string {
+  if (job.stage === 'bootstrap' && job.progress.unit !== 'round') return ''
   if (job.progress.total <= 0) return ''
   return progressText(job.progress)
 }
