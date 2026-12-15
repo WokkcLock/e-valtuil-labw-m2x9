@@ -7,12 +7,13 @@ use utoipa::ToSchema;
 /// 新建 / 更新 provider 的请求体。更新时 `api_key` 留空表示沿用已存的 key。
 ///
 /// `models` 是 model 级覆盖，结构与 TOML 的 `[providers.*.models.<name>]` 同构：
-/// `{ extra_params, headers, bootstrap_segment_size, translation_segment_size, response_format }`。
+/// `{ extra_params, headers, response_format }`。
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct ProviderBody {
     /// 显示名（同一用户内唯一）
     pub name: String,
-    /// 接口类型：openai_chat / openai_responses；留空默认 openai_chat
+    /// 接口类型：openai_chat / openai_responses / anthropic；留空默认 openai_chat。
+    /// 类型必须在配置 `[llm.api_types]` 中开启（见 GET /llm/api-types），否则拒绝保存
     #[serde(default)]
     pub kind: String,
     pub base_url: String,
@@ -38,12 +39,6 @@ pub struct ProviderBody {
     /// model 级覆盖（原始 JSON，结构见类型注释）
     #[serde(default)]
     pub models: HashMap<String, serde_json::Value>,
-    /// bootstrap 单次调用参考文本大小（scalar 数），默认 20000
-    #[serde(default)]
-    pub bootstrap_segment_size: Option<usize>,
-    /// 翻译 segment 目标大小（scalar 数），默认 10000
-    #[serde(default)]
-    pub translation_segment_size: Option<usize>,
     /// 每分钟请求数上限，不传不限
     #[serde(default)]
     pub rate_limit_per_min: Option<u32>,
@@ -64,8 +59,10 @@ pub struct ProviderBindingRef {
 pub struct ProviderItem {
     pub id: String,
     pub name: String,
-    /// openai_chat / openai_responses
+    /// openai_chat / openai_responses / anthropic
     pub kind: String,
+    /// 这条 provider 的接口类型是否在配置 `[llm.api_types]` 中开启；false 时不能保存 / 测试 / 装载（存量行保留）
+    pub enabled: bool,
     pub base_url: String,
     /// 脱敏 key：只保留末 4 位
     pub api_key_masked: String,
@@ -77,8 +74,6 @@ pub struct ProviderItem {
     pub default_temperature: f32,
     /// model 级覆盖（原始 JSON）
     pub models: HashMap<String, serde_json::Value>,
-    pub bootstrap_segment_size: usize,
-    pub translation_segment_size: usize,
     pub rate_limit_per_min: Option<u32>,
     pub max_concurrency: Option<u32>,
     /// 可供装载的 model：default_model 在首位，其余为 `models` 的 key
@@ -94,6 +89,22 @@ pub struct ProviderItem {
 pub struct ProviderListResponse {
     /// 当前用户的 provider，按名称排序
     pub items: Vec<ProviderItem>,
+}
+
+/// GET /llm/api-types 的一项：一种 provider 接口类型及其开关状态（来自配置 `[llm.api_types]`）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ApiTypeItem {
+    /// openai_chat / openai_responses / anthropic
+    pub kind: String,
+    /// 为 true 时设置页可以新建该类型的 provider 并装载
+    pub enabled: bool,
+}
+
+/// GET /llm/api-types 的响应。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApiTypeListResponse {
+    /// 全部接口类型，顺序固定
+    pub items: Vec<ApiTypeItem>,
 }
 
 /// POST /llm/providers/{id}/test 的响应：对 default_model 发一次最小补全。

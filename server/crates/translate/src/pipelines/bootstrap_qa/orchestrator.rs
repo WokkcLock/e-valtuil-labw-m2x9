@@ -248,11 +248,15 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
-    pub fn new(db: DatabaseConnection, llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
+    /// `translation_segment_size`：翻译 segment 目标大小（scalar 数），由流水线参数 `BootstrapQaParams` 给出。
+    pub fn new(
+        db: DatabaseConnection,
+        llm_client: Arc<LlmClient>,
+        config: Arc<Config>,
+        translation_segment_size: usize,
+    ) -> Self {
         let translator = Arc::new(TranslatorAgent::new(Arc::clone(&llm_client), Arc::clone(&config)));
         let repair = Arc::new(RepairAgent::new(Arc::clone(&translator)));
-        // 翻译段大小：从 LlmClient 读 effective 值（model 级 → provider 级 → 默认 10000）
-        let translation_segment_size = llm_client.translation_segment_size;
         Self {
             db: db.clone(),
             translator,
@@ -544,6 +548,7 @@ mod tests {
     use common::entities::{chapter_sections, chapters, novels};
     use crate::test_support::setup_test_db;
     use crate::pipelines::bootstrap_qa::types::{TranslationOutput, TranslatedSection};
+    use crate::pipelines::bootstrap_qa::params::BootstrapQaParams;
     use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, ActiveValue::Set};
 
     /// 构造测试用 chapter + N 个 section（translation_status=no_translate）
@@ -1187,7 +1192,7 @@ mod tests {
         }
 
         let (llm, cfg) = dummy_llm_and_config();
-        let orch = Orchestrator::new(db.clone(), llm, cfg);
+        let orch = Orchestrator::new(db.clone(), llm, cfg, BootstrapQaParams::default().translation_segment_size);
         orch.resume_selected_chapters("n_orch_skip", None, CancellationToken::new())
             .await
             .expect("resume_selected_chapters should skip all non-story/skipped/translated chapters");

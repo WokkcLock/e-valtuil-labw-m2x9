@@ -332,7 +332,7 @@ async fn run_profile(
                 profile.provider.as_deref(),
                 profile.model.as_deref(),
             )?;
-            let cfg = Arc::new(llm_cfg.to_translation_config(&pname, &pipeline_name)?);
+            let cfg = Arc::new(llm_cfg.to_translation_config(&pname)?);
             let llm = Arc::new(LlmClient::with_provider(pcfg, &model_id));
             let model_label = format!("{pname}/{model_id}");
             println!("  Model    : {} (from {})", model_label, llm_path.display());
@@ -2737,8 +2737,6 @@ mod tests {
             default_model: "dummy-judge".into(),
             default_temperature: 0.0,
             models: HashMap::new(),
-            bootstrap_segment_size: 4000,
-            translation_segment_size: 4000,
             rate_limit_per_min: None,
             max_concurrency: None,
         };
@@ -3080,8 +3078,6 @@ mod tests {
             default_model: "dummy-judge".into(),
             default_temperature: 0.0,
             models: HashMap::new(),
-            bootstrap_segment_size: 4000,
-            translation_segment_size: 4000,
             rate_limit_per_min: None,
             max_concurrency: None,
         };

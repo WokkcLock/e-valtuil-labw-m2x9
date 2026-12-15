@@ -148,7 +148,7 @@ async fn task_modes_are_validated_and_only_compatible_active_jobs_are_reused() {
     use common::entities::translation_jobs as J;
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
-    let harness = spawn_isolated_harness("bootstrap_qa").await;
+    let harness = spawn_isolated_harness().await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "modes@example.com").await;
     let novel_id = insert_owned_novel(harness.db(), &owner_id, "modes").await;
@@ -158,7 +158,7 @@ async fn task_modes_are_validated_and_only_compatible_active_jobs_are_reused() {
     let (status, body) = start_task(
         server,
         &owner_cookie,
-        serde_json::json!({ "novel_id": novel_id }),
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa" }),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -184,7 +184,7 @@ async fn task_modes_are_validated_and_only_compatible_active_jobs_are_reused() {
         let (status, body) = start_task(
             server,
             &owner_cookie,
-            serde_json::json!({ "novel_id": novel_id, "mode": mode }),
+            serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa", "mode": mode }),
         )
         .await;
         assert_eq!(status, 400, "{mode}: {body}");
@@ -196,7 +196,7 @@ async fn task_modes_are_validated_and_only_compatible_active_jobs_are_reused() {
     let (status, body) = start_task(
         server,
         &owner_cookie,
-        serde_json::json!({ "novel_id": novel_id, "mode": "fast" }),
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa", "mode": "fast" }),
     )
     .await;
     assert_eq!(status, 400, "{body}");
@@ -277,7 +277,7 @@ async fn task_modes_are_validated_and_only_compatible_active_jobs_are_reused() {
 async fn task_list_and_detail_expose_mode_pipeline_and_reported_progress() {
     use common::constants::premium_job_status;
 
-    let harness = spawn_isolated_harness("jsonl_window").await;
+    let harness = spawn_isolated_harness().await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "owner-list@example.com").await;
     let novel_id = insert_owned_novel(harness.db(), &owner_id, "进度之书").await;
@@ -380,8 +380,8 @@ async fn task_list_and_detail_expose_mode_pipeline_and_reported_progress() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["job_id"], "job_legacy");
     assert_eq!(
-        items[0]["pipeline_name"], "jsonl_window",
-        "空名称按 active_pipeline 解析"
+        items[0]["pipeline_name"], "bootstrap_qa",
+        "空名称退默认流水线"
     );
     assert_eq!(items[0]["mode"], "translate");
 
@@ -440,7 +440,7 @@ async fn pipelines_are_listed_and_the_glossary_returns_pipeline_and_user_terms()
     use common::pipeline_state::PipelineStateStore;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
-    let harness = spawn_isolated_harness("bootstrap_qa").await;
+    let harness = spawn_isolated_harness().await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "glossary@example.com").await;
     let novel_id = insert_owned_novel(harness.db(), &owner_id, "术语之书").await;
@@ -612,7 +612,7 @@ async fn pipelines_are_listed_and_the_glossary_returns_pipeline_and_user_terms()
 async fn novel_list_reports_chapter_progress_and_chapters_expose_status_and_pipeline() {
     use common::constants::{chapter_kind, chapter_status};
 
-    let harness = spawn_isolated_harness("bootstrap_qa").await;
+    let harness = spawn_isolated_harness().await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "shelf@example.com").await;
     let with_chapters = insert_owned_novel(harness.db(), &owner_id, "有章节的书").await;

@@ -31,7 +31,9 @@ export interface PipelineInfo {
 export interface PipelineList { active: string; items: PipelineInfo[] }
 
 // ===== llm =====
-export type LlmProviderKind = 'openai_chat' | 'openai_responses'
+export type LlmProviderKind = 'openai_chat' | 'openai_responses' | 'anthropic'
+// 后端 [llm.api_types] 的开关：关闭的类型不能新建 / 装载，存量 provider 保留但 enabled=false
+export interface LlmApiType { kind: LlmProviderKind; enabled: boolean }
 export interface LlmModelConfig { extra_params?: Record<string, unknown>; [k: string]: unknown }
 export interface LlmProviderBody {
   name: string; kind: LlmProviderKind; base_url: string
@@ -41,12 +43,12 @@ export interface LlmProviderBody {
   timeout_seconds?: number | null; stream?: boolean | null
   default_model: string; default_temperature?: number | null
   models: Record<string, LlmModelConfig>
-  bootstrap_segment_size?: number | null; translation_segment_size?: number | null
   rate_limit_per_min?: number | null; max_concurrency?: number | null
 }
 export interface LlmProviderBindingRef { pipeline_name: string; slot: string }
 export interface LlmProvider extends Omit<LlmProviderBody, 'api_key'> {
   id: string
+  enabled: boolean
   // 只给末 4 位
   api_key_masked: string
   // 默认模型在前，其余按名字排序

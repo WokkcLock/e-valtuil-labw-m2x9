@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use common::config::LlmProviderConfig;
+use common::config::{LlmApiTypes, LlmProviderConfig};
 use common::entities::user_llm_providers as P;
 use common::entities::user_pipeline_bindings as B;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -24,16 +24,23 @@ pub struct ProviderResolver {
     cache: Mutex<HashMap<(String, i64, String), Arc<LlmClient>>>,
     /// 不查库，所有槽位用同一个客户端（bench / 测试）。
     fixed: Option<Arc<LlmClient>>,
+    /// `[llm.api_types]` 开关：装载了被关闭类型的 provider 时任务直接报错，而不是跑起来才 panic。
+    api_types: LlmApiTypes,
 }
 
 impl ProviderResolver {
-    pub fn new() -> Self {
-        Self::default()
+    /// `api_types` 来自配置 `[llm.api_types]`。
+    pub fn new(api_types: LlmApiTypes) -> Self {
+        Self { cache: Mutex::new(HashMap::new()), fixed: None, api_types }
     }
 
     /// 固定模式：任何用户的任何流水线都拿到同一个客户端。
     pub fn fixed(client: Arc<LlmClient>) -> Self {
-        Self { cache: Mutex::new(HashMap::new()), fixed: Some(client) }
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            fixed: Some(client),
+            api_types: LlmApiTypes::default(),
+        }
     }
 
     /// 为 `user_id` 跑 `pipeline` 组装全部槽位的客户端。
@@ -73,6 +80,15 @@ impl ProviderResolver {
                 })?;
             let cfg = common::user_llm::provider_config_from_row(&row)?;
             cfg.validate()?;
+            if !self.api_types.is_enabled(cfg.kind) {
+                anyhow::bail!(
+                    "流水线「{}」的槽位「{}」装载的 provider「{}」接口类型为 {}，该类型已在配置 [llm.api_types] 中关闭，请到设置页换用其他 provider",
+                    pipeline.name(),
+                    slot.label,
+                    row.name,
+                    cfg.kind.as_str()
+                );
+            }
             let model = binding.model.clone().unwrap_or_else(|| cfg.default_model.clone());
             let client = self.client_for(&row, cfg, &model).await;
             pairs.push((slot.key.to_string(), client));

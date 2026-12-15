@@ -6,7 +6,7 @@ use utoipa::{IntoParams, ToSchema};
 pub struct StartBody {
     /// 要翻译的小说 ID
     pub novel_id: String,
-    /// 指定翻译流水线（如 `bootstrap_qa`、`jsonl_window`）；不传或留空时用服务配置的 `active_pipeline`
+    /// 指定翻译流水线（如 `bootstrap_qa`、`jsonl_window`），必填；可选值见 GET /pipelines
     #[serde(default)]
     pub pipeline_name: Option<String>,
     /// 运行模式：`translate`（默认，只译待翻译章节）/ `analyze`（只跑预分析，即“训练”）/ `retranslate`（清空已有译文后整本重译）

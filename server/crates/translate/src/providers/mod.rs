@@ -81,6 +81,11 @@ pub enum LlmProviderError {
     /// 参数为轮次上限（MAX_CONTINUATION_ROUNDS）。
     #[error("LLM continuation exceeded {0} rounds")]
     ContinuationRoundsExceeded(usize),
+
+    /// provider 类型在 `[llm.api_types]` 里已打开，但对应实现尚未接入
+    /// （目前只有 `openai_chat` 有实现）。不可重试。
+    #[error("provider type '{}' is not implemented yet", kind.as_str())]
+    Unsupported { kind: ProviderKind },
 }
 
 impl LlmProviderError {
@@ -114,7 +119,9 @@ pub enum ResponseFormatSpec<'a> {
 /// 运行时 LLM 后端实例枚举
 pub enum LlmProvider {
     OpenAIChat(openai_chat::OpenAIChatProvider),
-    OpenAIResponses(openai_responses::OpenAIResponsesProvider),
+    /// 配置开关允许、但实现尚未接入的 provider 类型（`openai_responses` / `anthropic`）。
+    /// 可以创建和装载，但每次调用返回 `Unsupported` 错误，而不是 panic。
+    Unsupported(ProviderKind),
 }
 
 impl LlmProvider {
@@ -127,25 +134,14 @@ impl LlmProvider {
     ) -> Result<String, LlmProviderError> {
         match self {
             LlmProvider::OpenAIChat(p) => p.execute(system, history, cfg).await,
-            LlmProvider::OpenAIResponses(_) => todo!("未实现responses接口的provider"),
+            LlmProvider::Unsupported(kind) => Err(LlmProviderError::Unsupported { kind: *kind }),
         }
     }
 
     pub fn build(req_config: LlmClientRequestConfig) -> Self {
         match req_config.req_type {
-            ProviderKind::OpenaiChat => {
-                LlmProvider::OpenAIChat(openai_chat::OpenAIChatProvider::new(req_config))
-            }
-            ProviderKind::OpenaiResponses => {
-                //  LlmProvider::OpenAIResponses(
-                //     openai_responses::OpenAIResponsesProvider::new(
-                //         &cfg.api_key,
-                //         &cfg.base_url,
-                //         cfg.timeout_seconds,
-                //     ),
-                // )
-                todo!("暂时不实现responses provider")
-            }
+            ProviderKind::OpenaiChat => LlmProvider::OpenAIChat(openai_chat::OpenAIChatProvider::new(req_config)),
+            kind @ (ProviderKind::OpenaiResponses | ProviderKind::Anthropic) => LlmProvider::Unsupported(kind),
         }
     }
 }

@@ -21,6 +21,7 @@
           <div class="card-head">
             <strong>{{ p.name }}</strong>
             <span class="tag">{{ p.kind }}</span>
+            <span v-if="!p.enabled" class="tag warn">类型已关闭</span>
           </div>
           <dl class="facts">
             <dt>Base URL</dt><dd>{{ p.base_url }}</dd>
@@ -31,12 +32,13 @@
             <dd>{{ p.bindings.length ? p.bindings.map(b => `${pipelineLabel(b.pipeline_name)} / ${slotLabel(b.pipeline_name, b.slot)}`).join('、') : '未装载' }}</dd>
           </dl>
           <div class="card-actions">
-            <button class="btn-ghost sm" :disabled="llm.testing[p.id]" @click="onTest(p)">
+            <button class="btn-ghost sm" :disabled="llm.testing[p.id] || !p.enabled" @click="onTest(p)">
               {{ llm.testing[p.id] ? '测试中…' : '测试连接' }}
             </button>
             <button class="btn-ghost sm" @click="openEditor(p)">编辑</button>
             <button class="btn-link danger" @click="onDelete(p)">删除</button>
           </div>
+          <p v-if="!p.enabled" class="hint">接口类型「{{ KIND_LABELS[p.kind] }}」已在后端配置 [llm.api_types] 中关闭：不能装载到流水线，测试连接也不会通过</p>
           <p v-if="testResults[p.id]" class="test-result" :class="{ ok: testResults[p.id]!.ok }">
             <template v-if="testResults[p.id]!.ok">连通 · {{ testResults[p.id]!.latency_ms }} ms · {{ testResults[p.id]!.model }}</template>
             <template v-else>失败：{{ testResults[p.id]!.error }}</template>
@@ -64,13 +66,13 @@
               <div class="slot-label">{{ s.label }} <code>{{ s.key }}</code></div>
               <div class="slot-desc">{{ s.description }}</div>
             </div>
-            <select v-model="drafts[p.name]![s.key]!.provider_id" :disabled="!llm.providers.length" @change="onProviderPick(p.name, s.key)">
+            <select v-model="slotDraft(p.name, s.key).provider_id" :disabled="!llm.providers.length" @change="onProviderPick(p.name, s.key)">
               <option value="">— 选择 provider —</option>
-              <option v-for="pr in llm.providers" :key="pr.id" :value="pr.id">{{ pr.name }}（{{ pr.default_model }}）</option>
+              <option v-for="pr in llm.providers" :key="pr.id" :value="pr.id" :disabled="!pr.enabled">{{ pr.name }}（{{ pr.default_model }}）{{ pr.enabled ? '' : '（类型已关闭）' }}</option>
             </select>
-            <select v-model="drafts[p.name]![s.key]!.model">
+            <select v-model="slotDraft(p.name, s.key).model">
               <option value="">默认模型</option>
-              <option v-for="m in modelsOf(drafts[p.name]![s.key]!.provider_id)" :key="m" :value="m">{{ m }}</option>
+              <option v-for="m in modelsOf(slotDraft(p.name, s.key).provider_id)" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
           <div class="card-actions">
@@ -88,8 +90,9 @@
         <label>名称<input v-model.trim="form.name" required placeholder="比如：我的豆包" /></label>
         <label>类型
           <select v-model="form.kind">
-            <option value="openai_chat">OpenAI Chat Completions</option>
-            <option value="openai_responses">OpenAI Responses</option>
+            <option v-for="t in kindOptions" :key="t.kind" :value="t.kind" :disabled="!t.enabled">
+              {{ KIND_LABELS[t.kind] }}{{ t.enabled ? '' : '（已在后端配置中关闭）' }}
+            </option>
           </select>
         </label>
         <label>Base URL<input v-model.trim="form.base_url" required placeholder="https://api.example.com/v1" /></label>
@@ -107,8 +110,6 @@
           <label class="inline"><input v-model="form.stream" type="checkbox" /> 流式请求</label>
           <label>每分钟请求数上限<input v-model.number="form.rate_limit_per_min" type="number" min="1" placeholder="不限" /></label>
           <label>最大并发<input v-model.number="form.max_concurrency" type="number" min="1" placeholder="不限" /></label>
-          <label>预分析分段长度（字符）<input v-model.number="form.bootstrap_segment_size" type="number" min="1" /></label>
-          <label>翻译分段长度（字符）<input v-model.number="form.translation_segment_size" type="number" min="1" /></label>
         </details>
         <p v-if="formError" class="error">{{ formError }}</p>
       </form>
@@ -126,12 +127,18 @@ import { useLlmStore } from '../stores/llm'
 import { usePipelinesStore } from '../stores/pipelines'
 import { useToastStore } from '../stores/toast'
 import { pipelineLabel } from '../composables/useTaskDisplay'
-import type { LlmBindingInput, LlmProvider, LlmProviderBody, LlmTestResult, PipelineInfo, PipelineSlot } from '../types'
+import type { LlmApiType, LlmBindingInput, LlmProvider, LlmProviderBody, LlmProviderKind, LlmTestResult, PipelineInfo, PipelineSlot } from '../types'
 import ModalDialog from '../components/ModalDialog.vue'
 
 const llm = useLlmStore()
 const pipelines = usePipelinesStore()
 const toast = useToastStore()
+const KIND_LABELS: Record<LlmProviderKind, string> = {
+  openai_chat: 'OpenAI Chat Completions', openai_responses: 'OpenAI Responses', anthropic: 'Anthropic Messages',
+}
+// 拿不到开关列表（旧后端）时三种类型都可选，由服务端兜底校验
+const kindOptions = computed<LlmApiType[]>(() =>
+  llm.apiTypes.length ? llm.apiTypes : (Object.keys(KIND_LABELS) as LlmProviderKind[]).map(kind => ({ kind, enabled: true })))
 
 // ===== 流水线装载 =====
 // 草稿：流水线 → 槽位 → { provider_id, model }。从服务端绑定初始化，保存前只改草稿
@@ -163,6 +170,17 @@ function initDrafts() {
     saved[p.name] = JSON.stringify(d)
   }
 }
+
+// 模板用：保证草稿存在。流水线列表可能先于 initDrafts 到达（例如从书架页跳过来时 store 已有数据），
+// 直接读 drafts[p.name][s.key] 会在渲染期抛错导致整页空白
+function slotDraft(pipeline: string, slot: string): SlotDraft {
+  let d = drafts[pipeline]?.[slot]
+  if (!d) {
+    drafts[pipeline] ??= {}
+    drafts[pipeline][slot] = d = { provider_id: '', model: '' }
+  }
+  return d
+}
 // 换了 provider：原来选的模型多半不在新 provider 的列表里，退回默认模型
 function onProviderPick(pipeline: string, slot: string) {
   const d = drafts[pipeline]?.[slot]
@@ -173,7 +191,7 @@ async function onSave(p: PipelineInfo) {
   try {
     // 没选 provider 的槽位不提交 = 清空该槽位
     const items: LlmBindingInput[] = (p.slots ?? [])
-      .map((s: PipelineSlot) => ({ slot: s.key, ...drafts[p.name]![s.key]! }))
+      .map((s: PipelineSlot) => ({ slot: s.key, ...slotDraft(p.name, s.key) }))
       .filter(i => i.provider_id)
       .map(i => ({ slot: i.slot, provider_id: i.provider_id, model: i.model || null }))
     await llm.saveBindings(p.name, items)
@@ -200,7 +218,6 @@ function emptyBody(): LlmProviderBody {
     name: '', kind: 'openai_chat', base_url: '', api_key: '',
     chat_path: '/chat/completions', headers: {}, timeout_seconds: 20, stream: false,
     default_model: '', default_temperature: 0.3, models: {},
-    bootstrap_segment_size: 20000, translation_segment_size: 10000,
     rate_limit_per_min: null, max_concurrency: null,
   }
 }
@@ -208,7 +225,7 @@ function openEditor(p: LlmProvider | null) {
   editing.value = p
   formError.value = ''
   if (p) {
-    const { api_key_masked: _m, model_options: _o, bindings: _b, created_at: _c, updated_at: _u, id: _i, ...rest } = p
+    const { api_key_masked: _m, model_options: _o, bindings: _b, created_at: _c, updated_at: _u, id: _i, enabled: _e, ...rest } = p
     Object.assign(form, emptyBody(), rest, {
       api_key: '',
       chat_path: p.chat_path ?? '/chat/completions',
@@ -217,8 +234,6 @@ function openEditor(p: LlmProvider | null) {
       stream: p.stream ?? false,
       default_temperature: p.default_temperature ?? 0.3,
       models: p.models ?? {},
-      bootstrap_segment_size: p.bootstrap_segment_size ?? 20000,
-      translation_segment_size: p.translation_segment_size ?? 10000,
       rate_limit_per_min: p.rate_limit_per_min ?? null,
       max_concurrency: p.max_concurrency ?? null,
     })
@@ -231,6 +246,10 @@ function openEditor(p: LlmProvider | null) {
 }
 async function onSubmit() {
   formError.value = ''
+  if (!llm.kindEnabled(form.kind)) {
+    formError.value = `接口类型「${KIND_LABELS[form.kind]}」已在后端配置 [llm.api_types] 中关闭，换一个类型或让管理员打开开关`
+    return
+  }
   // 额外模型：已有的保留原参数，新加的用空参数；从文本框删掉的就是不要了
   const models: LlmProviderBody['models'] = {}
   for (const line of extraModels.value.split('\n').map(s => s.trim()).filter(Boolean)) {

@@ -1,8 +1,9 @@
 import apiClient from './client'
-import type { LlmBinding, LlmBindingInput, LlmProvider, LlmProviderBody, LlmTestResult } from '../types'
+import type { LlmApiType, LlmBinding, LlmBindingInput, LlmProvider, LlmProviderBody, LlmTestResult } from '../types'
 
 // 用户自己的 LLM provider 与流水线装载；接口全部需要登录态
 export const llmApi = {
+  listApiTypes: () => apiClient.get<{ items: LlmApiType[] }>('/llm/api-types'),
   listProviders: () => apiClient.get<{ items: LlmProvider[] }>('/llm/providers'),
   createProvider: (body: LlmProviderBody) => apiClient.post<LlmProvider>('/llm/providers', body),
   updateProvider: (id: string, body: LlmProviderBody) =>

@@ -10,7 +10,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    // 35 个 handler：auth(6) + novel(11) + pipeline(2) + llm(7) + reader(4) + task_man(5)
+    // 36 个 handler：auth(6) + novel(11) + pipeline(2) + llm(8) + reader(4) + task_man(5)
     paths(
         // auth
         crate::auth::handlers::register_send_code,
@@ -35,6 +35,7 @@ use utoipa::OpenApi;
         crate::pipeline::handlers::list_pipelines,
         crate::pipeline::handlers::glossary,
         // llm（设置页：provider / 装载）
+        crate::llm::handlers::list_api_types,
         crate::llm::handlers::list_providers,
         crate::llm::handlers::create_provider,
         crate::llm::handlers::update_provider,
@@ -79,6 +80,8 @@ use utoipa::OpenApi;
         crate::llm::models::ProviderBindingRef,
         crate::llm::models::ProviderItem,
         crate::llm::models::ProviderListResponse,
+        crate::llm::models::ApiTypeItem,
+        crate::llm::models::ApiTypeListResponse,
         crate::llm::models::TestResponse,
         crate::llm::models::BindingItem,
         crate::llm::models::BindingListResponse,

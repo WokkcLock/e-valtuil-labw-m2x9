@@ -14,12 +14,9 @@ use common::entities::novels;
 use common::error::{ApiResponse, AppError, AppResult};
 use translate::pipeline::{default_registry, pipeline_name_for_job};
 
-/// 请求里的流水线名称：显式给出的（去除首尾空白后）必须已注册；不传或留空时按
-/// [`pipeline_name_for_job`] 的统一规则取配置的 `active_pipeline`（空白时退回默认流水线）。
-pub(crate) fn resolve_pipeline_name(
-    requested: Option<&str>,
-    active_pipeline: &str,
-) -> AppResult<String> {
+/// 请求里的流水线名称：显式给出的（去除首尾空白后）必须已注册；不传或留空时退默认流水线
+/// （[`DEFAULT_PIPELINE_NAME`]，服务没有「当前流水线」配置，每个任务显式登记自己的流水线）。
+pub(crate) fn resolve_pipeline_name(requested: Option<&str>) -> AppResult<String> {
     match requested.map(str::trim) {
         Some(name) if !name.is_empty() => {
             if !translate::pipeline::is_registered(name) {
@@ -27,11 +24,11 @@ pub(crate) fn resolve_pipeline_name(
             }
             Ok(name.to_owned())
         }
-        _ => Ok(pipeline_name_for_job("", active_pipeline)),
+        _ => Ok(pipeline_name_for_job("")),
     }
 }
 
-/// GET /pipelines：已注册的流水线，以及服务的默认流水线。
+/// GET /pipelines：已注册的流水线；`active` 是前端下拉的默认选中项（固定为默认流水线）。
 #[utoipa::path(
     get,
     summary = "已注册的翻译流水线",
@@ -73,7 +70,7 @@ pub async fn list_pipelines(
             configured,
         });
     }
-    let active = resolve_pipeline_name(None, &state.config.active_pipeline)?;
+    let active = resolve_pipeline_name(None)?;
     Ok(ApiResponse::success_with(PipelineListResponse {
         active,
         items,
@@ -107,8 +104,8 @@ pub async fn glossary(
         .await?
         .ok_or_else(|| AppError::NotFound("novel_not_found".into()))?;
 
-    let pipeline = resolve_pipeline_name(query.pipeline.as_deref(), &state.config.active_pipeline)?;
-    // 名称已经校验过；万一是配置指向了未注册的流水线，按“没有术语”处理而不是让请求失败
+    let pipeline = resolve_pipeline_name(query.pipeline.as_deref())?;
+    // 名称已经校验过；按“没有术语”处理而不是让请求失败
     let terms = match default_registry().get_if_registered(&pipeline) {
         Some(executor) => executor
             .analysis_terms(&state.db, &novel_id)

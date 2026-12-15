@@ -110,13 +110,11 @@ pub async fn run_job(
 
 /// 按任务登记的名称找出执行器。
 ///
-/// 名称由 [`pipeline_name_for_job`] 统一给出：登记名已注册就用它，否则回退配置的
-/// `active_pipeline`，再不行退默认流水线名。注册表里查得到才执行，查不到返回 `None`——
-/// 这种任务只能标为失败。
+/// 名称由 [`pipeline_name_for_job`] 统一给出：登记名已注册就用它，否则退默认流水线名。
+/// 注册表里查得到才执行，查不到返回 `None`——这种任务只能标为失败。
 pub fn resolve_job_pipeline(
     registry: &crate::pipeline::PipelineRegistry,
     job_pipeline_name: &str,
-    active_pipeline: &str,
 ) -> Option<Arc<dyn TranslationPipeline>> {
     let stored = job_pipeline_name.trim();
     if !stored.is_empty() && registry.get_if_registered(stored).is_none() {
@@ -124,15 +122,14 @@ pub fn resolve_job_pipeline(
         tracing::warn!(
             pipeline = stored,
             available = ?registry.names(),
-            "unknown pipeline on job, falling back to the active pipeline"
+            "unknown pipeline on job, falling back to the default pipeline"
         );
     }
-    let name = pipeline_name_for_job(job_pipeline_name, active_pipeline);
+    let name = pipeline_name_for_job(job_pipeline_name);
     let pipeline = registry.get_if_registered(&name);
     if pipeline.is_none() {
         tracing::warn!(
             job_pipeline = stored,
-            active_pipeline = active_pipeline.trim(),
             resolved = %name,
             available = ?registry.names(),
             "resolved pipeline is not registered, job cannot run"
@@ -182,13 +179,10 @@ async fn run_job_inner(
     };
 
     // 按任务登记的流水线解析执行器
-    let Some(pipeline) =
-        resolve_job_pipeline(&registry, &job.pipeline_name, &config.active_pipeline)
-    else {
+    let Some(pipeline) = resolve_job_pipeline(&registry, &job.pipeline_name) else {
         tracing::error!(
             job_id,
             pipeline = %job.pipeline_name,
-            active_pipeline = %config.active_pipeline,
             "no usable pipeline for job, marking it failed"
         );
         let now = chrono::Utc::now().timestamp();
@@ -536,7 +530,9 @@ mod recover_tests {
 mod run_job_tests {
     use super::*;
     use crate::llm_client::LlmClient;
-    use crate::pipeline::{PipelineRegistry, PipelineRunContext, TranslationPipeline};
+    use crate::pipeline::{
+        DEFAULT_PIPELINE_NAME, PipelineRegistry, PipelineRunContext, TranslationPipeline,
+    };
     use crate::test_support::{
         dummy_llm_and_config, insert_novel, insert_premium_job, setup_test_db,
     };
@@ -738,14 +734,12 @@ mod run_job_tests {
 
     impl Fixture {
         /// 注册表里有 `bootstrap_qa` 桩，`with_window` 决定是否再注册 `jsonl_window` 桩。
-        async fn new(active_pipeline: &str, with_window: bool, window_outcome: Outcome) -> Self {
+        async fn new(with_window: bool, window_outcome: Outcome) -> Self {
             let db = setup_test_db().await;
             let novel_id = format!("n_{}", Uuid::now_v7());
             insert_novel(&db, &novel_id).await;
             let (llm, config) = dummy_llm_and_config();
             let resolver = Arc::new(ProviderResolver::fixed(Arc::clone(&llm)));
-            let mut config = (*config).clone();
-            config.active_pipeline = active_pipeline.to_owned();
 
             let (bootstrap, _bootstrap_analysis, _bootstrap_clear) =
                 RecordingPipeline::new("bootstrap_qa", Arc::default(), Outcome::Ok);
@@ -761,7 +755,7 @@ mod run_job_tests {
             Self {
                 db,
                 novel_id,
-                config: Arc::new(config),
+                config,
                 resolver,
                 llm,
                 registry: Arc::new(registry),
@@ -826,7 +820,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn a_job_runs_the_pipeline_registered_on_it() {
-        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let fixture = Fixture::new(true, Outcome::Ok).await;
         let job_id = fixture.job("jsonl_window").await;
 
         fixture.run(&job_id).await;
@@ -841,8 +835,8 @@ mod run_job_tests {
     }
 
     #[tokio::test]
-    async fn empty_or_unknown_names_fall_back_to_the_active_pipeline() {
-        let fixture = Fixture::new("jsonl_window", true, Outcome::Ok).await;
+    async fn empty_or_unknown_names_fall_back_to_the_default_pipeline() {
+        let fixture = Fixture::new(true, Outcome::Ok).await;
 
         let blank = fixture.job("  ").await;
         fixture.run(&blank).await;
@@ -854,16 +848,17 @@ mod run_job_tests {
 
         assert_eq!(
             fixture.window_calls.lock().await.len(),
-            2,
-            "两个任务都由 active_pipeline 兜底执行"
+            0,
+            "兜底走默认流水线，不应该乱跑注册表里的其他流水线"
         );
-        assert!(fixture.bootstrap_calls.lock().await.is_empty());
+        assert_eq!(fixture.bootstrap_calls.lock().await.len(), 2, "两个任务都由默认流水线兜底执行");
     }
 
     #[tokio::test]
     async fn a_job_without_any_usable_pipeline_is_marked_failed() {
-        // 配置指向一个没有注册的流水线，注册表里也没有 jsonl_window
-        let fixture = Fixture::new("custom_pipe_v2", false, Outcome::Ok).await;
+        // 注册表里连默认流水线都没有：任何登记名都解析不出执行器
+        let mut fixture = Fixture::new(false, Outcome::Ok).await;
+        fixture.registry = Arc::new(PipelineRegistry::new());
 
         let named = fixture.job("custom_pipe_v2").await;
         fixture.run(&named).await;
@@ -881,7 +876,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn a_job_that_is_not_queued_is_left_alone() {
-        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let fixture = Fixture::new(true, Outcome::Ok).await;
         let job_id = format!("j_{}", Uuid::now_v7());
         insert_premium_job(
             &fixture.db,
@@ -903,12 +898,12 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn failing_and_panicking_runs_mark_the_job_failed_without_killing_the_worker() {
-        let failing = Fixture::new("bootstrap_qa", true, Outcome::Err).await;
+        let failing = Fixture::new(true, Outcome::Err).await;
         let job_id = failing.job("jsonl_window").await;
         failing.run(&job_id).await;
         assert_eq!(failing.status(&job_id).await, premium_job_status::FAILED);
 
-        let panicking = Fixture::new("bootstrap_qa", true, Outcome::Panic).await;
+        let panicking = Fixture::new(true, Outcome::Panic).await;
         let job_id = panicking.job("jsonl_window").await;
         panicking.run(&job_id).await;
         assert_eq!(panicking.status(&job_id).await, premium_job_status::FAILED);
@@ -916,7 +911,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn a_job_cancelled_while_running_is_not_overwritten() {
-        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let mut fixture = Fixture::new(false, Outcome::Ok).await;
         let mut registry = PipelineRegistry::new();
         registry.register(CancelledElsewherePipeline {
             db: fixture.db.clone(),
@@ -986,7 +981,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn an_analyze_job_only_asks_the_pipeline_for_its_analysis_stage() {
-        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let fixture = Fixture::new(true, Outcome::Ok).await;
         let job_id = fixture.job("jsonl_window").await;
         let fixture = fixture.with_mode(&job_id, "analyze").await;
 
@@ -1007,7 +1002,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn a_missing_or_unknown_mode_runs_as_a_plain_translation() {
-        let fixture = Fixture::new("bootstrap_qa", true, Outcome::Ok).await;
+        let fixture = Fixture::new(true, Outcome::Ok).await;
         let plain = fixture.job("jsonl_window").await;
         let odd = fixture.job("jsonl_window").await;
         let fixture = fixture.with_mode(&odd, "fast").await;
@@ -1027,7 +1022,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn a_retranslate_job_clears_the_old_translation_before_the_pipeline_runs() {
-        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let mut fixture = Fixture::new(false, Outcome::Ok).await;
         let (story_id, skipped_id) = seed_translated_chapters(&fixture).await;
         let events: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut registry = PipelineRegistry::new();
@@ -1063,7 +1058,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn a_retranslate_job_cancelled_before_it_starts_keeps_the_translation() {
-        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let mut fixture = Fixture::new(false, Outcome::Ok).await;
         let (story_id, _skipped_id) = seed_translated_chapters(&fixture).await;
         let events: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut registry = PipelineRegistry::new();
@@ -1122,7 +1117,7 @@ mod run_job_tests {
 
     #[tokio::test]
     async fn a_failed_clear_marks_the_job_failed_without_running_or_losing_the_translation() {
-        let mut fixture = Fixture::new("bootstrap_qa", false, Outcome::Ok).await;
+        let mut fixture = Fixture::new(false, Outcome::Ok).await;
         let (story_id, _skipped_id) = seed_translated_chapters(&fixture).await;
         let ran = Arc::new(AtomicBool::new(false));
         let mut registry = PipelineRegistry::new();
@@ -1147,33 +1142,24 @@ mod run_job_tests {
     }
 
     #[test]
-    fn resolve_job_pipeline_prefers_the_registered_name_then_the_active_one() {
+    fn resolve_job_pipeline_prefers_the_registered_name_then_the_default_one() {
         let empty = PipelineRegistry::new();
         assert!(
-            resolve_job_pipeline(&empty, "", "").is_none(),
-            "空注册表、空配置：没有可用的执行器"
+            resolve_job_pipeline(&empty, "").is_none(),
+            "空注册表：没有可用的执行器"
         );
 
         let registry = crate::pipeline::default_registry();
-        let picked = |job: &str, active: &str| {
-            resolve_job_pipeline(&registry, job, active).map(|pipeline| pipeline.name())
+        let picked = |job: &str| {
+            resolve_job_pipeline(&registry, job).map(|pipeline| pipeline.name())
         };
-        assert_eq!(picked("jsonl_window", "bootstrap_qa"), Some("jsonl_window"));
-        assert_eq!(
-            picked("  jsonl_window  ", "bootstrap_qa"),
-            Some("jsonl_window")
-        );
-        assert_eq!(picked("", "jsonl_window"), Some("jsonl_window"));
-        assert_eq!(picked("   ", " jsonl_window "), Some("jsonl_window"));
-        assert_eq!(picked("retired", "bootstrap_qa"), Some("bootstrap_qa"));
-        assert_eq!(picked("retired", "also-retired"), None);
-        assert_eq!(
-            picked("retired", ""),
-            Some("bootstrap_qa"),
-            "两者都不可用：注册表里有默认流水线时用它兜底"
-        );
+        assert_eq!(picked("jsonl_window"), Some("jsonl_window"));
+        assert_eq!(picked("  jsonl_window  "), Some("jsonl_window"));
+        assert_eq!(picked(""), Some(DEFAULT_PIPELINE_NAME), "空登记名退默认流水线");
+        assert_eq!(picked("   "), Some(DEFAULT_PIPELINE_NAME));
+        assert_eq!(picked("retired"), Some(DEFAULT_PIPELINE_NAME), "已下线的登记名退默认流水线");
         assert!(
-            resolve_job_pipeline(&empty, "retired", "").is_none(),
+            resolve_job_pipeline(&empty, "retired").is_none(),
             "注册表没有默认流水线时，不可用的名称仍然没有执行器"
         );
     }

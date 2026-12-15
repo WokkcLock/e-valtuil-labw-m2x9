@@ -30,7 +30,7 @@ pub struct PipelineItem {
 /// GET /pipelines 的响应。
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PipelineListResponse {
-    /// 服务的默认流水线：请求不指定 `pipeline_name` 时用它
+    /// 默认选中的流水线名（固定为 `bootstrap_qa`）：前端新建任务时的默认下拉项
     pub active: String,
     /// 已注册的流水线，按名称排序
     pub items: Vec<PipelineItem>,

@@ -8,6 +8,7 @@ use crate::state::AppState;
 
 pub fn llm_routes() -> Router<AppState> {
     Router::new()
+        .route("/llm/api-types", get(handlers::list_api_types))
         .route(
             "/llm/providers",
             get(handlers::list_providers).post(handlers::create_provider),

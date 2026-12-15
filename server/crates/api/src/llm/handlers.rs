@@ -17,7 +17,7 @@ use super::models::*;
 use crate::auth::middleware::AuthUser;
 use crate::state::AppState;
 use common::audit::{AuditEntry, log_audit};
-use common::config::{LlmModelConfig, LlmProviderConfig, ProviderKind};
+use common::config::{LlmApiTypes, LlmModelConfig, LlmProviderConfig, ProviderKind};
 use common::entities::{user_llm_providers as P, user_pipeline_bindings as B};
 use common::error::{ApiResponse, AppError, AppResult};
 use common::user_llm::{mask_secret, model_options, provider_config_from_row};
@@ -25,12 +25,23 @@ use translate::llm_client::{LlmClient, LlmMessage, LlmRequest};
 use translate::pipeline::default_registry;
 
 /// 请求体 + 明文 key → 可入库的 provider 配置（含基本校验）。省略的字段取与 TOML 相同的默认值。
-fn build_config(body: &ProviderBody, api_key: String) -> AppResult<LlmProviderConfig> {
+fn build_config(
+    body: &ProviderBody,
+    api_key: String,
+    api_types: &LlmApiTypes,
+) -> AppResult<LlmProviderConfig> {
     let kind = if body.kind.trim().is_empty() {
         ProviderKind::default()
     } else {
         ProviderKind::parse(body.kind.trim()).map_err(|e| AppError::BadRequest(e.to_string()))?
     };
+    // 类型开关（[llm.api_types]）在接口层就拦住，避免存进一条永远跑不起来的 provider
+    if !api_types.is_enabled(kind) {
+        return Err(AppError::BadRequest(format!(
+            "api_type_disabled: provider 类型「{}」已在配置 [llm.api_types] 中关闭",
+            kind.as_str()
+        )));
+    }
     let mut models = HashMap::new();
     for (model, raw) in &body.models {
         let cfg: LlmModelConfig = serde_json::from_value(raw.clone())
@@ -54,8 +65,6 @@ fn build_config(body: &ProviderBody, api_key: String) -> AppResult<LlmProviderCo
         default_model: body.default_model.trim().to_owned(),
         default_temperature: body.default_temperature.unwrap_or(0.3),
         models,
-        bootstrap_segment_size: body.bootstrap_segment_size.unwrap_or(20_000),
-        translation_segment_size: body.translation_segment_size.unwrap_or(10_000),
         rate_limit_per_min: body.rate_limit_per_min,
         max_concurrency: body.max_concurrency,
     };
@@ -88,8 +97,6 @@ fn active_model(
         default_model: Set(cfg.default_model.clone()),
         default_temperature: Set(cfg.default_temperature),
         models_json: Set(serde_json::to_string(&cfg.models).unwrap_or_else(|_| "{}".into())),
-        bootstrap_segment_size: Set(cfg.bootstrap_segment_size as i64),
-        translation_segment_size: Set(cfg.translation_segment_size as i64),
         rate_limit_per_min: Set(cfg.rate_limit_per_min.map(|v| v as i64)),
         max_concurrency: Set(cfg.max_concurrency.map(|v| v as i64)),
         created_at: Set(existing.map(|(_, c)| c).unwrap_or(now)),
@@ -133,7 +140,11 @@ async fn bindings_for_user(db: &DatabaseConnection, user_id: &str) -> AppResult<
         .await?)
 }
 
-fn to_item(row: P::Model, bindings: Vec<ProviderBindingRef>) -> AppResult<ProviderItem> {
+fn to_item(
+    row: P::Model,
+    bindings: Vec<ProviderBindingRef>,
+    api_types: &LlmApiTypes,
+) -> AppResult<ProviderItem> {
     let cfg = provider_config_from_row(&row)?;
     let model_options = model_options(&cfg);
     let models = cfg
@@ -145,6 +156,7 @@ fn to_item(row: P::Model, bindings: Vec<ProviderBindingRef>) -> AppResult<Provid
         id: row.id,
         name: row.name,
         kind: row.kind,
+        enabled: api_types.is_enabled(cfg.kind),
         base_url: row.base_url,
         api_key_masked: mask_secret(&row.api_key),
         chat_path: row.chat_path,
@@ -154,8 +166,6 @@ fn to_item(row: P::Model, bindings: Vec<ProviderBindingRef>) -> AppResult<Provid
         default_model: row.default_model,
         default_temperature: row.default_temperature,
         models,
-        bootstrap_segment_size: cfg.bootstrap_segment_size,
-        translation_segment_size: cfg.translation_segment_size,
         rate_limit_per_min: cfg.rate_limit_per_min,
         max_concurrency: cfg.max_concurrency,
         model_options,
@@ -208,9 +218,30 @@ pub async fn list_providers(State(state): State<AppState>, auth_user: AuthUser) 
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let refs = by_provider.remove(&row.id).unwrap_or_default();
-        items.push(to_item(row, refs)?);
+        items.push(to_item(row, refs, &state.config.llm_api_types)?);
     }
     Ok(ApiResponse::success_with(ProviderListResponse { items }))
+}
+
+/// GET /llm/api-types：配置 `[llm.api_types]` 里各 provider 接口类型的开关，设置页据此决定「类型」下拉有哪些选项。
+#[utoipa::path(
+    get,
+    summary = "provider 接口类型开关",
+    path = "/api/v1/llm/api-types",
+    responses((status = 200, description = "全部接口类型及其是否开启", body = ApiTypeListResponse)),
+    tag = "LLM 配置",
+    security(("session" = [])),
+)]
+pub async fn list_api_types(
+    State(state): State<AppState>,
+    _auth_user: AuthUser,
+) -> AppResult<Response> {
+    let api_types = &state.config.llm_api_types;
+    let items = LlmApiTypes::KINDS
+        .iter()
+        .map(|kind| ApiTypeItem { kind: kind.as_str().to_owned(), enabled: api_types.is_enabled(*kind) })
+        .collect();
+    Ok(ApiResponse::success_with(ApiTypeListResponse { items }))
 }
 
 /// POST /llm/providers：新建 provider。
@@ -240,12 +271,12 @@ pub async fn create_provider(
         return Err(AppError::BadRequest("api_key is required".into()));
     }
     ensure_name_free(&state.db, &uid, body.name.trim(), None).await?;
-    let cfg = build_config(&body, body.api_key.trim().to_owned())?;
+    let cfg = build_config(&body, body.api_key.trim().to_owned(), &state.config.llm_api_types)?;
     let row = active_model(None, &uid, &body, &cfg, chrono::Utc::now().timestamp())
         .insert(&state.db)
         .await?;
     audit(&state, &uid, "llm_provider_create", &row.id).await;
-    Ok(ApiResponse::success_with(to_item(row, vec![])?))
+    Ok(ApiResponse::success_with(to_item(row, vec![], &state.config.llm_api_types)?))
 }
 
 /// PUT /llm/providers/{id}：全量更新（api_key 留空 = 沿用）。
@@ -280,7 +311,7 @@ pub async fn update_provider(
     } else {
         body.api_key.trim().to_owned()
     };
-    let cfg = build_config(&body, api_key)?;
+    let cfg = build_config(&body, api_key, &state.config.llm_api_types)?;
     let created_at = existing.created_at;
     let bindings = bindings_for_user(&state.db, &uid)
         .await?
@@ -292,7 +323,7 @@ pub async fn update_provider(
         .update(&state.db)
         .await?;
     audit(&state, &uid, "llm_provider_update", &row.id).await;
-    Ok(ApiResponse::success_with(to_item(row, bindings)?))
+    Ok(ApiResponse::success_with(to_item(row, bindings, &state.config.llm_api_types)?))
 }
 
 /// DELETE /llm/providers/{id}：被装载中的 provider 不能删（先解除装载）。
@@ -350,6 +381,17 @@ pub async fn test_provider(
 ) -> AppResult<Response> {
     let row = owned_provider(&state.db, &auth_user.user.id, &id).await?;
     let cfg = provider_config_from_row(&row)?;
+    if !state.config.llm_api_types.is_enabled(cfg.kind) {
+        return Ok(ApiResponse::success_with(TestResponse {
+            ok: false,
+            model: cfg.default_model.clone(),
+            latency_ms: None,
+            error: Some(format!(
+                "api_type_disabled: 这条 provider 的接口类型「{}」已在配置 [llm.api_types] 中关闭",
+                cfg.kind.as_str()
+            )),
+        }));
+    }
     let budget = Duration::from_secs(cfg.timeout_seconds + 5);
     let model = cfg.default_model.clone();
     let client = LlmClient::with_provider_default_model(cfg);
@@ -404,7 +446,7 @@ pub async fn list_bindings(State(state): State<AppState>, auth_user: AuthUser) -
     request_body(content = PutBindingsBody, description = "每个槽位用哪条 provider 的哪个 model"),
     responses(
         (status = 200, description = "替换后的装载记录", body = BindingListResponse),
-        (status = 400, description = "流水线未注册 / 槽位不存在 / 槽位重复"),
+        (status = 400, description = "流水线未注册 / 槽位不存在 / 槽位重复 / provider 类型已在配置中关闭"),
         (status = 404, description = "provider 不存在"),
     ),
     tag = "LLM 配置",
@@ -442,7 +484,15 @@ pub async fn put_bindings(
         inputs.push((slot.key, item.provider_id, model));
     }
     for (_, provider_id, _) in &inputs {
-        owned_provider(&state.db, &uid, provider_id).await?;
+        let provider = owned_provider(&state.db, &uid, provider_id).await?;
+        let kind = ProviderKind::parse(&provider.kind).map_err(|e| AppError::BadRequest(e.to_string()))?;
+        if !state.config.llm_api_types.is_enabled(kind) {
+            return Err(AppError::BadRequest(format!(
+                "api_type_disabled: provider「{}」的接口类型「{}」已在配置 [llm.api_types] 中关闭，不能装载",
+                provider.name,
+                kind.as_str()
+            )));
+        }
     }
 
     let now = chrono::Utc::now().timestamp();

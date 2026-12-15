@@ -34,8 +34,8 @@ pub struct Config {
     pub rate_limit_upload_per_min: u32,
     pub rate_limit_translate_per_min: u32,
     pub translation_target_language: String,
-    /// 当前启用的翻译流水线名称（对应 `translate::pipeline` 注册名，默认 `bootstrap_qa`）
-    pub active_pipeline: String,
+    /// 设置页允许创建 / 装载的 provider 接口类型开关（TOML `[llm.api_types]`）
+    pub llm_api_types: LlmApiTypes,
     pub app_cors_allow_any: bool,
     /// premium 翻译 worker 数量
     pub premium_worker_count: usize,
@@ -43,13 +43,53 @@ pub struct Config {
     pub log_file: String,
 }
 
-/// provider 类型。序列化用 snake_case（`openai_chat` / `openai_responses`），与 TOML 的 `type` 一致。
+/// provider 类型。序列化用 snake_case（`openai_chat` / `openai_responses` / `anthropic`），与 TOML 的 `type` 一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     #[default]
     OpenaiChat,
     OpenaiResponses,
+    Anthropic,
+}
+
+/// `[llm.api_types]`：设置页允许创建 / 装载的 provider 接口类型开关。
+///
+/// 只是开关，不代表对应 provider 已实现（目前只有 `openai_chat` 有实现，其余类型开关打开后
+/// 调用会得到明确的「未实现」错误）。默认只开 `openai_chat`；未知键直接报错，避免拼写错误被静默忽略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmApiTypes {
+    pub openai_chat: bool,
+    pub openai_responses: bool,
+    pub anthropic: bool,
+}
+
+impl Default for LlmApiTypes {
+    fn default() -> Self {
+        Self {
+            openai_chat: true,
+            openai_responses: false,
+            anthropic: false,
+        }
+    }
+}
+
+impl LlmApiTypes {
+    /// 全部接口类型，顺序固定（设置页下拉与 `GET /llm/api-types` 用）。
+    pub const KINDS: [ProviderKind; 3] = [
+        ProviderKind::OpenaiChat,
+        ProviderKind::OpenaiResponses,
+        ProviderKind::Anthropic,
+    ];
+
+    pub fn is_enabled(&self, kind: ProviderKind) -> bool {
+        match kind {
+            ProviderKind::OpenaiChat => self.openai_chat,
+            ProviderKind::OpenaiResponses => self.openai_responses,
+            ProviderKind::Anthropic => self.anthropic,
+        }
+    }
 }
 
 /// model 支持的 response_format 能力上限。默认 None（不支持）。
@@ -72,8 +112,9 @@ impl ProviderKind {
         match value {
             "openai_chat" => Ok(Self::OpenaiChat),
             "openai_responses" => Ok(Self::OpenaiResponses),
+            "anthropic" => Ok(Self::Anthropic),
             other => Err(anyhow::anyhow!(
-                "unsupported provider type: {other} (expected openai_chat/openai_responses)"
+                "unsupported provider type: {other} (expected openai_chat/openai_responses/anthropic)"
             )),
         }
     }
@@ -82,6 +123,7 @@ impl ProviderKind {
         match self {
             Self::OpenaiChat => "openai_chat",
             Self::OpenaiResponses => "openai_responses",
+            Self::Anthropic => "anthropic",
         }
     }
 }
@@ -117,13 +159,6 @@ pub struct LlmProviderConfig {
     pub default_temperature: f32,
     #[serde(default)]
     pub models: HashMap<String, LlmModelConfig>,
-    /// bootstrap 一次 LLM 调用的参考文本大小（scalar 数），
-    /// 按 section 累积逼近但不超过此值。与模型上下文窗口相关，留有余量。
-    #[serde(default = "default_bootstrap_segment_size")]
-    pub bootstrap_segment_size: usize,
-    /// 翻译 segment 目标大小（scalar 数）；翻译输出规模相关，默认 10000
-    #[serde(default = "default_translation_segment_size")]
-    pub translation_segment_size: usize,
     /// 每分钟允许的 LLM 请求总数，None 则不限流
     #[serde(default)]
     pub rate_limit_per_min: Option<u32>,
@@ -167,11 +202,6 @@ pub struct LlmModelConfig {
     /// model 级自定义 HTTP 请求头模板（大小写不敏感合并覆盖 provider 级 `headers`；设为 `""` 可取消继承）
     #[serde(default)]
     pub headers: HashMap<String, String>,
-    #[serde(default)]
-    pub bootstrap_segment_size: Option<usize>,
-    /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级
-    #[serde(default)]
-    pub translation_segment_size: Option<usize>,
     /// model 支持的 response_format 能力上限，默认 None
     #[serde(default)]
     pub response_format: ResponseFormatTier,
@@ -234,7 +264,7 @@ impl Config {
             rate_limit_upload_per_min: raw.rate_limit_upload_per_min,
             rate_limit_translate_per_min: raw.rate_limit_translate_per_min,
             translation_target_language: raw.translation_target_language,
-            active_pipeline: raw.active_pipeline,
+            llm_api_types: raw.llm.api_types,
             app_cors_allow_any: raw.app_cors_allow_any,
             premium_worker_count: raw.premium_worker_count,
             log_file: raw.log_file,
@@ -341,7 +371,7 @@ impl LlmConfig {
     }
 
     /// 构造仅用于翻译引擎 `PipelineRunContext` 的最小 `Config`（不依赖任何 Web/SMTP 项）。
-    pub fn to_translation_config(&self, active_provider: &str, active_pipeline: &str) -> Result<Config> {
+    pub fn to_translation_config(&self, active_provider: &str) -> Result<Config> {
         if !self.providers.contains_key(active_provider) {
             anyhow::bail!("active_provider '{}' not found in LlmConfig", active_provider);
         }
@@ -374,7 +404,7 @@ impl LlmConfig {
             rate_limit_upload_per_min: default_rate_limit_upload_per_min(),
             rate_limit_translate_per_min: default_rate_limit_translate_per_min(),
             translation_target_language: self.translation_target_language.clone(),
-            active_pipeline: active_pipeline.to_string(),
+            llm_api_types: LlmApiTypes::default(),
             app_cors_allow_any: true,
             premium_worker_count: 1,
             log_file: default_log_file(),
@@ -405,8 +435,6 @@ fn parse_providers(
                 LlmModelConfig {
                     extra_params,
                     headers: m.headers,
-                    bootstrap_segment_size: m.bootstrap_segment_size,
-                    translation_segment_size: m.translation_segment_size,
                     response_format: m.response_format,
                 },
             );
@@ -423,8 +451,6 @@ fn parse_providers(
                 stream: p.stream,
                 default_model: p.default_model,
                 default_temperature: p.default_temperature,
-                bootstrap_segment_size: p.bootstrap_segment_size,
-                translation_segment_size: p.translation_segment_size,
                 rate_limit_per_min: p.rate_limit_per_min,
                 max_concurrency: p.max_concurrency,
                 models,
@@ -500,8 +526,9 @@ struct RawConfig {
     rate_limit_translate_per_min: u32,
     #[serde(default = "default_translation_target_language")]
     translation_target_language: String,
-    #[serde(default = "default_active_pipeline")]
-    active_pipeline: String,
+    /// `[llm]` 段：Web 服务只读 `api_types`；段内的 `active_provider` / `[providers.*]` 只给 bench 用，这里忽略。
+    #[serde(default)]
+    llm: RawLlmSection,
     #[serde(default = "default_false")]
     app_cors_allow_any: bool,
     /// premium 翻译 worker 数量，默认 2
@@ -545,11 +572,6 @@ struct RawProviderConfig {
     default_model: String,
     #[serde(default = "default_temperature")]
     default_temperature: f32,
-    /// bootstrap 单次调用参考文本大小（scalar 数），留余量约为上下文窗口的 30-40%
-    #[serde(default = "default_bootstrap_segment_size")]
-    bootstrap_segment_size: usize,
-    #[serde(default = "default_translation_segment_size")]
-    translation_segment_size: usize,
     /// 每分钟允许的 LLM 请求总数，不配置则不限流
     rate_limit_per_min: Option<u32>,
     /// 同时进行的最大 LLM 请求数
@@ -559,14 +581,18 @@ struct RawProviderConfig {
     models: HashMap<String, RawModelConfig>,
 }
 
+/// `backend-config.toml` 的 `[llm]` 段在 Web 服务侧只认 `api_types`。
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawLlmSection {
+    #[serde(default)]
+    api_types: LlmApiTypes,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawModelConfig {
     extra_params: Option<toml::Value>,
     #[serde(default)]
     headers: HashMap<String, String>,
-    bootstrap_segment_size: Option<usize>,
-    /// model 级翻译段大小覆盖（scalar 数）；None 则回退 provider 级 translation_segment_size
-    translation_segment_size: Option<usize>,
     #[serde(default)]
     response_format: ResponseFormatTier,
 }
@@ -616,13 +642,6 @@ fn default_cache_l1_ttl_seconds() -> u64 {
 fn default_section_split_target_scalar_count() -> i32 {
     400
 }
-/// 128k context window 约留 30% 给 segment，约 40k scalar（1 汉字 ≈ 1.5 token）
-fn default_bootstrap_segment_size() -> usize {
-    20_000
-}
-fn default_translation_segment_size() -> usize {
-    10000
-}
 fn default_upload_max_mb() -> u64 {
     50
 }
@@ -637,9 +656,6 @@ fn default_rate_limit_translate_per_min() -> u32 {
 }
 fn default_translation_target_language() -> String {
     "Chinese Simplified".into()
-}
-fn default_active_pipeline() -> String {
-    "bootstrap_qa".into()
 }
 fn default_llm_active_provider() -> String {
     "default".into()

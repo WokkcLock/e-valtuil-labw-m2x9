@@ -15,9 +15,9 @@ const provider: LlmProvider = {
   id: 'lp1', name: '我的豆包', kind: 'openai_chat', base_url: 'https://x/v1', api_key_masked: '1234',
   chat_path: '/chat/completions', headers: {}, timeout_seconds: 20, stream: false,
   default_model: 'm1', default_temperature: 0.3, models: { m1: {}, m2: {} },
-  bootstrap_segment_size: 20000, translation_segment_size: 10000,
   rate_limit_per_min: null, max_concurrency: null,
   model_options: ['m1', 'm2'], bindings: [], created_at: 0, updated_at: 0,
+  enabled: true,
 }
 // withFlags=false 模拟旧后端：没有 slots / configured
 function pipelines(configured: boolean, withFlags = true): PipelineInfo[] {
@@ -46,6 +46,9 @@ describe('llm store：provider 与装载', () => {
     let pipelineCalls = 0
     let putBody: unknown = null
     mock.onGet('/llm/providers').reply(() => envelope({ items: [provider] }))
+    mock.onGet('/llm/api-types').reply(() => envelope({ items: [
+      { kind: 'openai_chat', enabled: true }, { kind: 'openai_responses', enabled: false }, { kind: 'anthropic', enabled: false },
+    ] }))
     mock.onGet('/llm/bindings').reply(() => envelope({
       items: [{ pipeline_name: 'bootstrap_qa', slot: 'translate', provider_id: 'lp1', model: null }],
     }))
@@ -63,6 +66,8 @@ describe('llm store：provider 与装载', () => {
 
     await llm.load()
     expect(llm.loaded).toBe(true)
+    expect(llm.kindEnabled('openai_chat')).toBe(true)
+    expect(llm.kindEnabled('anthropic')).toBe(false)
     expect(llm.providerById('lp1')?.model_options).toEqual(['m1', 'm2'])
     expect(llm.providerById('nope')).toBeUndefined()
     expect(llm.bindingOf('bootstrap_qa', 'bootstrap')).toBeNull()

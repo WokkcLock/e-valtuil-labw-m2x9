@@ -44,6 +44,13 @@ translation_target_language = "Chinese Simplified"
 [llm]
 active_provider = "ark"
 
+# 设置页允许新建 / 装载的 provider 接口类型开关。只是开关，不代表已实现：
+# 目前只有 openai_chat 有实现，其余类型打开后能保存，但测连接 / 开任务会提示「未实现」。
+[llm.api_types]
+openai_chat = true
+openai_responses = false
+anthropic = false
+
 [providers.ark]
 type = "openai_chat"
 api_key = "REPLACE_WITH_YOUR_KEY"
@@ -51,23 +58,17 @@ base_url = "https://windhub.cc/v1"
 timeout_seconds = 180
 default_model =  "doubao-seed-2-0-pro-260215"
 default_temperature = 1.0
-bootstrap_segment_size = 20000
 rate_limit_per_min = 8
 max_concurrency = 2
 
 [providers.ark.models."doubao-seed-2-0-lite-260428" ]
-bootstrap_segment_size = 20000
-translation_segment_size = 5000
 extra_params = { temperature = 1.0, max_tokens = 30000, stream = true }
 response_format = "json_schema"
 
 [providers.ark.models."doubao-seed-2-0-pro-260215"]
-bootstrap_segment_size = 20000
-translation_segment_size = 8000
 extra_params = { temperature = 1.0, max_tokens = 30000, stream = true }
 
 [providers.ark.models."deepseek-v3-2-251201"]
-bootstrap_segment_size = 20000
 #extra_params = {}
 
 # Deep nested JSON-style params are supported. Example:

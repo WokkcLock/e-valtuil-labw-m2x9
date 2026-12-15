@@ -24,7 +24,6 @@ use super::models::{
     ListQuery, StartBody, StartResponse, TaskDetail, TaskListItem, TaskListResponse, TaskProgress,
 };
 use crate::auth::middleware::AuthUser;
-use crate::pipeline::handlers::resolve_pipeline_name;
 use crate::state::AppState;
 use common::constants::{chapter_section_status, premium_job_status};
 use common::entities::{chapter_sections as S, novels, translation_jobs as J};
@@ -32,7 +31,7 @@ use common::error::{ApiResponse, AppError, AppResult};
 
 /// POST /tasks：建 job(queued) + enqueue + 去重。
 ///
-/// 流水线：请求里的 `pipeline_name` 必须是已注册的名称；不传或留空时用配置的 `active_pipeline`。
+/// 流水线：请求里的 `pipeline_name` 必填且必须是已注册的名称（见 GET /pipelines）。
 ///
 /// 模式（`mode`，默认 `translate`）：`analyze` 只跑流水线的预分析阶段（所选流水线必须有这一阶段），
 /// `retranslate` 先清空这本书已有的译文再整本重译。
@@ -54,6 +53,18 @@ pub async fn start(
     auth_user: AuthUser,
     axum::Json(body): axum::Json<StartBody>,
 ) -> AppResult<Response> {
+    // 先校验请求体：流水线必须显式指定且已注册（服务没有「当前流水线」配置），再查库
+    let pipeline_name = body
+        .pipeline_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| AppError::BadRequest("pipeline_name is required (see GET /api/v1/pipelines)".into()))?;
+    let pipeline_name = pipeline_name.to_owned();
+    if !translate::pipeline::is_registered(&pipeline_name) {
+        return Err(AppError::BadRequest(format!("unknown_pipeline: {pipeline_name}")));
+    }
+
     // 取 novel 并做归属校验
     let novel = novels::Entity::find_by_id(&body.novel_id)
         .one(&state.db)
@@ -62,10 +73,6 @@ pub async fn start(
     if novel.user_id != auth_user.user.id {
         return Err(AppError::Forbidden("novel_not_owned".into()));
     }
-
-    // 请求显式指定的流水线必须已注册；未指定时沿用配置的 active_pipeline（历史行为，原样记录）
-    let pipeline_name =
-        resolve_pipeline_name(body.pipeline_name.as_deref(), &state.config.active_pipeline)?;
 
     // 流水线的每个 LLM 槽位都必须已装载 provider，否则任务一开跑就会失败；在这里直接拒绝
     if let Some(executor) = translate::pipeline::default_registry().get_if_registered(&pipeline_name) {
@@ -89,7 +96,6 @@ pub async fn start(
     }
 
     // 去重：查同 novel 的活跃 premium job（最新的在前）
-    let active_pipeline = state.config.active_pipeline.trim();
     let active_jobs = J::Entity::find()
         .filter(J::Column::NovelId.eq(&body.novel_id))
         .filter(J::Column::JobKind.eq("premium"))
@@ -107,7 +113,7 @@ pub async fn start(
     // (job_id, 任务当前状态, 任务实际的模式, 是否复用)
     let (job_id, status, job_mode, reused) = match active_jobs
         .iter()
-        .find(|j| pipeline_name_for_job(&j.pipeline_name, active_pipeline) == pipeline_name)
+        .find(|j| pipeline_name_for_job(&j.pipeline_name) == pipeline_name)
     {
         // 同一流水线已有活跃 job：模式兼容就复用，否则它正在做另一件事，不能搭便车
         Some(j) => {
@@ -125,7 +131,7 @@ pub async fn start(
         None if !active_jobs.is_empty() => {
             return Err(AppError::BadRequest(format!(
                 "novel_busy: pipeline '{}' is already running on this novel",
-                pipeline_name_for_job(&active_jobs[0].pipeline_name, active_pipeline)
+                pipeline_name_for_job(&active_jobs[0].pipeline_name)
             )));
         }
         None => {
@@ -250,8 +256,7 @@ pub async fn detail(
     }
 
     let progress = job_progress(&state.db, &job).await?;
-    let pipeline_name =
-        pipeline_name_for_job(&job.pipeline_name, state.config.active_pipeline.trim());
+    let pipeline_name = pipeline_name_for_job(&job.pipeline_name);
     let mode = JobMode::from_stored(&job.mode).as_str().to_owned();
     Ok(ApiResponse::success_with(TaskDetail {
         job_id: job.id,
@@ -298,7 +303,6 @@ pub async fn task_page_list(
     let total = i64::try_from(pager.num_items().await?).unwrap_or(i64::MAX);
     let rows = pager.fetch_page((page - 1) as u64).await?;
     let titles = novel_titles(&state.db, &auth_user.user.id, &rows).await?;
-    let active_pipeline = state.config.active_pipeline.trim();
 
     let items = rows
         .iter()
@@ -307,7 +311,7 @@ pub async fn task_page_list(
             novel_id: job.novel_id.clone(),
             novel_title: titles.get(&job.novel_id).cloned(),
             status: job.status.clone(),
-            pipeline_name: pipeline_name_for_job(&job.pipeline_name, active_pipeline),
+            pipeline_name: pipeline_name_for_job(&job.pipeline_name),
             mode: JobMode::from_stored(&job.mode).as_str().to_owned(),
             created_at: job.created_at,
             updated_at: job.updated_at,

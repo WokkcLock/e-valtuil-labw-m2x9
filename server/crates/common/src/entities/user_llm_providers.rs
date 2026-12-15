@@ -20,8 +20,6 @@ pub struct Model {
     pub default_temperature: f32,
     /// model 级覆盖：JSON 对象，结构同 common::config::LlmModelConfig
     pub models_json: String,
-    pub bootstrap_segment_size: i64,
-    pub translation_segment_size: i64,
     pub rate_limit_per_min: Option<i64>,
     pub max_concurrency: Option<i64>,
     pub created_at: i64,

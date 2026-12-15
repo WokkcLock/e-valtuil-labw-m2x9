@@ -88,20 +88,26 @@ fn main() {
 
         let cfg_arc = Arc::new(cfg);
         // LLM 不再全局配置：每个任务开始时按用户的「流水线装载」组装各槽位的 client
-        let resolver = Arc::new(translate::provider_resolver::ProviderResolver::new());
-        // 每个任务按自己登记的 pipeline_name 从注册表里选流水线；启动时先确认配置的
-        // active_pipeline 确实已注册，因为它是所有兜底路径的终点
+        // 接口类型开关来自配置 [llm.api_types]，装载了被关闭类型的 provider 时任务直接报错
+        let resolver = Arc::new(translate::provider_resolver::ProviderResolver::new(
+            cfg_arc.llm_api_types,
+        ));
+        // 每个任务按自己登记的 pipeline_name 从注册表里选流水线；启动时确认默认流水线已注册，
+        // 因为它是空名 / 已下线名称的兜底终点
         let registry = Arc::new(translate::pipeline::default_registry());
-        let active = match registry.get(&cfg_arc.active_pipeline) {
+        let default = match registry.get(translate::pipeline::DEFAULT_PIPELINE_NAME) {
             Ok(pipeline) => pipeline,
             Err(err) => {
-                tracing::error!(error = %err, "invalid active_pipeline in backend-config.toml");
-                eprintln!("invalid active_pipeline in backend-config.toml: {err}");
+                tracing::error!(error = %err, "default pipeline is not registered");
+                eprintln!("default pipeline is not registered: {err}");
                 std::process::exit(2);
             }
         };
         tracing::info!(
-            active_pipeline = active.name(),
+            default_pipeline = default.name(),
+            openai_chat = cfg_arc.llm_api_types.openai_chat,
+            openai_responses = cfg_arc.llm_api_types.openai_responses,
+            anthropic = cfg_arc.llm_api_types.anthropic,
             registered = ?registry.names(),
             "translation pipelines registered"
         );

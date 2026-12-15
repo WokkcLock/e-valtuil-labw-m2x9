@@ -17,7 +17,7 @@ use api::{ApiDoc, AppState, build_api_router};
 use axum_test::TestServer;
 use axum_test::http::header::COOKIE;
 use axum_test::http::Method;
-use common::config::{Config, LlmProviderConfig};
+use common::config::{Config, LlmApiTypes, LlmProviderConfig};
 use serde_json::Value;
 use translate::llm_client::LlmClient;
 use translate::provider_resolver::ProviderResolver;
@@ -54,7 +54,7 @@ fn test_config() -> Config {
         rate_limit_upload_per_min: 20,
         rate_limit_translate_per_min: 60,
         translation_target_language: "Chinese Simplified".into(),
-        active_pipeline: "bootstrap_qa".into(),
+        llm_api_types: LlmApiTypes::default(),
         app_cors_allow_any: true,
         premium_worker_count: 1,
         log_file: "test.log".into(),
@@ -142,6 +142,7 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         ("/api/v1/novels/{novel_id}/toc", &["get"]),
         ("/api/v1/novels/{novel_id}/glossary", &["get"]),
         ("/api/v1/pipelines", &["get"]),
+        ("/api/v1/llm/api-types", &["get"]),
         ("/api/v1/llm/providers", &["get", "post"]),
         ("/api/v1/llm/providers/{id}", &["put", "delete"]),
         ("/api/v1/llm/providers/{id}/test", &["post"]),
@@ -328,13 +329,14 @@ impl Drop for TestAppHarness {
     }
 }
 
-async fn spawn_isolated_harness(active_pipeline: &str) -> TestAppHarness {
-    spawn_isolated_harness_with(active_pipeline, fixed_resolver()).await
+async fn spawn_isolated_harness() -> TestAppHarness {
+    spawn_isolated_harness_with(fixed_resolver(), LlmApiTypes::default()).await
 }
 
+/// `api_types` 同时决定 provider 开关在接口层（`state.config.llm_api_types`）和装载层（resolver）的行为。
 async fn spawn_isolated_harness_with(
-    active_pipeline: &str,
     resolver: Arc<ProviderResolver>,
+    api_types: LlmApiTypes,
 ) -> TestAppHarness {
     let id = uuid::Uuid::now_v7();
     let root = std::env::temp_dir().join(format!("elab_api_e2e_{id}"));
@@ -352,7 +354,7 @@ async fn spawn_isolated_harness_with(
     let mut cfg = test_config();
     cfg.upload_dir = upload_dir.to_string_lossy().into();
     cfg.cover_dir = cover_dir.to_string_lossy().into();
-    cfg.active_pipeline = active_pipeline.to_string();
+    cfg.llm_api_types = api_types;
 
     let queue = Arc::new(JobQueue::spawn(1, |_id| async {}));
     let cancel_registry: CancelRegistry = Arc::new(tokio::sync::RwLock::new(Default::default()));
@@ -540,7 +542,7 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         QueryOrder,
     };
 
-    let harness = spawn_isolated_harness("custom_pipe_v2").await;
+    let harness = spawn_isolated_harness().await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "owner@example.com").await;
     let (_other_id, other_cookie) =
@@ -760,7 +762,7 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         .server()
         .post("/api/v1/tasks")
         .add_header(COOKIE, owner_cookie.as_str())
-        .json(&serde_json::json!({ "novel_id": novel_id }))
+        .json(&serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa" }))
         .await;
     start_resp.assert_status_ok();
     let start_json: Value = start_resp.json();
@@ -769,7 +771,7 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         .expect("job_id in start response")
         .to_string();
     assert_eq!(start_json["data"]["mode"], "translate");
-    assert_eq!(start_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(start_json["data"]["pipeline_name"], "bootstrap_qa");
     assert_eq!(start_json["data"]["reused"], false);
 
     // Seed 2 chapter_sections (1 translated, 1 untranslated). 只有没登记流水线名称的老任务才会去数它们。
@@ -805,7 +807,7 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         .await;
     detail_named.assert_status_ok();
     let dn_json: Value = detail_named.json();
-    assert_eq!(dn_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(dn_json["data"]["pipeline_name"], "bootstrap_qa");
     assert_eq!(dn_json["data"]["mode"], "translate");
     assert_eq!(
         dn_json["data"]["progress"],
@@ -830,8 +832,8 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
     detail_fallback.assert_status_ok();
     let df_json: Value = detail_fallback.json();
     assert_eq!(
-        df_json["data"]["pipeline_name"], "custom_pipe_v2",
-        "展示时按配置的 active_pipeline 解析空名称"
+        df_json["data"]["pipeline_name"], "bootstrap_qa",
+        "展示时空名称退默认流水线"
     );
     assert_eq!(df_json["data"]["progress"]["unit"], "block");
     assert_eq!(df_json["data"]["progress"]["total"], 2);
@@ -859,7 +861,7 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
         .await;
     detail_direct.assert_status_ok();
     let dd_json: Value = detail_direct.json();
-    assert_eq!(dd_json["data"]["pipeline_name"], "custom_pipe_v2");
+    assert_eq!(dd_json["data"]["pipeline_name"], "bootstrap_qa");
     assert_eq!(
         dd_json["data"]["progress"],
         serde_json::json!({ "unit": "chapter", "done": 7, "total": 10 })
@@ -913,7 +915,10 @@ async fn upload_epub_extracts_doc_ir_assets_skips_sections_and_cleans_on_delete(
 /// 设置页契约：provider CRUD、流水线装载、以及「未装载就不能开任务」。
 #[tokio::test]
 async fn llm_settings_providers_bindings_and_pipeline_configuration() {
-    let harness = spawn_isolated_harness_with("bootstrap_qa", Arc::new(ProviderResolver::new()))
+    let harness = spawn_isolated_harness_with(
+        Arc::new(ProviderResolver::new(LlmApiTypes::default())),
+        LlmApiTypes::default(),
+    )
         .await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "llm@example.com").await;
@@ -1131,12 +1136,14 @@ async fn llm_settings_providers_bindings_and_pipeline_configuration() {
     assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
 }
 
+/// 任务必须显式登记已注册的流水线；去重按流水线区分；不同流水线不能在同一本书上并行。
+#[tokio::test]
 async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     use common::constants::premium_job_status;
     use common::entities::translation_jobs as J;
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
-    let harness = spawn_isolated_harness("bootstrap_qa").await;
+    let harness = spawn_isolated_harness().await;
     let (owner_id, owner_cookie) =
         create_authenticated_user(harness.db(), "owner@example.com").await;
     let novel_id = pipeline_ui::insert_owned_novel(harness.db(), &owner_id, "t").await;
@@ -1148,9 +1155,23 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
         serde_json::json!({ "novel_id": novel_id }),
     )
     .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        pipeline_ui::message_of(&body).contains("pipeline_name is required"),
+        "{}",
+        pipeline_ui::message_of(&body)
+    );
+
+    // 1b. 显式指定已注册的流水线：照原样登记
+    let (status, body) = pipeline_ui::start_task(
+        harness.server(),
+        &owner_cookie,
+        serde_json::json!({ "novel_id": novel_id, "pipeline_name": "bootstrap_qa" }),
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     let first = body["data"]["job_id"].as_str().expect("job_id").to_string();
-
+    assert_eq!(body["data"]["pipeline_name"], "bootstrap_qa");
     // 2. 同一流水线已有活跃任务 → 复用
     let (status, body) = pipeline_ui::start_task(
         harness.server(),
@@ -1240,4 +1261,131 @@ async fn task_start_accepts_a_registered_pipeline_and_dedupes_per_pipeline() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["job_id"], second);
+}
+
+/// `[llm.api_types]` 开关：GET /llm/api-types 列出全部类型及其开关；关闭的类型不能新建 / 装载 provider，
+/// 测试接口返回明确的错误（而不是 panic）；存量 provider 行保留并带 enabled=false。
+#[tokio::test]
+async fn api_types_switch_gates_provider_kinds() {
+    use common::entities::user_llm_providers as P;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+    let anthropic_on = LlmApiTypes { openai_chat: true, openai_responses: false, anthropic: true };
+    let default_harness =
+        spawn_isolated_harness_with(Arc::new(ProviderResolver::new(LlmApiTypes::default())), LlmApiTypes::default()).await;
+    let (owner_id, owner_cookie) =
+        create_authenticated_user(default_harness.db(), "types@example.com").await;
+    let server = default_harness.server();
+    let providers_url = "/api/v1/llm/providers";
+    let bindings_url = "/api/v1/llm/bindings/bootstrap_qa";
+    let anthropic = serde_json::json!({
+        "name": "claude",
+        "kind": "anthropic",
+        "base_url": "http://127.0.0.1:9/v1",
+        "api_key": "sk-anthropic-1234",
+        "default_model": "claude-x",
+    });
+
+    // 1. 默认开关：只有 openai_chat 开
+    let (status, body) = get_json_auth(server, "/api/v1/llm/api-types", &owner_cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["data"]["items"],
+        serde_json::json!([
+            { "kind": "openai_chat", "enabled": true },
+            { "kind": "openai_responses", "enabled": false },
+            { "kind": "anthropic", "enabled": false },
+        ])
+    );
+
+    // 2. 关闭的类型 → 400，不落库
+    let (status, body) = send_json(server, Method::POST, providers_url, &owner_cookie, anthropic.clone()).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("api_type_disabled"), "{body}");
+    let (_, listed) = get_json_auth(server, providers_url, &owner_cookie).await;
+    assert_eq!(listed["data"]["items"].as_array().unwrap().len(), 0, "{listed}");
+
+    // 3. 存量行（开关关闭前建的）直接插库：列表保留并标 enabled=false；不能装载，测试给出明确错误
+    let now = chrono::Utc::now().timestamp();
+    P::ActiveModel {
+        id: Set("lp_legacy_anthropic".into()),
+        user_id: Set(owner_id.clone()),
+        name: Set("legacy-claude".into()),
+        kind: Set("anthropic".into()),
+        base_url: Set("http://127.0.0.1:9/v1".into()),
+        api_key: Set("sk-anthropic-1234".into()),
+        chat_path: Set("/v1/messages".into()),
+        headers_json: Set("{}".into()),
+        timeout_seconds: Set(20),
+        stream: Set(false),
+        default_model: Set("claude-x".into()),
+        default_temperature: Set(0.3),
+        models_json: Set("{}".into()),
+        rate_limit_per_min: Set(None),
+        max_concurrency: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(default_harness.db())
+    .await
+    .expect("insert legacy anthropic provider");
+    let (_, listed) = get_json_auth(server, providers_url, &owner_cookie).await;
+    let legacy = &listed["data"]["items"][0];
+    assert_eq!(legacy["id"], "lp_legacy_anthropic");
+    assert_eq!(legacy["kind"], "anthropic");
+    assert_eq!(legacy["enabled"], false, "{listed}");
+    assert!(legacy.get("bootstrap_segment_size").is_none(), "分段长度不再属于 provider: {listed}");
+
+    let (status, body) = send_json(
+        server,
+        Method::PUT,
+        bindings_url,
+        &owner_cookie,
+        serde_json::json!({ "items": [{ "slot": "translate", "provider_id": "lp_legacy_anthropic" }] }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(pipeline_ui::message_of(&body).contains("api_type_disabled"), "{body}");
+    let (status, body) = send_json(
+        server,
+        Method::POST,
+        "/api/v1/llm/providers/lp_legacy_anthropic/test",
+        &owner_cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["ok"], false, "{body}");
+    assert!(body["data"]["error"].as_str().unwrap().contains("api_type_disabled"), "{body}");
+
+    // 4. 开关打开的服务：可以新建，enabled=true；测试接口返回「未实现」而不是 panic
+    let open_harness =
+        spawn_isolated_harness_with(Arc::new(ProviderResolver::new(anthropic_on)), anthropic_on).await;
+    let (_open_id, open_cookie) =
+        create_authenticated_user(open_harness.db(), "open@example.com").await;
+    let open_server = open_harness.server();
+    let (status, body) = get_json_auth(open_server, "/api/v1/llm/api-types", &open_cookie).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["items"][2], serde_json::json!({ "kind": "anthropic", "enabled": true }));
+    let (status, body) = send_json(open_server, Method::POST, providers_url, &open_cookie, anthropic).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["enabled"], true, "{body}");
+    assert!(body["data"].get("bootstrap_segment_size").is_none(), "分段长度不再属于 provider: {body}");
+    let open_id = body["data"]["id"].as_str().unwrap().to_string();
+    let (status, body) = send_json(
+        open_server,
+        Method::POST,
+        &format!("/api/v1/llm/providers/{open_id}/test"),
+        &open_cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["ok"], false, "{body}");
+    assert_eq!(body["data"]["model"], "claude-x");
+    assert!(
+        body["data"]["error"].as_str().unwrap().contains("not implemented"),
+        "{}",
+        body["data"]["error"]
+    );
 }

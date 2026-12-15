@@ -40,14 +40,22 @@ pub struct BootStrapNode {
     db: DatabaseConnection,
     llm_client: Arc<LlmClient>,
     config: Arc<Config>,
+    /// 预分析一次调用的参考文本大小（scalar 数），由流水线参数 `BootstrapQaParams` 给出
+    bootstrap_segment_size: usize,
 }
 
 impl BootStrapNode {
-    pub fn new(db: DatabaseConnection, llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
+    pub fn new(
+        db: DatabaseConnection,
+        llm_client: Arc<LlmClient>,
+        config: Arc<Config>,
+        bootstrap_segment_size: usize,
+    ) -> Self {
         Self {
             db,
             llm_client,
             config,
+            bootstrap_segment_size,
         }
     }
 
@@ -155,7 +163,7 @@ impl BootStrapNode {
         novel_id: &str,
         cancel: CancellationToken,
     ) -> Result<()> {
-        let bootstrap_segment_size = self.llm_client.bootstrap_segment_size;
+        let bootstrap_segment_size = self.bootstrap_segment_size;
         tracing::debug!(novel_id, bootstrap_segment_size, "bootstrap: start");
 
         // job 已由调用方确定，这里只反序列化 checkpoint
@@ -540,6 +548,7 @@ mod tests {
     use common::entities::{glossary_entries as OrmGlossaryEntry, novels as OrmNovel,
         translation_jobs as OrmTranslationJob};
     use crate::pipelines::bootstrap_qa::bootstrap::BootstrapState;
+    use crate::pipelines::bootstrap_qa::params::BootstrapQaParams;
     use crate::test_support::setup_test_db;
     // bootstrap_agent 是 bootstrap mod 的私有子模块，tests 同属 bootstrap，
     // 可通过 super:: 相对路径访问其 pub 项。
@@ -718,7 +727,7 @@ mod tests {
         seed_job_at(&db, "z_other", "n_other", 50).await;
 
         let (llm, cfg) = crate::test_support::dummy_llm_and_config();
-        let node = BootStrapNode::new(db.clone(), llm, cfg);
+        let node = BootStrapNode::new(db.clone(), llm, cfg, BootstrapQaParams::default().bootstrap_segment_size);
 
         assert_eq!(
             node.get_or_create_job(novel_id).await.expect("lookup").id,
@@ -1018,7 +1027,7 @@ mod tests {
         }
 
         let (llm, cfg) = dummy_llm_and_config();
-        let node = BootStrapNode::new(db.clone(), llm, cfg);
+        let node = BootStrapNode::new(db.clone(), llm, cfg, BootstrapQaParams::default().bootstrap_segment_size);
 
         // Sampling must only include story chapters that are not skipped
         let sampled: Vec<String> = node
@@ -1126,7 +1135,7 @@ mod tests {
         }
 
         let (llm, cfg) = dummy_llm_and_config();
-        let node = BootStrapNode::new(db.clone(), llm, cfg);
+        let node = BootStrapNode::new(db.clone(), llm, cfg, BootstrapQaParams::default().bootstrap_segment_size);
         let job = OrmTranslationJob::Entity::find_by_id(job_id)
             .one(&db)
             .await

@@ -23,7 +23,8 @@
 //!   （`scope_type = "novel"`, `scope_id = ctx.novel_id`），`bench` 会自动展示并统计术语命中率。
 //! - **任务**：进度走 `contract::report_job_progress`，全部结算后调用 `contract::mark_job_done`。
 //! - **按任务选流水线**：`worker::run_job` 用 `translation_jobs.pipeline_name` 从注册表解析执行器
-//!   （按 [`pipeline_name_for_job`] 统一规则：登记名已注册就用它，否则回退 `config.active_pipeline`）。
+//!   （按 [`pipeline_name_for_job`] 统一规则：登记名已注册就用它，否则退默认流水线 [`DEFAULT_PIPELINE_NAME`]；
+//!   没有服务级「当前流水线」配置，每个任务都显式登记自己的流水线）。
 //!   `POST /tasks` 可选传 `pipeline_name`。
 //! - **任务模式**（[`JobMode`]，存 `translation_jobs.mode`）：`translate` 照常翻译；`analyze` 只跑预分析
 //!   （即流水线把 `options.bootstrap_only` 当 true 跑完就返回）；`retranslate` 由 worker 先调
@@ -339,16 +340,12 @@ pub fn supports_analysis(name: &str) -> bool {
 /// 配置里没有已注册流水线时的兜底名称。
 pub const DEFAULT_PIPELINE_NAME: &str = "bootstrap_qa";
 
-/// 一个已登记的任务实际会由哪条流水线执行：登记的名称已注册就用它，否则回退到配置的
-/// `active_pipeline`，两者都不可用时是 [`DEFAULT_PIPELINE_NAME`]。只给出名称，不保证它已注册。
-pub fn pipeline_name_for_job(stored_pipeline_name: &str, active_pipeline: &str) -> String {
+/// 一个已登记的任务实际会由哪条流水线执行：登记的名称已注册就用它，否则（空名 / 已下线的名称）
+/// 退到 [`DEFAULT_PIPELINE_NAME`]，兼容早期没有 `pipeline_name` 列的任务行。只给出名称，不保证它已注册。
+pub fn pipeline_name_for_job(stored_pipeline_name: &str) -> String {
     let stored = stored_pipeline_name.trim();
     if !stored.is_empty() && is_registered(stored) {
         return stored.to_owned();
-    }
-    let active = active_pipeline.trim();
-    if !active.is_empty() {
-        return active.to_owned();
     }
     DEFAULT_PIPELINE_NAME.to_owned()
 }
@@ -416,27 +413,22 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_name_for_job_prefers_registered_name_then_active() {
+    fn pipeline_name_for_job_prefers_registered_name_then_default() {
         assert_eq!(
-            pipeline_name_for_job(" jsonl_window ", "bootstrap_qa"),
+            pipeline_name_for_job(" jsonl_window "),
             "jsonl_window"
         );
         assert_eq!(
-            pipeline_name_for_job("retired_pipeline", " jsonl_window "),
-            "jsonl_window",
-            "登记名未注册时回退 active_pipeline"
-        );
-        assert_eq!(
-            pipeline_name_for_job("retired_pipeline", "  "),
+            pipeline_name_for_job("retired_pipeline"),
             DEFAULT_PIPELINE_NAME,
-            "两者都不可用时的兜底名称"
+            "登记名未注册时退默认流水线"
         );
-        assert_eq!(pipeline_name_for_job("", ""), DEFAULT_PIPELINE_NAME);
         assert_eq!(
-            pipeline_name_for_job("", "custom_pipe_v2"),
-            "custom_pipe_v2",
-            "active_pipeline 原样返回，不保证已注册"
+            pipeline_name_for_job("  "),
+            DEFAULT_PIPELINE_NAME,
+            "空白登记名退默认流水线"
         );
+        assert_eq!(pipeline_name_for_job(""), DEFAULT_PIPELINE_NAME);
     }
 
     #[test]

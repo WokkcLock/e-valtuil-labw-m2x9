@@ -146,10 +146,6 @@ pub struct LlmClient {
     provider: LlmProvider,
     limiter: Option<std::sync::Arc<LlmRateLimiter>>,
     max_retries: u32,
-    /// bootstrap 单次调用参考文本大小（scalar 数）
-    pub bootstrap_segment_size: usize,
-    /// 翻译段大小（scalar 数）。effective 值：model 级 → provider 级 → 默认 10000
-    pub translation_segment_size: usize,
     /// 当前 model 的 config extra_params（extra_param 合并的 base）
     config_extra_params: serde_json::Value,
     /// 当前 model 的 response_format 能力（判断能否 Phase 1 strict）
@@ -159,7 +155,6 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn with_provider(cfg: impl AsRef<LlmProviderConfig>, model_id: &str) -> Self {
         let limiter = Self::build_limiter(&cfg);
-        let bootstrap_segment_size = cfg.as_ref().bootstrap_segment_size;
         let request_config = LlmClientRequestConfig::with_provider_config(model_id, &cfg);
         // 从 model config 读 extra_params（合并 base）与 response_format tier
         let model_cfg = cfg.as_ref().models.get(model_id);
@@ -169,16 +164,10 @@ impl LlmClient {
         let response_format_tier = model_cfg
             .map(|m| m.response_format)
             .unwrap_or_default();
-        // 翻译段大小三层 fallback：model 级 → provider 级（→ 默认 10000）
-        let translation_segment_size = model_cfg
-            .and_then(|m| m.translation_segment_size)
-            .unwrap_or(cfg.as_ref().translation_segment_size);
         Self {
             provider: LlmProvider::build(request_config),
             limiter,
             max_retries: 3,
-            bootstrap_segment_size,
-            translation_segment_size,
             config_extra_params,
             response_format_tier,
         }
@@ -423,8 +412,6 @@ mod tests {
             LlmModelConfig {
                 extra_params: serde_json::json!({}),
                 headers: HashMap::from([("X-Model".into(), "override".into())]),
-                bootstrap_segment_size: None,
-                translation_segment_size: None,
                 response_format: ResponseFormatTier::None,
             },
         );
@@ -439,8 +426,6 @@ mod tests {
             default_model: "m1".into(),
             default_temperature: 0.0,
             models,
-            bootstrap_segment_size: 20_000,
-            translation_segment_size: 8_000,
             rate_limit_per_min: None,
             max_concurrency: None,
         };

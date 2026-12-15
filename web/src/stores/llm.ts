@@ -2,11 +2,13 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { llmApi } from '../api/llm'
 import { usePipelinesStore } from './pipelines'
-import type { LlmBinding, LlmBindingInput, LlmProvider, LlmProviderBody, LlmTestResult } from '../types'
+import type { LlmApiType, LlmBinding, LlmBindingInput, LlmProvider, LlmProviderBody, LlmProviderKind, LlmTestResult } from '../types'
 
 export const useLlmStore = defineStore('llm', () => {
   const providers = ref<LlmProvider[]>([])
   const bindings = ref<LlmBinding[]>([])
+  // 后端 [llm.api_types] 开关；旧后端没有这个接口时为空 = 不在前端拦，交给服务端报错
+  const apiTypes = ref<LlmApiType[]>([])
   const loaded = ref(false)
   // 正在测试连接的 provider id
   const testing = ref<Record<string, boolean>>({})
@@ -16,14 +18,21 @@ export const useLlmStore = defineStore('llm', () => {
   // 某条流水线某个槽位当前装载的 { provider_id, model }；没装就是 null
   const bindingOf = (pipeline: string, slot: string) =>
     bindings.value.find(b => b.pipeline_name === pipeline && b.slot === slot) ?? null
+  const kindEnabled = (kind: LlmProviderKind) =>
+    apiTypes.value.length === 0 || apiTypes.value.some(t => t.kind === kind && t.enabled)
 
   async function load() {
     if (loaded.value) return
     inflight ??= (async () => {
       try {
-        const [p, b] = await Promise.all([llmApi.listProviders(), llmApi.listBindings()])
+        const [p, b, t] = await Promise.all([
+          llmApi.listProviders(),
+          llmApi.listBindings(),
+          llmApi.listApiTypes().catch(() => null),
+        ])
         providers.value = p.data.items
         bindings.value = b.data.items
+        apiTypes.value = t?.data.items ?? []
         loaded.value = true
       } catch {
         // 拉不到（网络问题）：下次再试
@@ -69,8 +78,8 @@ export const useLlmStore = defineStore('llm', () => {
   }
 
   return {
-    providers, bindings, loaded, testing,
-    providerById, bindingOf, load, reload,
+    providers, bindings, apiTypes, loaded, testing,
+    providerById, bindingOf, kindEnabled, load, reload,
     createProvider, updateProvider, deleteProvider, testProvider, saveBindings,
   }
 })

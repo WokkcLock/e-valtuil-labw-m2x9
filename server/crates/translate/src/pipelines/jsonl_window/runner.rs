@@ -54,7 +54,11 @@ fn map_provider_error(err: crate::providers::LlmProviderError) -> CompleteError 
         E::AbnormalFinish(_) | E::ContinuationExceeded(_) | E::ContinuationRoundsExceeded(_) => {
             CompleteError::Incomplete(err.to_string())
         }
-        E::RequestSerialize(_) | E::Network(_) | E::HttpStatus { .. } | E::ResponseParse { .. } => {
+        E::RequestSerialize(_)
+        | E::Network(_)
+        | E::HttpStatus { .. }
+        | E::ResponseParse { .. }
+        | E::Unsupported { .. } => {
             CompleteError::Transport(err.to_string())
         }
     }

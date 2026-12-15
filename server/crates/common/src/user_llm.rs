@@ -24,8 +24,6 @@ pub fn provider_config_from_row(row: &P::Model) -> Result<LlmProviderConfig> {
         default_model: row.default_model.clone(),
         default_temperature: row.default_temperature,
         models,
-        bootstrap_segment_size: row.bootstrap_segment_size.max(0) as usize,
-        translation_segment_size: row.translation_segment_size.max(0) as usize,
         rate_limit_per_min: row.rate_limit_per_min.map(|v| v.max(0) as u32),
         max_concurrency: row.max_concurrency.map(|v| v.max(0) as u32),
     })
@@ -85,8 +83,6 @@ mod tests {
                 ("b".to_string(), LlmModelConfig::default()),
                 ("c".to_string(), LlmModelConfig::default()),
             ]),
-            bootstrap_segment_size: 1,
-            translation_segment_size: 1,
             rate_limit_per_min: None,
             max_concurrency: None,
         };

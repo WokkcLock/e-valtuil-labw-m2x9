@@ -158,8 +158,6 @@ erDiagram
         TEXT default_model
         REAL default_temperature
         TEXT models_json
-        INTEGER bootstrap_segment_size
-        INTEGER translation_segment_size
         INTEGER rate_limit_per_min
         INTEGER max_concurrency
         INTEGER created_at
@@ -425,7 +423,7 @@ CREATE TABLE user_llm_providers (
     id                       TEXT    PRIMARY KEY,
     user_id                  TEXT    NOT NULL,
     name                     TEXT    NOT NULL,
-    kind                     TEXT    NOT NULL,                    -- 'openai_chat' | 'openai_responses'
+    kind                     TEXT    NOT NULL,                    -- 'openai_chat' | 'openai_responses' | 'anthropic'（后两者仅开关准入，未实现）
     base_url                 TEXT    NOT NULL,
     api_key                  TEXT    NOT NULL,                    -- 明文存储（当前决定，见下）
     chat_path                TEXT    NOT NULL DEFAULT '/chat/completions',
@@ -435,8 +433,6 @@ CREATE TABLE user_llm_providers (
     default_model            TEXT    NOT NULL,
     default_temperature      REAL    NOT NULL DEFAULT 0.3,
     models_json              TEXT    NOT NULL DEFAULT '{}',       -- 额外可选模型 {"<model>": {参数覆盖}}
-    bootstrap_segment_size   INTEGER NOT NULL DEFAULT 20000,
-    translation_segment_size INTEGER NOT NULL DEFAULT 10000,
     rate_limit_per_min       INTEGER,                             -- NULL = 不限
     max_concurrency          INTEGER,                             -- NULL = 不限
     created_at               INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -444,6 +440,8 @@ CREATE TABLE user_llm_providers (
     UNIQUE (user_id, name)
 );
 ```
+- **分段长度不在这张表**：原 `bootstrap_segment_size` / `translation_segment_size` 两列已由 `20261216000002_drop_provider_segment_sizes.sql` 删除——「一次调用塞多少文本」是流水线策略，由各流水线的 params（`bootstrap_qa` → `BootstrapQaParams`）控制。
+- **接口类型开关**：TOML `[llm.api_types]` 决定每种 `kind` 能否新建 / 装载；接口返回的 provider 带 `enabled`（该行类型是否仍开着），关闭时存量行保留但不可装载、测连接报错。
 - **定位**：Web 服务里的 provider 归属**用户**（每用户各自维护 key / base_url / 模型），字段与 TOML `[providers.*]` 一一对应；TOML 的 `[llm]` / `[providers.*]` 现在只给 `bench` 用。前端设置页通过 `/api/v1/llm/providers` 增删改，`POST /llm/providers/{id}/test` 用同一份配置发一次最小请求测连接（返回 `{ok, model, latency_ms, error}`）。
 - **`api_key` 明文入库**：当前决定不加密（单机自托管，库文件本身就在管理员手里）。接口返回一律经 `common::user_llm::mask_secret` 打码；编辑时 `api_key` 留空表示沿用旧值。若将来要加密，只需改 `provider_config_from_row` 一处。
 - **`models_json`**：额外可选模型，形如 `{"<model>": {参数覆盖}}`；接口下发的 `model_options = [default_model] + 排序后的额外模型名`，装载时只能从中选。

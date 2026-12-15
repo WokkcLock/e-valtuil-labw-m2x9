@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod context;
+pub mod params;
 pub mod orchestrator;
 pub mod bootstrap;
 pub mod segment;
@@ -17,6 +18,7 @@ use common::constants::{
 use common::error::AppResult;
 use crate::pipeline::{AnalysisTerm, LlmSlot, PipelineRunContext, TranslationPipeline};
 use crate::pipelines::bootstrap_qa::bootstrap::BootStrapNode;
+use crate::pipelines::bootstrap_qa::params::BootstrapQaParams;
 use crate::pipelines::bootstrap_qa::orchestrator::Orchestrator;
 
 /// 现行精翻流水线的统一契约实现（注册名 `"bootstrap_qa"`）。
@@ -63,10 +65,13 @@ impl TranslationPipeline for BootstrapQaPipeline {
             .await?;
 
             // 2. bootstrap：总调 do_bootstrap，按 checkpoint.bootstrap_completed 幂等跳过已完成
+            let params = BootstrapQaParams::from_value(&ctx.options.params)?;
+            tracing::debug!(bootstrap_segment_size = params.bootstrap_segment_size, translation_segment_size = params.translation_segment_size, "bootstrap_qa: params");
             let node = BootStrapNode::new(
                 ctx.db.clone(),
                 ctx.llm.client(&LlmSlot::BOOTSTRAP)?,
                 Arc::clone(&ctx.config),
+                params.bootstrap_segment_size,
             );
             let job = node.get_or_create_job(&ctx.novel_id).await?;
             // 已经被取消的任务不再改阶段
@@ -95,6 +100,7 @@ impl TranslationPipeline for BootstrapQaPipeline {
                 ctx.db.clone(),
                 ctx.llm.client(&LlmSlot::TRANSLATE)?,
                 Arc::clone(&ctx.config),
+                params.translation_segment_size,
             );
             orch.resume_selected_chapters_with_job(
                 &ctx.novel_id,

@@ -96,7 +96,7 @@ timeout_seconds = 1
     )
     .expect("parse dummy llm config");
     let config = llm_cfg
-        .to_translation_config("dummy", "bootstrap_qa")
+        .to_translation_config("dummy")
         .expect("build dummy config");
     let (_, provider) = llm_cfg
         .resolve_provider(Some("dummy"))
