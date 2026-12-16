@@ -55,7 +55,7 @@ api/src/
   middleware/    → trace.rs(trace_id) + rate_limit.rs（MVP 透传，未实际限流）
   auth/          → 注册（邮箱验证码）/登录/登出/session cookie/public config (Argon2)；middleware::AuthUser extractor
   novel/         → EPUB 上传解析入库、列表/详情/删除/下载/封面、文件夹
-  reader/        → toc、章节译文、阅读进度；都按 `?pipeline=` 读 chapter_translations，缺省取 primary_pipeline（已译章最多的流水线）；插画/版权页等非 story 章节不翻译、没有 chapter_translations 行，接口随章节下发 `chapter_kind`，前端据此显示「不需要翻译」
+  reader/        → toc、章节、阅读进度；都按 `?pipeline=` 读 chapter_translations，缺省取 primary_pipeline（已译章最多的流水线）；render.rs 把 chapters.source_doc_json 的块与译文的 span 合成结构保持文档 `doc`（逐块原文 / 译文，插画与分隔原位），插画 / 版权页等非 story 章节没有 chapter_translations 行、`chapter_kind` 随章节下发
   task_man/      → 任务 start(含 mode)/page/detail/cancel/delete；只负责 job 记录 + 入队
   pipeline/      → GET /pipelines（注册流水线 + actions + glossary 能力 + 槽位 + 是否已装载）；
                    GET/PUT/DELETE /novels/{id}/pipelines/{name}/glossary[/{term_id}]（经 GlossaryEditor，不支持的 404、只读的 400）
@@ -90,7 +90,7 @@ bench/src/       → 评测引擎（align/case/judge/metrics/report），provide
 - 主要路由分组：
   - `/api/v1/auth/*` — 认证（注册/登录/登出/session/公开配置）
   - `/api/v1/novels/*` — 小说管理（上传/列表/详情/删除/下载/封面/文件夹）+ `/novels/{id}/toc?pipeline=` + `/novels/{id}/progress`；详情带 `translations[]`（各流水线的 chapter_total / chapter_translated / chapter_pending）
-  - `/api/v1/translation/chapter/{chapter_id}?pipeline=` — 章节译文（reader 模块，按 (chapter, pipeline) 读 chapter_translations）
+  - `/api/v1/translation/chapter/{chapter_id}?pipeline=` — 章节（reader 模块，按 (chapter, pipeline) 读 chapter_translations）：`doc` 逐块原文 / 译文（所有章节都有，没译文时前端显示原文），插画走 `/novels/{id}/assets/{asset}`；整章纯文本 `translation_text` 只给旧客户端
   - `/api/v1/novels/{id}/pipelines/{name}/glossary`（GET / PUT）、`.../glossary/{term_id}`（DELETE）— 流水线术语表；不支持 → 404 `glossary_not_supported`，只读（bootstrap_qa）→ 400 `glossary_read_only`
   - `/api/v1/tasks/*` — 任务管理（task_man：start 带 `pipeline_name`/`mode`、page、detail、cancel、delete）
   - `/api/v1/pipelines` — 注册流水线清单（name/description/actions[]/capabilities{glossary, glossary_editable}/slots/configured）
@@ -145,14 +145,14 @@ queued → running → done
 ```
 api/             → axios HTTP 客户端分模块 (auth, novels, reader, tasks, pipelines, llm)
 pages/           → LibraryPage, ReaderPage, LoginPage, RegisterPage, SettingsPage
-components/      → BookCard, FileUploader, NavBar, ProgressBar, SectionRenderer,
-                   SelectionTooltip, StaleBanner, TocSidebar, GlossaryModal, TasksPanel, ReaderContent
+components/      → BookCard, FileUploader, NavBar, ProgressBar, TocSidebar, GlossaryModal, TasksPanel,
+                   ReaderContent（原文 / 译文切换）, ChapterDoc（按块类型渲染 doc）, MicroText（微标记 → VNode）
 stores/          → Pinia stores: auth, library, reader, tasks, pipelines, llm, toast
 router/          → Vue Router (history mode)
 styles/          → Tailwind CSS + CSS variables
 ```
 
-阅读与任务都按流水线：BookCard 的动作按钮来自 `GET /pipelines` 的 `actions[]`（预分析 / 提取术语），「重译」只对所选流水线且已有译文时出现，「术语表」只在 `capabilities.glossary` 为真时出现；GlossaryModal 单一列表，`glossary_editable` 时可增删；ReaderPage 在有多个可读流水线时显示流水线下拉（`reader.switchPipeline`）；任务阶段文案由 `stage` 驱动（`composables/useTaskDisplay.ts`）。
+阅读与任务都按流水线：BookCard 的动作按钮来自 `GET /pipelines` 的 `actions[]`（预分析 / 提取术语），「重译」只对所选流水线且已有译文时出现，「术语表」只在 `capabilities.glossary` 为真时出现；GlossaryModal 单一列表，`glossary_editable` 时可增删；ReaderPage 在有多个可读流水线时显示流水线下拉（`reader.switchPipeline`）；任务阶段文案由 `stage` 驱动（`composables/useTaskDisplay.ts`）。阅读器用章节接口的 `doc` 按块渲染（标题 / 段落 / 分隔 / 插画 / 脚注）：有译文默认显示译文，「看原文」纯前端切换（两种文本同一次响应到达）；未译章节显示原文并保留「看下一章已译」入口，插画章直接可读；微标记（em / strong / ruby / sup）由 `utils/microMarkup.ts` 转成 VNode，不用 v-html。
 
 构建产物输出到 `web/dist/`，后端直接 serve 并做 SPA fallback（Vue Router history mode）。
 
