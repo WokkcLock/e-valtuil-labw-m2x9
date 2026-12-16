@@ -19,3 +19,6 @@ server/crates/bench/datasets/*
 server/crates/bench/runs/*
 !server/crates/bench/runs/.gitkeep
 server/crates/bench/llm.toml
+
+# 技术塔视觉伴侣的设计稿会话
+.tech-tower/
