@@ -104,13 +104,44 @@ export interface TocResponse {
   // 这些状态来自哪条流水线（不传 pipeline 参数时是服务端选的那条）
   pipeline: string; items: TocItem[]; total: number
 }
+// 章节渲染文档：原文按块（标题 / 段落 / 分隔 / 插画）原位保留，译文按流水线的 span 落到块上
+export type RenderBlockType = 'heading' | 'paragraph' | 'scene_break' | 'illustration'
+export interface RenderBlock {
+  idx: number
+  type: RenderBlockType
+  level: number | null
+  quote_group: number | null
+  // scene_break 的样式：blank / ornament
+  style: string | null
+  // illustration 的资源名（走 /novels/{id}/assets/{asset}）、像素尺寸、布局（full_page / block）
+  asset: string | null; width: number | null; height: number | null; layout: string | null
+  // 服务端已按白名单清洗的微标记 HTML（em / strong / ruby / sup）；空段落为 null
+  source_html: string | null
+  translation_html: string | null
+  // n:m 的译文整体落在首块上，后面的源块被并入：看译文时不再单独渲染
+  absorbed: boolean
+}
+export interface RenderFootnote { id: string; source_html: string; translation_html: string | null }
+export interface RenderDoc {
+  schema_version: number
+  kind: string
+  title: string | null
+  translated_title: string | null
+  // 本章有没有译文（没有时阅读器显示原文）
+  translated: boolean
+  blocks: RenderBlock[]
+  footnotes: RenderFootnote[]
+}
 export interface ChapterTranslation {
   id: string; chapter_idx: number; title: string | null
+  // 整章纯文本译文（兼容旧客户端）；阅读器用 doc
   translation_text: string; total_chapters: number
   translation_status: string
   // 产出这份译文的流水线
   pipeline_name: string
   chapter_kind: string
+  // 旧后端不返回
+  doc?: RenderDoc
 }
 export interface Progress {
   novel_id: string; section_idx: number; scroll_y: number; updated_at: number | null

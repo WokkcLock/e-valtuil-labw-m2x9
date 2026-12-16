@@ -35,6 +35,8 @@ function dotClass(item: TocItem): string {
   if (status === 'qa_failed') return 'on warn'
   if (status === 'translated') return 'on'
   if (status === 'translating' || status === 'premium_translate_running') return 'run'
+  // 插画、版权页这类不译但能看的章节：空心点
+  if (isSkipped(item)) return 'skip'
   return ''
 }
 
@@ -43,7 +45,7 @@ function statusText(item: TocItem): string {
   if (status === 'translated') return '已译'
   if (status === 'qa_failed') return '已译（未通过质检）'
   if (status === 'translating' || status === 'premium_translate_running') return '翻译中'
-  if (isSkipped(item)) return '跳过'
+  if (isSkipped(item)) return '无需翻译'
   return '未翻译'
 }
 
@@ -77,5 +79,6 @@ const jobLine = computed(() => {
 .dot.on { background: var(--ok); }
 .dot.on.warn { background: #c98a2e; }
 .dot.run { background: #d9b25a; }
+.dot.skip { background: transparent; box-shadow: inset 0 0 0 1px var(--muted); }
 .ch.act .dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, .7); }
 </style>

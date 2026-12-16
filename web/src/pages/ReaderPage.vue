@@ -92,7 +92,8 @@ onMounted(async () => {
   await pipelines.load()
   const res = await novelsApi.get(novelId)
   detail.value = res.data
-  await reader.resume(novelId, res.data.title, pipelines.selected(novelId) ?? '')
+  // 读哪条流水线：书卡上选过的优先，否则是有译文的那条（和书卡一样，不该逼人先重译）
+  await reader.resume(novelId, res.data.title, pipelines.selected(novelId, translations.value[0]) ?? '')
 })
 onUnmounted(() => {
   window.removeEventListener('scroll', onScroll)
