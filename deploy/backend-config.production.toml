@@ -1,0 +1,79 @@
+# elab 生产运行配置（VPS：/opt/elab/backend-config.toml，只读挂载到容器 /app/backend-config.toml）
+#
+# 容器内进程 cwd 为 /app，下面所有相对路径都相对 /app：
+#   ./runtime-data/ → /app/runtime-data（compose 挂载的宿主机 ./runtime-data/，唯一需要备份的目录）
+#   ./runtime-data/logs/ → 按天滚动的日志文件。镜像里 /app 属主是 root、容器以普通用户运行，
+#                     log_file 不能指向 /app/logs（建不了目录会直接启动失败）
+# 完整键说明见 docs/design.md 第 10 节；部署步骤见 docs/deploy.md。
+
+# ── 上线前必须检查 ───────────────────────────────────────────────────────
+
+# 日志等级：debug / info / warn / error；排障时可临时改 debug（环境变量 LOG_LEVEL 可覆盖）
+log_level = "info"
+
+# 容器内监听地址与端口，与 compose 的 expose、Caddyfile 的 app:8080 对应，保持不变
+app_host = "0.0.0.0"
+app_port = 8080
+
+# CORS 允许的前端来源：必须改成站点真实的 https 源（协议 + 域名，不带路径和末尾斜杠）。
+# 前端由后端同源托管，正常访问不触发跨域；但此值必须是合法 URL，否则服务启动失败。
+app_base_url = "https://your-domain.example"
+# 生产禁止任意来源
+app_cors_allow_any = false
+
+# 数据与文件位置（相对 cwd = /app），都在挂载的 runtime-data 卷里
+database_url = "sqlite:./runtime-data/app.db?mode=rwc"
+upload_dir = "./runtime-data/uploads"
+cover_dir = "./runtime-data/covers"
+
+# 会话有效期 30 天；HTTPS 站点必须 secure = true（Cookie 仅经 HTTPS 发送）。
+# 仅 HTTP 直连 8080（没有域名的变体）时改为 false
+session_ttl_seconds = 2592000
+session_cookie_secure = true
+
+# 自助注册依赖 SMTP 验证码；SMTP 留空时必须保持 false。
+# 账户由管理员在「设置 → 账户管理」创建；首个账户由 BOOTSTRAP_DEFAULT_* 在首次启动时创建
+auth_registration_enabled = false
+auth_verify_code_ttl_seconds = 600
+auth_verify_code_resend_cooldown_seconds = 60
+auth_verify_code_max_attempts = 5
+
+# SMTP：留空 = 不发邮件（注册关闭时用不到）
+smtp_host = ""
+smtp_port = 587
+smtp_username = "mailer@example.com"
+smtp_password = "replace_me"
+smtp_from = "Novel Reader <mailer@example.com>"
+smtp_use_starttls = true
+
+# ── 一般无需修改 ─────────────────────────────────────────────────────────
+
+# L1 内存缓存
+cache_l1_enabled = true
+cache_l1_capacity = 2000
+cache_l1_ttl_seconds = 86400
+
+# 分段目标长度（scalar 数）
+section_split_target_scalar_count = 1000
+
+# 上传大小上限（MB）；Caddyfile 的 request_body max_size 须不小于此值
+upload_max_mb = 50
+rate_limit_login_per_min = 10
+rate_limit_upload_per_min = 20
+rate_limit_translate_per_min = 60
+
+# 翻译目标语言（写入译文提示词）
+translation_target_language = "Chinese Simplified"
+
+# 日志文件路径（相对 cwd；放在挂载目录里，stderr 同时输出一份给 docker logs）
+log_file = "./runtime-data/logs/app.log"
+
+# 翻译 worker 并发数
+premium_worker_count = 2
+
+# 设置页允许新建 / 装载的 provider 接口类型开关（目前只有 openai_chat 有实现，其余打开后调用报「未实现」）。
+# Web 服务的 LLM provider 由用户在设置页配置并存 DB，本文件不需要 [providers.*]（那是 bench 专用）
+[llm.api_types]
+openai_chat = true
+openai_responses = false
+anthropic = false

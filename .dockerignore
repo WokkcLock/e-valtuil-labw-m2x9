@@ -1,6 +1,11 @@
-target/
+**/target/
 web/node_modules/
 web/dist/
+server/runtime-data/
+server/logs/
+server/tmp-dir/
+.tech-tower/
+.superpowers/
 data/
 .env
 .git/

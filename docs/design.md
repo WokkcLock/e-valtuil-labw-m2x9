@@ -484,63 +484,51 @@ book/chapter/range + source_text_hash + model + prompt_version + glossary_versio
 
 ## 10. 部署与运维
 
-### 10.1 单 VPS 部署形态
-- 一个二进制服务：`novel-server`。
-- 目录建议：
-  - `/opt/novel/app`（程序）
-  - `/opt/novel/data`（sqlite、上传文件、日志）
-- 使用 `systemd` 守护进程。
+### 10.1 部署形态
+- 交付物是 Docker 镜像 `elab-rs/app`（三阶段构建：Rust 编译 → Node 前端 → Debian 运行时），单个容器进程同时提供 API 与前端 SPA。
+- VPS 上由 `deploy/compose.yml` 编排两个服务：`caddy`（80/443，自动 HTTPS）反代到 `app:8080`；`app` 不对宿主机发布端口。
+- VPS 目录 `/opt/elab/`：`compose.yml`、`Caddyfile`、`backend-config.toml`、`.env`、`runtime-data/`（SQLite、上传、封面，唯一需要备份的目录）。
+- 本地开发用根目录 `docker-compose.yml`（带构建段）或 `cd server && cargo run`。
+- 完整步骤（构建导出、首次启动、账户、更新、备份、常见问题）见 `docs/deploy.md`。
 
-### 10.2 配置项（`.env` 样例）
-```env
-APP_HOST=0.0.0.0
-APP_PORT=8080
-APP_BASE_URL=https://novel.example.com
+### 10.2 配置项（TOML）
+后端运行配置是 TOML 文件，**不再读取 `.env`**；`.env` 只给 docker compose 存编排变量（端口、UID、镜像源、bootstrap 用户）。配置文件查找顺序：
 
-SQLITE_PATH=/opt/novel/data/app.db
-UPLOAD_DIR=/opt/novel/data/uploads
-COVER_DIR=/opt/novel/data/covers
+1. 环境变量 `BACKEND_CONFIG_PATH` 指向的文件（容器内固定为 `/app/backend-config.toml`）
+2. `./backend-config.toml`
+3. `./server/backend-config.toml`
 
-SESSION_SECRET=replace_me
-SESSION_TTL_SECONDS=2592000
+**文件里的相对路径相对于进程 cwd**：本地要在 `server/` 下启动，`./runtime-data/` 才落在 `server/runtime-data/`；容器内 cwd 是 `/app`，对应挂载的 `/app/runtime-data`。开发配置见 `server/backend-config.toml`，生产模板见 `deploy/backend-config.production.toml`。
 
-AUTH_REGISTRATION_ENABLED=false
-AUTH_VERIFY_CODE_TTL_SECONDS=600
-AUTH_VERIFY_CODE_RESEND_COOLDOWN_SECONDS=60
-AUTH_VERIFY_CODE_MAX_ATTEMPTS=5
+| 键 | 开发 / 生产值 | 说明 |
+|---|---|---|
+| `app_host` / `app_port` | `0.0.0.0` / `8080` | HTTP 监听地址；容器内保持不变 |
+| `app_base_url` | 生产 `https://<域名>` | 前端来源；`app_cors_allow_any = false` 时作为 CORS 白名单，必须是合法 URL |
+| `app_cors_allow_any` | `true` / `false` | 是否允许任意来源跨域，生产关闭 |
+| `database_url` | `sqlite:./runtime-data/app.db?mode=rwc` | SQLite 连接串（WAL），相对 cwd |
+| `upload_dir` / `cover_dir` | `./runtime-data/uploads` / `./runtime-data/covers` | 上传 EPUB 与封面目录，相对 cwd |
+| `log_level` / `log_file` | `debug` / `info`；`./logs/app.log` | 日志等级（环境变量 `LOG_LEVEL` 可覆盖）与按天滚动的文件路径（生产配置放 `./runtime-data/logs/`：镜像里 `/app` 是 root 属主、容器以普通用户运行，指向 `/app/logs` 会因建不了目录而启动失败） |
+| `session_ttl_seconds` / `session_cookie_secure` | `2592000` / 生产 `true` | 会话有效期；HTTPS 站点必须 `secure = true` |
+| `auth_registration_enabled` | `false` | 自助注册，依赖 SMTP 验证码 |
+| `auth_verify_code_ttl_seconds` / `auth_verify_code_resend_cooldown_seconds` / `auth_verify_code_max_attempts` | `600` / `60` / `5` | 验证码有效期、重发冷却、最大尝试次数 |
+| `smtp_host` / `smtp_port` / `smtp_username` / `smtp_password` / `smtp_from` / `smtp_use_starttls` | 空 / `587` / … / `true` | SMTP 发信；`smtp_host` 留空即不发邮件 |
+| `upload_max_mb` | `50` | 单文件上传上限；反代层请求体上限（Caddyfile `request_body max_size`）须不小于此值 |
+| `rate_limit_login_per_min` / `rate_limit_upload_per_min` / `rate_limit_translate_per_min` | `10` / `20` / `60` | 每分钟限流阈值 |
+| `translation_target_language` | `Chinese Simplified` | 翻译目标语言（写入提示词） |
+| `section_split_target_scalar_count` | `1000` | 分段目标长度（scalar 数） |
+| `premium_worker_count` | `2` | 翻译 worker 并发数 |
+| `cache_l1_enabled` / `cache_l1_capacity` / `cache_l1_ttl_seconds` | `true` / `2000` / `86400` | L1 内存缓存开关、容量、TTL |
+| `[llm.api_types]` | `openai_chat = true`，其余 `false` | 设置页允许新建 / 装载的 provider 接口类型开关 |
 
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_USERNAME=mailer@example.com
-SMTP_PASSWORD=replace_me
-SMTP_FROM=Novel Reader <mailer@example.com>
-SMTP_USE_STARTTLS=true
-
-OPENAI_API_KEY=sk-xxx
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_DEFAULT_MODEL=gpt-4.1-mini
-OPENAI_TIMEOUT_SECONDS=20
-
-CACHE_L1_CAPACITY=2000
-CACHE_L1_TTL_SECONDS=86400
-
-PREFETCH_SEGMENTS_AHEAD=3
-PREFETCH_BATCH_CHARS=1200
-PREFETCH_CONCURRENCY=2
-
-UPLOAD_MAX_MB=50
-RATE_LIMIT_LOGIN_PER_MIN=10
-RATE_LIMIT_UPLOAD_PER_MIN=20
-RATE_LIMIT_TRANSLATE_PER_MIN=60
-```
+- `[llm.active_provider]` 与 `[providers.*]` 只给 bench 用：bench 查找顺序为 `bench.toml` 的 `llm_config` → `server/crates/bench/llm.toml`（已 gitignore，存放真实 Key）→ `server/backend-config.toml`。Web 服务的 LLM provider 由用户在设置页配置并存 DB。
 
 ### 10.3 可观测性
-- `tracing` 结构化日志。
+- `tracing` 结构化日志：stderr（`docker compose logs -f app`）+ 文件 layer（`log_file`，按天滚动）。
 - 指标：请求耗时、翻译耗时、缓存命中率、任务失败率。
 - 健康检查：`GET /api/v1/health`。
 
 ### 10.4 备份策略
-- SQLite 每日快照。
+- 备份对象只有 `runtime-data/`（`app.db` + `uploads/` + `covers/`）：`docker compose stop app` → 打包 → `docker compose start app`，步骤见 `docs/deploy.md`。
 - 上传文件目录增量备份。
 - 恢复演练每月至少一次。
 

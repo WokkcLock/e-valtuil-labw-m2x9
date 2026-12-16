@@ -1,0 +1,12 @@
+{$DOMAIN} {
+	# 压缩文本响应
+	encode zstd gzip
+
+	# 后端单文件上传上限 50 MB；反代层放宽到 64 MB（含 multipart 开销），超出直接 413
+	request_body {
+		max_size 64MB
+	}
+
+	# app 即 compose 内的服务名/主机名，后端只在 8080 提供 HTTP
+	reverse_proxy app:8080
+}

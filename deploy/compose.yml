@@ -1,0 +1,42 @@
+# VPS 生产编排：caddy（80/443，自动 HTTPS）→ app（Rust 后端 + 前端 SPA，容器内 8080）。
+#
+# 镜像在开发机上 docker compose build 后 docker save 导出，VPS 上 docker load 载入；
+# 本文件没有 build 段。目录布局：/opt/elab/{compose.yml, Caddyfile, backend-config.toml, .env, runtime-data/}
+# 变量从同目录 .env 读取（模板见 .env.example），步骤见 docs/deploy.md。
+
+services:
+  app:
+    image: elab-rs/app:${IMAGE_TAG:-latest}
+    # 只在 compose 网络内暴露给 caddy，不对宿主机发布端口
+    expose:
+      - "8080"
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    environment:
+      BACKEND_CONFIG_PATH: /app/backend-config.toml
+      # 仅首次启动生效：创建第一个账户（即管理员）。两者必须同时设置，留空则跳过
+      BOOTSTRAP_DEFAULT_EMAIL: ${BOOTSTRAP_DEFAULT_EMAIL:-}
+      BOOTSTRAP_DEFAULT_PASSWORD: ${BOOTSTRAP_DEFAULT_PASSWORD:-}
+    volumes:
+      - ./backend-config.toml:/app/backend-config.toml:ro
+      - ./runtime-data:/app/runtime-data
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    environment:
+      DOMAIN: "${DOMAIN:?set DOMAIN in .env}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # 证书与账户状态，必须持久化
+      - caddy_config:/config
+    restart: unless-stopped
+    depends_on:
+      - app
+
+volumes:
+  caddy_data:
+  caddy_config:
