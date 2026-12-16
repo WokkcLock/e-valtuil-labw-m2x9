@@ -1,4 +1,5 @@
-# VPS 生产编排：caddy（80/443，自动 HTTPS）→ app（Rust 后端 + 前端 SPA，容器内 8080）。
+# 备选路线（需要 Docker）——VPS 编排：caddy（80/443，自动 HTTPS）→ app（Rust 后端 + 前端 SPA，容器内 8080）。
+# 主线是 GHCR + rootless Podman + 宿主机 nginx，见 docs/deploy.md。
 #
 # 镜像在开发机上 docker compose build 后 docker save 导出，VPS 上 docker load 载入；
 # 本文件没有 build 段。目录布局：/opt/elab/{compose.yml, Caddyfile, backend-config.toml, .env, runtime-data/}

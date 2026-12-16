@@ -166,4 +166,4 @@ styles/          → Tailwind CSS + CSS variables
 
 ### Deploy
 
-Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个**管理员**账户（`admin user create --admin`），之后在网页里建其他账户；VPS 部署步骤见 `docs/deploy.md`。数据持久化通过 `server/runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`）。
+Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。镜像由 GitHub Actions（`.github/workflows/image.yml`）构建并推到 GHCR（`ghcr.io/<owner>/<repo>/app`：`v*` tag → 版本号 + `latest`，master 推送 → `sha-<短哈希>`）。VPS 以普通用户用 rootless Podman 运行容器（`deploy/podman/elab-app.service`，只监听 127.0.0.1:8080），宿主机 nginx + certbot 终止 HTTPS（`deploy/nginx/elab.conf`），`deploy/podman/update.sh` 负责拉取 / 备份 / 重启；`deploy/compose.yml` + Caddy 是需要 Docker 的备选路线。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个**管理员**账户（`admin user create --admin`），之后在网页里建其他账户；步骤见 `docs/deploy.md`。数据持久化通过 `runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`，VPS 上是 `/opt/novel/app/runtime-data`）。

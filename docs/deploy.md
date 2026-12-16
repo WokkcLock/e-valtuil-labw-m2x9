@@ -1,171 +1,178 @@
-# 部署指南：本机构建镜像 → VPS compose 运行
+# 部署指南：GitHub Actions 构建镜像 → VPS（rootless Podman + nginx）
 
-> 面向「开发机（Windows + Docker Desktop）构建并导出镜像，VPS（x86_64 Linux，只装了 Docker 或 Podman）载入运行」的部署路线。HTTPS 由 Caddy 作为第二个 compose 服务终止并自动申请证书。
+> 路线：代码推到 GitHub，Actions 按根目录 `Dockerfile` 构建镜像并推到 GHCR；VPS 以普通用户 `novel` 用 rootless Podman 拉取运行，只监听 `127.0.0.1:8080`；宿主机 nginx + certbot 负责 HTTPS。开发机只需要 git，不需要 Docker / Podman / WSL。
 >
-> 根目录的 `docker-compose.yml` 带构建段，只用于本机构建与本地运行；VPS 用 `deploy/compose.yml`。
-
----
+> 备选路线：`deploy/compose.yml` + `deploy/Caddyfile`（Docker Compose + Caddy 容器编排）见文末附录；根目录 `docker-compose.yml` 只用于本地构建与运行。
 
 ## 架构概览
 
-镜像 `elab-rs/app` 是单个进程：Rust 后端（API + 翻译 worker）同时托管前端 SPA 静态文件，数据落在容器内 `/app/runtime-data`（SQLite、上传的 EPUB、封面）。VPS 上由 `deploy/compose.yml` 启动两个服务：`caddy` 监听 80/443 自动 HTTPS，反代到 `app:8080`；`app` 不对宿主机发布端口，只以 `.env` 指定的 UID/GID 运行。
+镜像 `ghcr.io/<owner>/<repo>/app` 是单个进程：Rust 后端（API + 翻译 worker）同时托管前端 SPA。数据全部落在容器内 `/app/runtime-data`，对应 VPS 的 `/opt/novel/app/runtime-data`。
 
 ```
-浏览器 ──https──▶ caddy (caddy:2-alpine, 80 / 443)
-                    │  reverse_proxy app:8080
-                    ▼
-                app (elab-rs/app, 容器内 8080, 用户 ${LOCAL_UID}:${LOCAL_GID})
-                    ├─ /app/backend-config.toml  ← ./backend-config.toml (ro)
-                    └─ /app/runtime-data        ← ./runtime-data/  (app.db / uploads / covers)
+开发机 ── git push / 打 tag ──▶ GitHub ── Actions：docker build ──▶ GHCR
+                                                                      │ podman pull（用户 novel，rootless）
+VPS：nginx（宿主机，80/443，certbot 证书）──▶ 127.0.0.1:8080 ──▶ elab-app 容器
+                                                            ├─ /app/backend-config.toml  ← /opt/novel/app/backend-config.toml（只读）
+                                                            └─ /app/runtime-data         ← /opt/novel/app/runtime-data/
 ```
 
-| VPS 路径（/opt/elab/） | 作用 |
+| VPS 路径 | 作用 |
 |---|---|
-| `compose.yml` | 编排定义（来自 `deploy/compose.yml`） |
-| `Caddyfile` | 站点与反代配置（来自 `deploy/Caddyfile`） |
-| `backend-config.toml` | 后端运行配置（来自 `deploy/backend-config.production.toml`） |
-| `.env` | compose 变量：`DOMAIN`、`BOOTSTRAP_*`、`LOCAL_UID/GID`、`IMAGE_TAG` |
-| `runtime-data/` | **唯一需要备份的目录**：`app.db`、`uploads/`、`covers/` |
-| 命名卷 `caddy_data` / `caddy_config` | Caddy 的证书与状态 |
-
----
+| `/opt/novel/app/backend-config.toml` | 后端运行配置，来自 `deploy/backend-config.production.toml` |
+| `/opt/novel/app/elab-app.env` | 容器环境变量：`BOOTSTRAP_DEFAULT_EMAIL` / `BOOTSTRAP_DEFAULT_PASSWORD` |
+| `/opt/novel/app/runtime-data/` | **唯一需要备份的目录**：`app.db`、`uploads/`、`covers/`、`logs/`、`backups/` |
+| `/opt/novel/app/update.sh` | 更新脚本，来自 `deploy/podman/update.sh` |
+| `/opt/novel/.config/containers/` | rootless Podman 配置：`storage.conf`、`auth.json`（GHCR 凭据） |
+| `/opt/novel/.local/share/containers/` | 镜像与容器存储 |
+| `/etc/systemd/system/elab-app.service` | 服务单元，来自 `deploy/podman/elab-app.service` |
+| `/etc/nginx/sites-available/elab.conf` | 站点反代配置，来自 `deploy/nginx/elab.conf`；证书在 `/etc/letsencrypt/`（certbot 自动续期） |
 
 ## 前置条件
 
-**本机（构建）**
-- Docker Desktop 正在运行（`docker info` 成功）。
-- 仓库完整 clone（`web/`、`server/`、`Dockerfile` 齐全）。
+**GitHub**
+- 仓库 Settings → Actions → General → Workflow permissions 设为 **Read and write permissions**（推 GHCR 需要 `packages: write`；workflow 文件里已声明）。
+- 私有仓库：VPS 拉取镜像要一个只有 `read:packages` 权限的 classic token（公开仓库不需要）。配额见「私有仓库配额」。
 
-**VPS（运行）**
-- x86_64 Linux，已安装 Docker（含 compose 插件）或 Podman + podman-compose。
-- 80 / 443 空闲且防火墙 / 安全组放行（Caddy 申请证书要用）。
-- 域名的 A 记录已指向 VPS。
+**VPS**（Debian 12，x86_64，内存 ≥ 512 MB）
+- 80 / 443 空闲，安全组放行；certbot 申请证书时要用。
+- 域名 A 记录已指向 VPS。
+- 按「一次性准备」装好 Podman、nginx、certbot。
 
----
-
-## 本机构建与导出
+## 一次性准备（root）
 
 ```bash
-cd elabw-rs                     # 仓库根目录
-docker compose build            # 三阶段：Rust 编译 → Node 前端 → Debian 运行时
-docker save elab-rs/app:latest | gzip > elab-app.tar.gz   # 导出，压缩后约 60–80 MB
-scp elab-app.tar.gz deploy/compose.yml deploy/Caddyfile \
-    deploy/backend-config.production.toml deploy/.env.example user@vps:/tmp/
+apt-get update && apt-get install -y podman uidmap fuse-overlayfs slirp4netns dbus-user-session \
+    nginx certbot python3-certbot-nginx
+
+# 运行容器的普通用户（已有则跳过）。家目录放容器存储，必须是真实可写目录
+useradd --system --home-dir /opt/novel --create-home --shell /usr/sbin/nologin novel
+usermod --add-subuids 100000-165535 --add-subgids 100000-165535 novel   # rootless 的子 UID/GID 范围
+loginctl enable-linger novel        # 开机就建好 /run/user/<uid>，服务才能跑在 novel 的用户 slice 里
+id -u novel                         # 下文把 <uid> 换成这个值（示例为 999）
 ```
 
-- `server/target`（十几 GB）被 `.dockerignore` 的 `**/target/` 排除在构建上下文之外，不会发给 Docker daemon。
-- 用自定义 tag 构建时（`IMAGE_TAG=v1 docker compose build`），`docker save` 的 tag 与 VPS `.env` 里的 `IMAGE_TAG` 要一致。
-
----
-
-## VPS 部署步骤
+rootless 存储驱动：Debian 12 的 `containers-common` 不带 `storage.conf`，不配置会退回 `vfs`（慢且占盘）。
 
 ```bash
-# 1. 安装 Docker（已有 Docker / Podman 则跳过）
-curl -fsSL https://get.docker.com | sh
+install -d -m 700 -o novel -g novel /opt/novel/.config/containers
+cat > /opt/novel/.config/containers/storage.conf <<EOF
+[storage]
+driver = "overlay"
+runroot = "/run/user/$(id -u novel)"
+graphroot = "/opt/novel/.local/share/containers/storage"
 
-# 2. 载入镜像
-docker load -i /tmp/elab-app.tar.gz
-
-# 3. 目录布局
-sudo mkdir -p /opt/elab && cd /opt/elab
-cp /tmp/compose.yml /tmp/Caddyfile .
-cp /tmp/backend-config.production.toml backend-config.toml
-cp /tmp/.env.example .env
+[storage.options.overlay]
+mount_program = "/usr/bin/fuse-overlayfs"
+EOF
+chown novel:novel /opt/novel/.config/containers/storage.conf && chmod 600 /opt/novel/.config/containers/storage.conf
 ```
 
-编辑 `backend-config.toml`：把 `app_base_url` 改成站点的真实 https 源（如 `https://novel.example.com`）。其余默认值已按生产设置：`log_level = "info"`、`app_cors_allow_any = false`、`session_cookie_secure = true`、`auth_registration_enabled = false`。
-
-编辑 `.env`：填 `DOMAIN`；首次部署再填 `BOOTSTRAP_DEFAULT_EMAIL` / `BOOTSTRAP_DEFAULT_PASSWORD`（首个账户，见下文）。
+私有仓库登录（公开仓库跳过）：
 
 ```bash
-# 4. 数据目录：必须归容器运行用户所有
-mkdir -p runtime-data
-chown -R $(id -u):$(id -g) runtime-data
-
-# 5. 启动并观察日志
-docker compose up -d
-docker compose logs -f app
+cd /opt/novel && runuser -u novel -- env XDG_RUNTIME_DIR=/run/user/999 podman login ghcr.io
+# 用户名 = GitHub 账号，密码 = read:packages token；凭据写入 /opt/novel/.config/containers/auth.json
 ```
 
-日志出现 `server listening on 0.0.0.0:8080` 后，打开 `https://<DOMAIN>` 用 bootstrap 账户登录。
+> 以 root 手工执行 podman 时必须 `cd /opt/novel` 再 `runuser -u novel -- env XDG_RUNTIME_DIR=/run/user/999 podman …`，否则报 `cannot chdir to /root`；此时还会提示 `cgroupv2 manager is set to systemd but there is no systemd user session`，只影响手工命令，systemd 单元里不会出现。
 
-> 以 root 身份执行以上命令时，`.env` 的 `LOCAL_UID`/`LOCAL_GID` 保持默认 1000，并执行 `chown -R 1000:1000 runtime-data`。
+## 首次部署
 
----
+```bash
+# 1. 配置与数据目录
+install -d -o novel -g novel -m 750 /opt/novel/app /opt/novel/app/runtime-data
+install -o novel -g novel -m 644 deploy/backend-config.production.toml /opt/novel/app/backend-config.toml
+install -o novel -g novel -m 600 deploy/podman/elab-app.env /opt/novel/app/elab-app.env
+vi /opt/novel/app/backend-config.toml    # app_base_url = https://<域名>；其余按需
+vi /opt/novel/app/elab-app.env          # 填 BOOTSTRAP_DEFAULT_EMAIL / BOOTSTRAP_DEFAULT_PASSWORD
+```
+
+配置文件里的相对路径相对容器内 cwd `/app`，所以 `./runtime-data/` 就是挂载进来的数据目录；`log_file` 已指向 `./runtime-data/logs/`（镜像更新时 `/app` 会被整体替换，日志不能放那里）。
+
+```bash
+# 2. 服务
+install -m 644 deploy/podman/elab-app.service /etc/systemd/system/elab-app.service
+install -m 755 deploy/podman/update.sh /opt/novel/app/update.sh
+systemctl daemon-reload && systemctl enable --now elab-app
+systemctl status elab-app --no-pager
+journalctl -u elab-app -n 50 --no-pager       # 容器日志走 journal
+curl -s http://127.0.0.1:8080/api/v1/health
+```
+
+`elab-app.service` 用 `Type=notify` + `--sdnotify=conmon`：conmon 启动后才通知 systemd，`systemctl start` 返回时容器已在运行。镜像名写在单元文件末尾，默认 `ghcr.io/wokkclock/elab-rs/app:latest`，换成别的版本改这一行再 `daemon-reload`。
+
+```bash
+# 3. 站点与证书（把 <域名> 换成自己的）
+sed 's/your-domain.example/<域名>/' deploy/nginx/elab.conf > /etc/nginx/sites-available/elab.conf
+ln -sf /etc/nginx/sites-available/elab.conf /etc/nginx/sites-enabled/elab.conf
+rm -f /etc/nginx/sites-enabled/default
+nginx -t && systemctl reload nginx
+certbot --nginx -d <域名> --redirect -m <邮箱> --agree-tos -n    # 申请证书、自动加 443 与 80→443 跳转；续期由 certbot.timer 负责
+```
+
+打开 `https://<域名>`，用 `elab-app.env` 里的 bootstrap 账户登录。
 
 ## 账户
 
-- **首个账户即管理员**。容器首次启动时，entrypoint 用 `BOOTSTRAP_DEFAULT_EMAIL` / `BOOTSTRAP_DEFAULT_PASSWORD` 执行 `admin user create --admin`；库里已有账户则跳过（日志出现 `already registered`）。
-- 之后的管理员 / 普通账户由管理员在网页「设置 → 账户管理」创建。
-- 自助注册默认关闭（`auth_registration_enabled = false`），它依赖 SMTP 验证码，生产配置不配 SMTP。
-- 建好首个账户后从 `.env` 删掉 `BOOTSTRAP_*`（留着也不会重复创建）。
-
----
+- 首次启动时 `docker/entrypoint.sh` 用 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 调 `./app admin user create --admin` 创建首个**管理员**；每次启动都会执行，已存在（`already registered`）则跳过。
+- 自助注册默认关闭（`auth_registration_enabled = false`，依赖 SMTP 验证码）。其他账户由管理员在网页「设置 → 账户管理」创建、重置密码。
+- 首个管理员建好后可以清空 `elab-app.env` 里的两个变量（二者必须同时有值或同时为空，否则容器启动报错）。
 
 ## 更新版本
 
 ```bash
-# 本机
-docker compose build
-docker save elab-rs/app:latest | gzip > elab-app.tar.gz
-scp elab-app.tar.gz user@vps:/tmp/
-# VPS
-cd /opt/elab
-docker load -i /tmp/elab-app.tar.gz
-docker compose up -d
+git tag v0.1.1 && git push origin v0.1.1       # Actions 构建并推送 :0.1.1 与 :latest
+ssh root@<VPS> /opt/novel/app/update.sh         # 拉镜像 → 停服 → 备份 app.db（保留 5 份）→ 启动 → 健康检查 → 清理旧镜像
 ```
 
-- 镜像只替换程序，`runtime-data/` 与 `backend-config.toml` 不受影响。
-- 数据库迁移在服务启动时自动执行，无需手动操作。注意 `20261216000003` 迁移把译文改为按流水线存储，**不回填旧译文**：升级前已翻好的章节需要重新翻译。
-
----
+- 推送到 `master` 且改了 `Dockerfile` / `server/` / `web/` / `docker/` 时也会构建 `sha-<短哈希>` 版本，用来在打 tag 前验证；`latest` 只跟 `v*` tag。也可在 Actions 页面手动 Run workflow。
+- 镜像只替换程序，数据目录是挂载进去的，升级不动数据；数据库迁移在启动时自动执行。`20261216000003`（译文按流水线分表）不回填旧译文，从该版本之前升级的章节需要重译。
+- 要固定某个版本：把单元文件里的 `:latest` 改成 `:0.1.1`，`daemon-reload` 后重启。
 
 ## 备份与恢复
 
+备份对象只有 `/opt/novel/app/runtime-data/`（`app.db` + `uploads/` + `covers/`）：
+
 ```bash
-cd /opt/elab
-docker compose stop app                       # 避免备份时写入
-tar czf elab-runtime-$(date +%F).tar.gz runtime-data/
-docker compose start app
+systemctl stop elab-app
+tar -C /opt/novel/app -czf /root/elab-runtime-$(date +%F).tgz runtime-data
+systemctl start elab-app
 ```
 
-恢复：把备份解压覆盖到 `/opt/elab/runtime-data/`（保持属主与 `LOCAL_UID/GID` 一致），然后 `docker compose up -d`。Caddy 证书在命名卷 `caddy_data` 中，丢了会自动重新申请，无需备份。
-
----
+恢复：停服 → 解包覆盖 `runtime-data/` → `chown -R novel:novel` → 启动。证书在 `/etc/letsencrypt/`，certbot 自动续期，不需要备份。
 
 ## 迁移开发数据（可选）
 
-本机 `server/runtime-data/` 与 VPS 的 `runtime-data/` 结构完全一致，可直接搬：
+把本地 `server/runtime-data/` 的内容（`app.db`、`uploads/`、`covers/`）复制到 `/opt/novel/app/runtime-data/`，`chown -R novel:novel` 后再首次启动：
 
 ```bash
-scp -r server/runtime-data user@vps:/opt/elab/
-ssh user@vps 'chown -R $(id -u):$(id -g) /opt/elab/runtime-data'
+scp -r server/runtime-data/* root@<VPS>:/opt/novel/app/runtime-data/
 ```
 
-> 搬过去后库里已有账户，`BOOTSTRAP_*` 会被跳过；账户沿用本机的密码。
+开发库里的用户会一并带过去；`elab-app.env` 的 bootstrap 账户若与已有邮箱冲突会按「已存在」跳过。
 
----
+## 私有仓库配额
 
-## 没有域名的变体
+- Actions：每月 2000 分钟（无缓存的一次完整构建通常几十分钟，命中层缓存时几分钟）。公开仓库不限。
+- GHCR：500 MB 存储。每个镜像版本解压后约 100–200 MB，版本多了会超出；定期在 GitHub 仓库 Packages 页面删除旧版本，VPS 端 `update.sh` 末尾的 `podman image prune -f` 只清本机不再引用的层。
 
-只能 HTTP 直连时：删掉 `compose.yml` 里的 `caddy` 服务与顶层 `volumes:` 段，给 `app` 加 `ports:` - `"8080:8080"`，并把 `backend-config.toml` 的 `session_cookie_secure` 改为 `false`、`app_base_url` 改为 `http://<VPS_IP>:8080`。此时 Cookie 明文传输，只适合内网或临时使用。
+## 附录：Docker Compose + Caddy（备选）
 
----
+需要 Docker 的机器用 `deploy/compose.yml`：`caddy`（80/443，自动 HTTPS）反代 `app:8080`，变量在 `deploy/.env.example`（`DOMAIN`、`BOOTSTRAP_*`、`LOCAL_UID/GID`）。本机构建后导出：
+
+```bash
+docker compose build                                   # 根目录 docker-compose.yml，产出 elab-rs/app:latest
+docker save elab-rs/app:latest | gzip > elab-app.tar.gz
+scp elab-app.tar.gz root@<VPS>:/opt/elab/ && ssh root@<VPS> docker load -i /opt/elab/elab-app.tar.gz
+```
+
+VPS 目录 `/opt/elab/`：`compose.yml`、`Caddyfile`、`backend-config.toml`、`.env`、`runtime-data/`；`docker compose up -d` 启动，备份用 `docker compose stop app` → 打包 `runtime-data` → `docker compose start app`。容器以 `${LOCAL_UID}:${LOCAL_GID}` 运行，`runtime-data/` 须属于该用户。
 
 ## 常见问题
 
-**Podman：绑定 80/443 失败**
-rootless Podman 默认不能绑定 1024 以下端口：用 root 运行，或放开限制 `sudo sysctl net.ipv4.ip_unprivileged_port_start=80`。启动命令用 `podman-compose -f compose.yml up -d`。
-
-**Podman rootless：容器写 runtime-data 报 permission denied**
-rootless Podman 里容器 uid 1000 是映射后的子 uid，不是宿主机用户。把 `.env` 的 `LOCAL_UID`/`LOCAL_GID` 设为 `0`（容器内 root 即宿主机用户），或改用 `podman run --userns=keep-id`。
-
-**Docker：`Permission denied` 写 runtime-data**
-`runtime-data/` 的属主与 `LOCAL_UID`/`LOCAL_GID` 不一致：`chown -R $(id -u):$(id -g) runtime-data`（root 部署用 1000:1000）。
-
-**容器启动即退出：`BOOTSTRAP_DEFAULT_EMAIL and BOOTSTRAP_DEFAULT_PASSWORD must be set together`**
-两个变量只设了一个，补齐或都清空。
-
-**看日志**
-`docker compose logs -f app`（Caddy 用 `logs -f caddy`）。后端还会把日志按天写到 `runtime-data/logs/`（挂载目录，会持久化）。镜像里 `/app` 属主是 root、容器以普通用户运行，所以 `log_file` 不要改回 `/app/logs`，否则建不了目录会启动失败。
+- **`systemctl start elab-app` 卡 90 秒后报 `Failed with result 'timeout'`**：conmon 不支持 sdnotify。把单元改成 `Type=simple`，`ExecStart` 去掉 `-d --sdnotify=conmon`（`--rm`、`--cidfile` 保留），再 `daemon-reload`。
+- **permission denied 写 runtime-data**：目录及文件必须属于 `novel`（`chown -R novel:novel /opt/novel/app/runtime-data`）。rootless 下容器内 root 就是宿主机的 novel，不会映射成别的 UID。
+- **`--memory=320m` 不生效**：日志提示 `memory controller is not delegated` 时，容器照常启动但不受此限制，可忽略。
+- **拉镜像 401 / 403**：私有仓库 token 缺 `read:packages`，或 token 的 repo access 不含该仓库；重新 `podman login ghcr.io`。
+- **80/443 被占**：`ss -ltnp` 查看；本路线里容器只绑 `127.0.0.1:8080`，80/443 必须留给 nginx。
+- **看日志**：`journalctl -u elab-app -f`（容器 stdout/stderr）；文件日志在 `/opt/novel/app/runtime-data/logs/app.log`。不要把 `log_file` 改到 `/app/logs`——镜像更新时会被整体替换。

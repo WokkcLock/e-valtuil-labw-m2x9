@@ -485,14 +485,14 @@ book/chapter/range + source_text_hash + model + prompt_version + glossary_versio
 ## 10. 部署与运维
 
 ### 10.1 部署形态
-- 交付物是 Docker 镜像 `elab-rs/app`（三阶段构建：Rust 编译 → Node 前端 → Debian 运行时），单个容器进程同时提供 API 与前端 SPA。
-- VPS 上由 `deploy/compose.yml` 编排两个服务：`caddy`（80/443，自动 HTTPS）反代到 `app:8080`；`app` 不对宿主机发布端口。
-- VPS 目录 `/opt/elab/`：`compose.yml`、`Caddyfile`、`backend-config.toml`、`.env`、`runtime-data/`（SQLite、上传、封面，唯一需要备份的目录）。
+- 交付物是 Docker 镜像 `ghcr.io/<owner>/<repo>/app`（三阶段构建：Rust 编译 → Node 前端 → Debian 运行时，GitHub Actions 构建并推到 GHCR），单个容器进程同时提供 API 与前端 SPA。
+- VPS 上以普通用户 rootless Podman 运行容器（`deploy/podman/elab-app.service`，只发布 `127.0.0.1:8080`），宿主机 nginx + certbot 负责 HTTPS（`deploy/nginx/elab.conf`）；`deploy/compose.yml` + Caddy 是需要 Docker 的备选编排。
+- VPS 目录 `/opt/novel/app/`：`backend-config.toml`、`elab-app.env`、`update.sh`、`runtime-data/`（SQLite、上传、封面，唯一需要备份的目录）。
 - 本地开发用根目录 `docker-compose.yml`（带构建段）或 `cd server && cargo run`。
-- 完整步骤（构建导出、首次启动、账户、更新、备份、常见问题）见 `docs/deploy.md`。
+- 完整步骤（一次性准备、首次部署、账户、更新、备份、常见问题）见 `docs/deploy.md`。
 
 ### 10.2 配置项（TOML）
-后端运行配置是 TOML 文件，**不再读取 `.env`**；`.env` 只给 docker compose 存编排变量（端口、UID、镜像源、bootstrap 用户）。配置文件查找顺序：
+后端运行配置是 TOML 文件，**不再读取 `.env`**；`.env` 只给 Docker Compose 备选路线存编排变量（端口、UID、镜像源、bootstrap 用户）。配置文件查找顺序：
 
 1. 环境变量 `BACKEND_CONFIG_PATH` 指向的文件（容器内固定为 `/app/backend-config.toml`）
 2. `./backend-config.toml`
@@ -507,12 +507,12 @@ book/chapter/range + source_text_hash + model + prompt_version + glossary_versio
 | `app_cors_allow_any` | `true` / `false` | 是否允许任意来源跨域，生产关闭 |
 | `database_url` | `sqlite:./runtime-data/app.db?mode=rwc` | SQLite 连接串（WAL），相对 cwd |
 | `upload_dir` / `cover_dir` | `./runtime-data/uploads` / `./runtime-data/covers` | 上传 EPUB 与封面目录，相对 cwd |
-| `log_level` / `log_file` | `debug` / `info`；`./logs/app.log` | 日志等级（环境变量 `LOG_LEVEL` 可覆盖）与按天滚动的文件路径（生产配置放 `./runtime-data/logs/`：镜像里 `/app` 是 root 属主、容器以普通用户运行，指向 `/app/logs` 会因建不了目录而启动失败） |
+| `log_level` / `log_file` | `debug` / `info`；`./logs/app.log` | 日志等级（环境变量 `LOG_LEVEL` 可覆盖）与按天滚动的文件路径（生产配置放 `./runtime-data/logs/`：`/app` 随镜像更新被整体替换，Compose 备选路线里它还是 root 属主、普通用户建不了目录） |
 | `session_ttl_seconds` / `session_cookie_secure` | `2592000` / 生产 `true` | 会话有效期；HTTPS 站点必须 `secure = true` |
 | `auth_registration_enabled` | `false` | 自助注册，依赖 SMTP 验证码 |
 | `auth_verify_code_ttl_seconds` / `auth_verify_code_resend_cooldown_seconds` / `auth_verify_code_max_attempts` | `600` / `60` / `5` | 验证码有效期、重发冷却、最大尝试次数 |
 | `smtp_host` / `smtp_port` / `smtp_username` / `smtp_password` / `smtp_from` / `smtp_use_starttls` | 空 / `587` / … / `true` | SMTP 发信；`smtp_host` 留空即不发邮件 |
-| `upload_max_mb` | `50` | 单文件上传上限；反代层请求体上限（Caddyfile `request_body max_size`）须不小于此值 |
+| `upload_max_mb` | `50` | 单文件上传上限；反代层请求体上限（nginx `client_max_body_size` / Caddyfile `request_body max_size`）须不小于此值 |
 | `rate_limit_login_per_min` / `rate_limit_upload_per_min` / `rate_limit_translate_per_min` | `10` / `20` / `60` | 每分钟限流阈值 |
 | `translation_target_language` | `Chinese Simplified` | 翻译目标语言（写入提示词） |
 | `section_split_target_scalar_count` | `1000` | 分段目标长度（scalar 数） |
@@ -523,12 +523,12 @@ book/chapter/range + source_text_hash + model + prompt_version + glossary_versio
 - `[llm.active_provider]` 与 `[providers.*]` 只给 bench 用：bench 查找顺序为 `bench.toml` 的 `llm_config` → `server/crates/bench/llm.toml`（已 gitignore，存放真实 Key）→ `server/backend-config.toml`。Web 服务的 LLM provider 由用户在设置页配置并存 DB。
 
 ### 10.3 可观测性
-- `tracing` 结构化日志：stderr（`docker compose logs -f app`）+ 文件 layer（`log_file`，按天滚动）。
+- `tracing` 结构化日志：stderr（`journalctl -u elab-app`；Compose 路线 `docker compose logs -f app`）+ 文件 layer（`log_file`，按天滚动）。
 - 指标：请求耗时、翻译耗时、缓存命中率、任务失败率。
 - 健康检查：`GET /api/v1/health`。
 
 ### 10.4 备份策略
-- 备份对象只有 `runtime-data/`（`app.db` + `uploads/` + `covers/`）：`docker compose stop app` → 打包 → `docker compose start app`，步骤见 `docs/deploy.md`。
+- 备份对象只有 `runtime-data/`（`app.db` + `uploads/` + `covers/`）：`systemctl stop elab-app` → 打包 → `systemctl start elab-app`，步骤见 `docs/deploy.md`。
 - 上传文件目录增量备份。
 - 恢复演练每月至少一次。
 

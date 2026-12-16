@@ -1,0 +1,33 @@
+# elab-app.service — 以普通用户 novel 通过 rootless Podman 运行 elabw-rs 镜像（podman 4.x 没有 Quadlet 的写法）。
+# 安装：install -m 644 deploy/podman/elab-app.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now elab-app
+# 版本：改 ExecStart 末尾的镜像 tag 后 daemon-reload + restart。
+# /run/user/999 按本机 novel 的 uid 修改（id -u novel）。
+[Unit]
+Description=elabw-rs app (rootless podman, user novel)
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/opt/novel/app
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=novel
+Group=novel
+Environment=XDG_RUNTIME_DIR=/run/user/999
+Environment=PODMAN_SYSTEMD_UNIT=%n
+Restart=always
+TimeoutStopSec=70
+ExecStartPre=-/usr/bin/podman rm -f elab-app
+ExecStart=/usr/bin/podman run --name elab-app --cidfile=/run/user/999/elab-app.cid \
+  --cgroups=no-conmon --rm --sdnotify=conmon -d \
+  --env-file=/opt/novel/app/elab-app.env \
+  -p 127.0.0.1:8080:8080 \
+  --memory=320m \
+  -v /opt/novel/app/backend-config.toml:/app/backend-config.toml:ro \
+  -v /opt/novel/app/runtime-data:/app/runtime-data \
+  ghcr.io/wokkclock/elab-rs/app:latest
+ExecStop=/usr/bin/podman stop --ignore --cidfile=/run/user/999/elab-app.cid -t 20
+ExecStopPost=-/usr/bin/podman rm --ignore --cidfile=/run/user/999/elab-app.cid
+
+[Install]
+WantedBy=multi-user.target
