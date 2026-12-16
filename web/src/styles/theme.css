@@ -16,4 +16,10 @@
   --reader-max-width: 720px;
   --reader-font-size: 17px;
   --reader-line-height: 2.0;
+
+  /* 字体不打包，按平台回退到系统字体：正文楷体优先，界面黑体。
+     第一位的 LXGW WenKai / PingFang SC 给自行安装了这些字体的机器，以后要打包也是同名接入 */
+  --font-body: "LXGW WenKai", "STKaiti", "华文楷体", "Kaiti SC", "KaiTi", "楷体",
+                "Songti SC", "Noto Serif CJK SC", "Noto Serif SC", serif;
+  --font-ui:   "PingFang SC", "DengXian", "等线", "Microsoft YaHei", system-ui, sans-serif;
 }
