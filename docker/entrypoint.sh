@@ -14,9 +14,9 @@ bootstrap_default_user() {
     exit 1
   fi
 
-  echo "Bootstrapping default user: $email"
+  echo "Bootstrapping default admin user: $email"
   set +e
-  output="$(./app admin user create --email "$email" --password "$password" 2>&1)"
+  output="$(./app admin user create --admin --email "$email" --password "$password" 2>&1)"
   status=$?
   set -e
 

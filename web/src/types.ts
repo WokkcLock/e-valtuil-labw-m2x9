@@ -1,5 +1,10 @@
 // ===== auth =====
-export interface UserInfo { id: string; email: string }
+// is_admin：管理员能在设置页管理账户（字段缺失时视为非管理员）
+export interface UserInfo { id: string; email: string; is_admin?: boolean }
+
+// ===== admin（只有管理员能调）=====
+export interface AdminUserItem { id: string; email: string; is_admin: boolean; created_at: number }
+export interface AdminUserListResponse { items: AdminUserItem[] }
 
 // ===== novels =====
 interface NovelBase {

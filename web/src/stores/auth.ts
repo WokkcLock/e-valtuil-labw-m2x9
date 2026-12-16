@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { authApi } from '../api/auth'
 import type { UserInfo } from '../types'
 
@@ -7,6 +7,7 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<UserInfo | null>(null)
   const initialized = ref(false)
   const registrationEnabled = ref(false)
+  const isAdmin = computed(() => user.value?.is_admin === true)
 
   async function init() {
     try {
@@ -27,5 +28,5 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = null
   }
 
-  return { user, initialized, registrationEnabled, init, setUser, logout }
+  return { user, initialized, registrationEnabled, isAdmin, init, setUser, logout }
 })

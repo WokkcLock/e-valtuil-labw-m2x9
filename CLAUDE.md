@@ -17,7 +17,7 @@ cd server && cargo test -p translate <name> # 运行单个测试函数（裸 `ca
 BACKEND_CONFIG_PATH=/path/to/config.toml cargo run  # 指定配置文件
 
 # Admin CLI
-cd server && cargo run -- admin user create --email <email> --password <password>
+cd server && cargo run -- admin user create --email <email> --password <password> [--admin]   # --admin 建管理员
 
 # Frontend
 cd web && npm ci && npm run dev             # 开发 (默认 5173 端口)
@@ -47,19 +47,20 @@ app/src/
   main.rs        → 同步入口：tracing 初始化(ChronoLocal) → tokio runtime → admin CLI / web server 分支；
                    启动时 recover_incomplete_jobs（把滞留 running 的 job 重置 queued）+ spawn worker 池
   app.rs         → 装配 AppState、build_router 并启动 HTTP 服务；cwd 下存在 web/dist/ 时同时 serve SPA，否则 API-only
-  admin.rs       → admin CLI（`admin user create ...`：邮箱去空格+小写，建号即视为已验证）
+  admin.rs       → admin CLI（`admin user create ... [--admin]`：邮箱去空格+小写，建号即视为已验证）
 api/src/
   router.rs      → build_api_routes(): /api/v1（含 /health）+ /api-docs(Scalar OpenAPI UI) + /api-docs/openapi.json
   state.rs       → AppState: db + Arc<Config> + Arc<ProviderResolver> + CancellationToken + Arc<JobQueue> + CancelRegistry
   openapi.rs     → utoipa ApiDoc：聚合各 handler 的 #[utoipa::path]，tag 中文化，挂载 Scalar UI
   middleware/    → trace.rs(trace_id) + rate_limit.rs（MVP 透传，未实际限流）
-  auth/          → 注册（邮箱验证码）/登录/登出/session cookie/public config (Argon2)；middleware::AuthUser extractor
+  auth/          → 注册（邮箱验证码）/登录/登出/session cookie/public config (Argon2)；middleware::AuthUser extractor + AdminUser（要求 is_admin，否则 403 admin_only）；session 响应带 is_admin
   novel/         → EPUB 上传解析入库、列表/详情/删除/下载/封面、文件夹
   reader/        → toc、章节、阅读进度；都按 `?pipeline=` 读 chapter_translations，缺省取 primary_pipeline（已译章最多的流水线）；render.rs 把 chapters.source_doc_json 的块与译文的 span 合成结构保持文档 `doc`（逐块原文 / 译文，插画与分隔原位），插画 / 版权页等非 story 章节没有 chapter_translations 行、`chapter_kind` 随章节下发
   task_man/      → 任务 start(含 mode)/page/detail/cancel/delete；只负责 job 记录 + 入队
   pipeline/      → GET /pipelines（注册流水线 + actions + glossary 能力 + 槽位 + 是否已装载）；
                    GET/PUT/DELETE /novels/{id}/pipelines/{name}/glossary[/{term_id}]（经 GlossaryEditor，不支持的 404、只读的 400）
   llm/           → 设置页：用户 LLM provider CRUD / 测连接 / 流水线装载（/api/v1/llm/*）
+  admin/         → 账户管理（管理员）：GET/POST /admin/users、POST /admin/users/{id}/password（重置密码并删掉该账户全部会话）；写 audit_logs
 common/src/
   config.rs      → Config（TOML 反序列化）+ ProviderKind + LlmApiTypes（`[llm.api_types]` 接口类型开关）；[llm.active_provider]/[providers.*] 现在只给 bench 用；已无 active_pipeline
   db/mod.rs      → SQLite (WAL) + sqlx::migrate! 自动迁移
@@ -95,15 +96,16 @@ bench/src/       → 评测引擎（align/case/judge/metrics/report），provide
   - `/api/v1/tasks/*` — 任务管理（task_man：start 带 `pipeline_name`/`mode`、page、detail、cancel、delete）
   - `/api/v1/pipelines` — 注册流水线清单（name/description/actions[]/capabilities{glossary, glossary_editable}/slots/configured）
   - `/api/v1/llm/providers[/{id}[/test]]`、`/api/v1/llm/bindings[/{pipeline_name}]`、`/api/v1/llm/api-types` — 设置页 LLM provider、流水线装载、接口类型开关
+  - `/api/v1/admin/users`（GET 列表 / POST 新建）、`/api/v1/admin/users/{id}/password`（POST 重置密码）— 账户管理，需管理员
   - `/api/v1/folders/*` — 文件夹
 - 响应格式：`{ "code": 0, "message": "ok", "data": T }`（成功）或 `{ "code": 40000, "message": "...", "data": null }`（失败）
 - 错误码：40000=BadRequest, 40100=Unauthorized, 40300=Forbidden, 40400=NotFound, 40900=Conflict, 50000=Internal(anyhow), 50001=Database(DbErr)
 - Handler 返回 `AppResult<T>`，由 `IntoResponse` 自动转换
-- 鉴权：cookie session（`AuthUser` extractor），所有非公开接口按 `user_id` 过滤数据
+- 鉴权：cookie session（`AuthUser` extractor），所有非公开接口按 `user_id` 过滤数据；管理接口用 `AdminUser`（要求 `users.is_admin`，否则 403 `admin_only`）
 
 ### Database
 
-SQLite (WAL mode)。**14 个 migration 文件**在 `server/migrations/`（启动自动运行），最新为 `20261216000003_per_pipeline_translations.sql`（译文改按 (chapter_id, pipeline_name) 存进 `chapter_translations`、job 加 `stage`、删 `glossary_entries`；不回填旧译文）。核心表：`users, novels, chapters`(只有原文), `folders, series, reading_progress, audit_logs, translation_jobs`(含 pipeline_name / mode / status / stage / 通用进度), `chapter_translations`(每条流水线一份整章译文，阅读器与 bench 唯一必读), `chapter_sections, pipeline_states`(各流水线私有中间态与资产), `user_llm_providers, user_pipeline_bindings`(用户 LLM 配置与装载)。完整 DDL、分层说明与各模块读写契约矩阵见 `docs/database-design.md`。ORM 层使用 Sea-ORM，迁移层使用 sqlx。外键已全部移除（业务层手动级联）。
+SQLite (WAL mode)。**16 个 migration 文件**在 `server/migrations/`（启动自动运行），最新为 `20261217000001_users_is_admin.sql`（`users` 加 `is_admin`；前一个 `20261216000003_per_pipeline_translations.sql` 把译文改按 (chapter_id, pipeline_name) 存进 `chapter_translations`、job 加 `stage`、删 `glossary_entries`，不回填旧译文）。核心表：`users`(含 is_admin), `novels, chapters`(只有原文), `folders, series, reading_progress, audit_logs, translation_jobs`(含 pipeline_name / mode / status / stage / 通用进度), `chapter_translations`(每条流水线一份整章译文，阅读器与 bench 唯一必读), `chapter_sections, pipeline_states`(各流水线私有中间态与资产), `user_llm_providers, user_pipeline_bindings`(用户 LLM 配置与装载)。完整 DDL、分层说明与各模块读写契约矩阵见 `docs/database-design.md`。ORM 层使用 Sea-ORM，迁移层使用 sqlx。外键已全部移除（业务层手动级联）。
 
 ### 任务管理与翻译执行解耦
 
@@ -160,8 +162,8 @@ styles/          → Tailwind CSS + CSS variables
 
 构建产物输出到 `web/dist/`，后端直接 serve 并做 SPA fallback（Vue Router history mode）。
 
-> 设置页 `/settings`：provider 卡片（增删改 + 测试连接）与每条流水线的装载表单（每个槽位选 provider + model）。`pipelines` store 的 `isConfigured(name)` 驱动 BookCard 的「未装载 LLM，去设置」提示与按钮禁用；旧后端（没有 `/llm`、`/pipelines` 的 `configured` 字段）时 store 回退为空列表 / 视为已配置。
+> 设置页 `/settings`：provider 卡片（增删改 + 测试连接）与每条流水线的装载表单（每个槽位选 provider + model）。`pipelines` store 的 `isConfigured(name)` 驱动 BookCard 的「未装载 LLM，去设置」提示与按钮禁用；旧后端（没有 `/llm`、`/pipelines` 的 `configured` 字段）时 store 回退为空列表 / 视为已配置。管理员另看到「账户管理」（建账户 / 重置密码，`/api/v1/admin/users`；重置自己的密码后当前会话被登出）。
 
 ### Deploy
 
-Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个用户。数据持久化通过 `server/runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`）。
+Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个**管理员**账户（`admin user create --admin`），之后在网页里建其他账户；VPS 部署步骤见 `docs/deploy.md`。数据持久化通过 `server/runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`）。

@@ -45,3 +45,28 @@ impl FromRequestParts<AppState> for AuthUser {
         })
     }
 }
+
+/// 管理员鉴权：先按 `AuthUser` 校验会话，再要求 `is_admin`，否则 403 `admin_only`。
+#[derive(Debug, Clone)]
+pub struct AdminUser {
+    pub user: User,
+    pub session_id: String,
+}
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = AuthUser::from_request_parts(parts, state).await?;
+        if !auth.user.is_admin {
+            return Err(AppError::Forbidden("admin_only".into()));
+        }
+        Ok(AdminUser {
+            user: auth.user,
+            session_id: auth.session_id,
+        })
+    }
+}

@@ -10,7 +10,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
-    // 38 个 handler：auth(6) + novel(11) + pipeline(4) + llm(8) + reader(4) + task_man(5)
+    // 41 个 handler：auth(6) + admin(3) + novel(11) + pipeline(4) + llm(8) + reader(4) + task_man(5)
     paths(
         // auth
         crate::auth::handlers::register_send_code,
@@ -19,6 +19,10 @@ use utoipa::OpenApi;
         crate::auth::handlers::logout,
         crate::auth::handlers::get_session_info,
         crate::auth::handlers::get_public_config,
+        // admin
+        crate::admin::handlers::list_users,
+        crate::admin::handlers::create_user,
+        crate::admin::handlers::reset_password,
         // novel
         crate::novel::handlers::upload_novel,
         crate::novel::handlers::list_novels,
@@ -65,6 +69,11 @@ use utoipa::OpenApi;
         crate::auth::models::UserInfo,
         crate::auth::models::LoginResponse,
         crate::auth::models::SessionResponse,
+        // admin
+        crate::admin::models::AdminUserItem,
+        crate::admin::models::AdminUserListResponse,
+        crate::admin::models::CreateUserBody,
+        crate::admin::models::ResetPasswordBody,
         // novel
         crate::novel::handlers::CreateFolderRequest,
         crate::novel::models::NovelListItem,
@@ -109,6 +118,7 @@ use utoipa::OpenApi;
     )),
     tags(
         (name = "认证", description = "注册/登录/登出/session/公开配置"),
+        (name = "账户管理", description = "管理员列出 / 新建账户、重置密码"),
         (name = "小说管理", description = "上传/列表/详情/删除/下载/封面/文件夹"),
         (name = "流水线", description = "可用的翻译流水线与术语表（预分析结果）"),
         (name = "LLM 配置", description = "用户自己的 LLM provider、连通性测试与流水线装载"),

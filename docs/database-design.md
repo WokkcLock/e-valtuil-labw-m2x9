@@ -27,6 +27,7 @@
   ./app admin user create --email user@example.com --password 'your-password'
   ```
 - **现有鉴权方式**：基于数据库 `sessions` 表的 Cookie Session。
+- **管理员建号（网页，已实现）**：`users.is_admin`（migration `20261217000001`）。容器首次启动时 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 由 entrypoint 跑 `./app admin user create --admin ...` 建出首个管理员；之后在设置页「账户管理」建其他账户 / 重置密码（`/api/v1/admin/users*`，`AdminUser` 鉴权，非管理员 403 `admin_only`）。重置密码会删掉该账户的全部 `sessions` 行，旧会话立即失效。首个管理员也可以在服务器上用 CLI `--admin` 建。
 
 ### 2.2 简化为 JWT 后的目标设计
 - **下线内容**：
@@ -83,6 +84,7 @@ erDiagram
         TEXT id PK
         TEXT email UK
         TEXT password_hash
+        INTEGER is_admin
         INTEGER token_version
         INTEGER is_disabled
         INTEGER created_at
@@ -233,6 +235,7 @@ CREATE TABLE users (
 );
 ```
 - 说明：去掉 `email_verified_at`（后台 CLI 建号默认即有效账号）；`sessions` 与 `email_verification_codes` 整表移除。
+- **现行（已实施）**：`users` 实际列为 `id, email, password_hash, email_verified_at, is_admin, created_at, updated_at`（migration `20261217000001` 加 `is_admin INTEGER NOT NULL DEFAULT 0`）；上面的 `token_version` / `is_disabled` 与去掉 `sessions` 属于早期规划，未实施。重置密码后让旧会话失效靠删 `sessions` 行，不靠 token 版本。
 
 #### 4.2 `folders`（书架文件夹 — 沿用现状）
 ```sql
@@ -483,6 +486,7 @@ CREATE TABLE IF NOT EXISTS chapter_translations (
 | **`bootstrap_qa`** | `novels`, `chapters`, `chapter_sections`, `pipeline_states`(bootstrap), `translation_jobs` | `chapter_sections`, `chapter_translations`, `pipeline_states`(bootstrap), `translation_jobs`（进度 + stage） |
 | **`jsonl_window`** | `novels`, `chapters`, `pipeline_states`(`items` / `glossary` / `glossary_user`), `translation_jobs` | `chapter_translations`, `pipeline_states`(`items` / `glossary` / `glossary_user`), `translation_jobs`（进度 + stage） |
 | **设置页 LLM 配置 (`api/llm`)** | `user_llm_providers`, `user_pipeline_bindings` | `user_llm_providers`, `user_pipeline_bindings` |
+| **账户管理 (`api/admin`)** | `users` | `users`（建号 / 重置密码），`sessions`（重置密码时删该账户全部会话），`audit_logs` |
 | **`ProviderResolver`（任务开始校验 / worker 执行共用）** | `user_llm_providers`, `user_pipeline_bindings` | —（只读；内存缓存 `LlmClient`） |
 | **评测引擎 (`crates/bench`)** | `novels`, `chapters`, `chapter_translations`（经 `contract::load_chapter_translation` 按流水线读） | `chapter_translations`（reset 时删本次运行流水线的行），独立 `runs/<tag>/bench.db`（不污染生产库） |
 
@@ -490,12 +494,14 @@ CREATE TABLE IF NOT EXISTS chapter_translations (
 
 ## 6. 迁移路径
 
-### 已完成（`server/migrations/`，共 14 个文件）
+### 已完成（`server/migrations/`，共 16 个文件）
 
 - `20261213000001`：`translation_jobs` 加 `pipeline_name` + 通用进度列；新建 `pipeline_states`。
 - `20261215000001`：`translation_jobs.mode`。
 - `20261216000001` / `20261216000002`：用户 LLM provider 表；去掉 provider 的两个分段长度列。
 - `20261216000003_per_pipeline_translations.sql`：新建 `chapter_translations`；`translation_jobs` 加 `stage`，旧库里塞在 `status` 的 `bootstrap` / `translating` 归一化为 `status='running'` + `stage`，旧 `mode='analyze'` 按流水线名改写为动作键（`jsonl_window` → `glossary`，其余 → `bootstrap`）；删 `chapters` 的 `translated_title` / `translation_text` / `translation_doc_json` / `translation_status`；`DROP TABLE glossary_entries`。**不回填**：旧译文随四列一起丢弃（用户决定不要旧数据）。
+- `20261216000004_drop_provider_default_temperature.sql`：去掉 `user_llm_providers.default_temperature`（温度改由流水线参数决定）。
+- `20261217000001_users_is_admin.sql`：`users` 加 `is_admin INTEGER NOT NULL DEFAULT 0`。
 
 ### 以下为早期规划（保留作背景，未全部实施）
 

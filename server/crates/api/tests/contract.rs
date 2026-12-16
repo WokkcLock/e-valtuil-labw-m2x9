@@ -4,12 +4,14 @@
 //! HTTP 路径、方法、核心响应 DTO 字段与统一响应信封 `{ code, message, data }`。
 //!
 //! 前端操作流水线相关的契约（任务模式、流水线列表、术语表、章节概况）在子模块 `pipeline_ui` 里，
-//! 共用本文件的测试服务器与登录夹具。
+//! 账户管理（管理员建号 / 重置密码）在子模块 `account_admin` 里，共用本文件的测试服务器与登录夹具。
 
 // `tests/` 下的顶层 .rs 都会被 Cargo 当成独立的集成测试；放进子目录并显式指定路径，
 // 让它只作为本 crate 的子模块参与编译。
 #[path = "contract/pipeline_ui.rs"]
 mod pipeline_ui;
+#[path = "contract/account_admin.rs"]
+mod account_admin;
 
 use std::sync::Arc;
 
@@ -130,6 +132,8 @@ fn openapi_contract_contains_all_frontend_endpoints() {
         ("/api/v1/auth/logout", &["post"]),
         ("/api/v1/auth/session", &["get"]),
         ("/api/v1/auth/public-config", &["get"]),
+        ("/api/v1/admin/users", &["get", "post"]),
+        ("/api/v1/admin/users/{id}/password", &["post"]),
         ("/api/v1/novels", &["get"]),
         ("/api/v1/novels/upload", &["post"]),
         ("/api/v1/novels/{novel_id}", &["get", "delete"]),
@@ -385,6 +389,22 @@ async fn create_authenticated_user(
     db: &sea_orm::DatabaseConnection,
     email: &str,
 ) -> (String, String) {
+    create_authenticated_user_with(db, email, false).await
+}
+
+/// 建一个带会话的管理员夹具，返回 (user_id, cookie)。
+async fn create_authenticated_admin(
+    db: &sea_orm::DatabaseConnection,
+    email: &str,
+) -> (String, String) {
+    create_authenticated_user_with(db, email, true).await
+}
+
+async fn create_authenticated_user_with(
+    db: &sea_orm::DatabaseConnection,
+    email: &str,
+    is_admin: bool,
+) -> (String, String) {
     use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
     let user_id = common::utils::uuid::new_user_id();
@@ -396,6 +416,7 @@ async fn create_authenticated_user(
         email: Set(email.to_string()),
         password_hash: Set("test-hash".to_string()),
         email_verified_at: Set(Some(now)),
+        is_admin: Set(is_admin),
         created_at: Set(now),
         updated_at: Set(now),
     }

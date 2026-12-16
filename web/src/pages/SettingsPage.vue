@@ -85,6 +85,53 @@
       </div>
     </section>
 
+    <section v-if="auth.isAdmin" class="block" data-test="accounts">
+      <div class="block-head">
+        <div>
+          <h2>账户管理</h2>
+          <p class="hint">只有管理员能看到这里。新建的账户直接视为已验证邮箱，用邮箱密码登录；重置密码后该账户已登录的会话全部失效（包括你自己）。</p>
+        </div>
+        <button class="btn-primary" @click="userEditorOpen = true">新建账户</button>
+      </div>
+      <table class="accounts">
+        <thead>
+          <tr><th>邮箱</th><th>角色</th><th class="col-time">创建时间</th><th></th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="u in accounts" :key="u.id">
+            <td>{{ u.email }}<span v-if="u.id === auth.user?.id" class="hint">（我）</span></td>
+            <td>{{ u.is_admin ? '管理员' : '普通' }}</td>
+            <td class="col-time hint">{{ new Date(u.created_at * 1000).toLocaleDateString() }}</td>
+            <td class="row-actions"><button class="btn-ghost sm" @click="openPassword(u)">重置密码</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <ModalDialog :open="userEditorOpen" title="新建账户" width="480px" @close="userEditorOpen = false">
+      <form id="user-form" class="form" @submit.prevent="onCreateUser">
+        <label>邮箱<input v-model.trim="userForm.email" type="email" required placeholder="someone@example.com" autocomplete="off" /></label>
+        <label>初始密码<input v-model="userForm.password" type="password" required minlength="8" autocomplete="new-password" placeholder="至少 8 位，告诉对方首次登录后自行牢记" /></label>
+        <p v-if="userFormError" class="error">{{ userFormError }}</p>
+      </form>
+      <template #footer>
+        <button class="btn-ghost" @click="userEditorOpen = false">取消</button>
+        <button class="btn-primary" type="submit" form="user-form" :disabled="userSubmitting">{{ userSubmitting ? '保存中…' : '保存' }}</button>
+      </template>
+    </ModalDialog>
+
+    <ModalDialog :open="passwordOpen" :title="`重置密码：${passwordTarget?.email ?? ''}`" width="480px" @close="passwordOpen = false">
+      <form id="password-form" class="form" @submit.prevent="onResetPassword">
+        <label>新密码<input v-model="passwordForm.password" type="password" required minlength="8" autocomplete="new-password" placeholder="至少 8 位" /></label>
+        <p class="hint">重置后该账户已登录的会话全部失效。</p>
+        <p v-if="passwordFormError" class="error">{{ passwordFormError }}</p>
+      </form>
+      <template #footer>
+        <button class="btn-ghost" @click="passwordOpen = false">取消</button>
+        <button class="btn-primary" type="submit" form="password-form" :disabled="passwordSubmitting">{{ passwordSubmitting ? '保存中…' : '保存' }}</button>
+      </template>
+    </ModalDialog>
+
     <ModalDialog :open="editorOpen" :title="editing ? '编辑 provider' : '添加 provider'" width="560px" @close="editorOpen = false">
       <form id="provider-form" class="form" @submit.prevent="onSubmit">
         <label>名称<input v-model.trim="form.name" required placeholder="比如：我的豆包" /></label>
@@ -122,16 +169,21 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { useAuthStore } from '../stores/auth'
 import { useLlmStore } from '../stores/llm'
 import { usePipelinesStore } from '../stores/pipelines'
 import { useToastStore } from '../stores/toast'
 import { pipelineLabel } from '../composables/useTaskDisplay'
-import type { LlmApiType, LlmBindingInput, LlmProvider, LlmProviderBody, LlmProviderKind, LlmTestResult, PipelineInfo, PipelineSlot } from '../types'
+import type { AdminUserItem, LlmApiType, LlmBindingInput, LlmProvider, LlmProviderBody, LlmProviderKind, LlmTestResult, PipelineInfo, PipelineSlot } from '../types'
+import { adminApi } from '../api/admin'
 import ModalDialog from '../components/ModalDialog.vue'
 
 const llm = useLlmStore()
 const pipelines = usePipelinesStore()
 const toast = useToastStore()
+const auth = useAuthStore()
+const router = useRouter()
 const KIND_LABELS: Record<LlmProviderKind, string> = {
   openai_chat: 'OpenAI Chat Completions', openai_responses: 'OpenAI Responses', anthropic: 'Anthropic Messages',
 }
@@ -279,8 +331,83 @@ async function onTest(p: LlmProvider) {
   }
 }
 
+// ===== 账户管理（只有管理员能看到；第一个管理员来自部署时的 BOOTSTRAP_DEFAULT_*）=====
+const accounts = ref<AdminUserItem[]>([])
+const userEditorOpen = ref(false)
+const userSubmitting = ref(false)
+const userFormError = ref('')
+const userForm = reactive({ email: '', password: '' })
+const passwordOpen = ref(false)
+const passwordSubmitting = ref(false)
+const passwordFormError = ref('')
+const passwordTarget = ref<AdminUserItem | null>(null)
+const passwordForm = reactive({ password: '' })
+
+// 后端的错误标识 → 面向用户的文案
+const ACCOUNT_ERRORS: Record<string, string> = {
+  email_already_registered: '该邮箱已注册',
+  invalid_email: '邮箱格式不对',
+  'password must be at least 8 characters': '密码至少 8 位',
+  user_not_found: '账户不存在',
+}
+function accountError(e: unknown): string {
+  const msg = (e as { message?: string } | null)?.message ?? ''
+  return ACCOUNT_ERRORS[msg] ?? (msg || '操作失败')
+}
+async function loadAccounts() {
+  if (!auth.isAdmin) return
+  try {
+    accounts.value = (await adminApi.listUsers()).data.items
+  } catch {
+    // 失败提示由请求层统一弹出
+  }
+}
+async function onCreateUser() {
+  userFormError.value = ''
+  userSubmitting.value = true
+  try {
+    const created = (await adminApi.createUser({ ...userForm })).data
+    accounts.value.push(created)
+    userEditorOpen.value = false
+    userForm.email = ''
+    userForm.password = ''
+    toast.show(`已创建账户 ${created.email}`)
+  } catch (e) {
+    userFormError.value = accountError(e)
+  } finally {
+    userSubmitting.value = false
+  }
+}
+function openPassword(u: AdminUserItem) {
+  passwordTarget.value = u
+  passwordForm.password = ''
+  passwordFormError.value = ''
+  passwordOpen.value = true
+}
+async function onResetPassword() {
+  const target = passwordTarget.value
+  if (!target) return
+  passwordFormError.value = ''
+  passwordSubmitting.value = true
+  try {
+    await adminApi.resetPassword(target.id, passwordForm.password)
+    passwordOpen.value = false
+    // 重置自己的密码会顺带踢掉当前会话：直接回登录页
+    if (target.id === auth.user?.id) {
+      await auth.logout()
+      router.push('/login')
+      return
+    }
+    toast.show(`已重置 ${target.email} 的密码`)
+  } catch (e) {
+    passwordFormError.value = accountError(e)
+  } finally {
+    passwordSubmitting.value = false
+  }
+}
+
 onMounted(async () => {
-  await Promise.all([llm.load(), pipelines.load()])
+  await Promise.all([llm.load(), pipelines.load(), loadAccounts()])
   initDrafts()
 })
 </script>
@@ -324,6 +451,11 @@ onMounted(async () => {
 .advanced summary { font-size: 13px; color: var(--ink-soft); cursor: pointer; }
 .advanced[open] summary { margin-bottom: 4px; }
 .error { font-size: 13px; color: var(--danger); margin: 0; }
+.accounts { width: 100%; border-collapse: collapse; font-size: 13px; }
+.accounts th, .accounts td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.accounts th { font-size: 12px; font-weight: 500; color: var(--muted); }
+.accounts .row-actions { text-align: right; }
+.accounts .btn-ghost.sm { font-size: 12px; padding: 5px 10px; }
 
 /* 手机：单列，装载表单的三个下拉竖着排 */
 @media (max-width: 768px) {
@@ -332,5 +464,6 @@ onMounted(async () => {
   .cards { grid-template-columns: 1fr; }
   .slot { grid-template-columns: 1fr; gap: 4px; }
   .slot select { width: 100%; }
+  .accounts .col-time { display: none; }
 }
 </style>

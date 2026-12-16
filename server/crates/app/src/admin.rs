@@ -9,6 +9,7 @@ pub async fn admin_create_user(
     db: &DatabaseConnection,
     email: &str,
     password: &str,
+    is_admin: bool,
 ) -> Result<(), String> {
     let email = email.trim().to_lowercase();
 
@@ -31,6 +32,7 @@ pub async fn admin_create_user(
         email: Set(email.clone()),
         password_hash: Set(password_hash),
         email_verified_at: Set(Some(now)),
+        is_admin: Set(is_admin),
         created_at: Set(now),
         updated_at: Set(now),
     };
@@ -53,6 +55,7 @@ pub async fn admin_create_user(
     println!("User created successfully:");
     println!("  ID:    {}", user_id);
     println!("  Email: {}", email);
+    println!("  Admin:  {}", if is_admin { "yes" } else { "no" });
     Ok(())
 }
 

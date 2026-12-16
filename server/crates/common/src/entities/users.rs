@@ -8,6 +8,7 @@ pub struct Model {
     pub email: String,
     pub password_hash: String,
     pub email_verified_at: Option<i64>,
+    pub is_admin: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }

@@ -10,6 +10,7 @@ pub struct User {
     #[serde(skip)]
     pub password_hash: String,
     pub email_verified_at: Option<i64>,
+    pub is_admin: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -21,6 +22,7 @@ impl From<common::entities::users::Model> for User {
             email: m.email,
             password_hash: m.password_hash,
             email_verified_at: m.email_verified_at,
+            is_admin: m.is_admin,
             created_at: m.created_at,
             updated_at: m.updated_at,
         }
@@ -103,6 +105,8 @@ pub struct UserInfo {
     pub id: String,
     /// 邮箱地址
     pub email: String,
+    /// 是否管理员（可以管理账户）
+    pub is_admin: bool,
 }
 
 impl From<&User> for UserInfo {
@@ -110,6 +114,7 @@ impl From<&User> for UserInfo {
         Self {
             id: user.id.clone(),
             email: user.email.clone(),
+            is_admin: user.is_admin,
         }
     }
 }

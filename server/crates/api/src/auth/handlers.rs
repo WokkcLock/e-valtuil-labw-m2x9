@@ -172,6 +172,7 @@ pub async fn register(
         email: Set(email.clone()),
         password_hash: Set(password_hash),
         email_verified_at: Set(Some(now)),
+        is_admin: Set(false),
         created_at: Set(now),
         updated_at: Set(now),
     };

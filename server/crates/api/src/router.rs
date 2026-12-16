@@ -1,3 +1,4 @@
+use crate::admin::routes::admin_routes;
 use crate::auth::routes::auth_routes;
 use crate::llm::routes::llm_routes;
 use crate::middleware::trace::trace_id_middleware;
@@ -37,6 +38,7 @@ pub fn build_api_routes(state: AppState) -> Router<AppState> {
     let api_v1 = Router::new()
         .route("/health", get(health::health_check))
         .merge(auth_routes())
+        .merge(admin_routes())
         .merge(novel_routes())
         .merge(pipeline_routes())
         .merge(llm_routes())

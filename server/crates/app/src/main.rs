@@ -168,7 +168,7 @@ async fn run_admin_cli(args: &[String]) {
     if args.len() < 3 {
         eprintln!("Usage: app admin <command> [args...]");
         eprintln!("Commands:");
-        eprintln!("  user create --email <email> --password <password>");
+        eprintln!("  user create --email <email> --password <password> [--admin]");
         std::process::exit(1);
     }
 
@@ -176,17 +176,22 @@ async fn run_admin_cli(args: &[String]) {
         "user" => {
             if args.len() < 4 || args[3] != "create" {
                 eprintln!(
-                    "Usage: app admin user create --email <email> --password <password>"
+                    "Usage: app admin user create --email <email> --password <password> [--admin]"
                 );
                 std::process::exit(1);
             }
 
             let mut email = String::new();
             let mut password = String::new();
+            let mut is_admin = false;
 
             let mut i = 4;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--admin" => {
+                        is_admin = true;
+                        i += 1;
+                    }
                     "--email" if i + 1 < args.len() => {
                         email = args[i + 1].clone();
                         i += 2;
@@ -212,7 +217,7 @@ async fn run_admin_cli(args: &[String]) {
                 .await
                 .expect("failed to initialize database");
 
-            if let Err(e) = admin::admin_create_user(&db, &email, &password).await {
+            if let Err(e) = admin::admin_create_user(&db, &email, &password, is_admin).await {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
