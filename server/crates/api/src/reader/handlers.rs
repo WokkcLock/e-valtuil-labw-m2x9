@@ -13,6 +13,7 @@ use crate::pipeline::models::PipelineQuery;
 use crate::state::AppState;
 
 use super::models::*;
+use super::render;
 
 #[utoipa::path(
     get,
@@ -73,13 +74,13 @@ pub async fn get_toc(
 
 #[utoipa::path(
     get,
-    summary = "获取章节译文",
+    summary = "获取章节（结构保持渲染文档 + 整章译文）",
     path = "/api/v1/translation/chapter/{chapter_id}",
     params(
         ("chapter_id" = String, Path, description = "章节 ID"),
         PipelineQuery,
     ),
-    responses((status = 200, description = "章节译文（含总章节数；按 pipeline 参数对应的流水线，不传用这本书的主流水线）", body = ChapterResponse)),
+    responses((status = 200, description = "章节渲染文档 `doc`（逐块原文 / 译文，插画与场景分隔按原位；按 pipeline 参数对应的流水线，不传用这本书的主流水线）+ 整章拼接译文 `translation_text`（旧客户端用）", body = ChapterResponse)),
     tag = "阅读",
     security(("session" = [])),
 )]
@@ -106,6 +107,12 @@ pub async fn get_chapter_translation(
         .filter(entities::chapters::Column::NovelId.eq(&chapter.novel_id))
         .count(&state.db)
         .await? as i64;
+    // 结构保持渲染：源文档 + 本流水线译文合成逐块对照的 doc；没有译文也下发（阅读器退回原文）
+    let source_doc = translate::contract::resolve_chapter_source_doc(&chapter)?;
+    let output = translation
+        .as_ref()
+        .and_then(|row| render::parse_translation_output(&row.translation_doc_json));
+    let doc = render::compose_render_doc(&source_doc, chapter.title.as_deref(), output.as_ref());
     let (translation_text, translation_status) = translation
         .map(|row| (row.translation_text, row.translation_status))
         .unwrap_or_else(|| {
@@ -123,6 +130,7 @@ pub async fn get_chapter_translation(
         translation_status,
         pipeline_name,
         chapter_kind: chapter.chapter_kind,
+        doc,
     }))
 }
 

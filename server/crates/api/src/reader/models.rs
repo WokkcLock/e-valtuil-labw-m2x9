@@ -45,6 +45,9 @@ pub struct ChapterResponse {
     pub pipeline_name: String,
     /// 章节类型（story / illustration / meta …）：非 story 的章节不翻译，客户端据此显示「不需要翻译」
     pub chapter_kind: String,
+    /// 结构保持渲染文档：源文档每个块按原位排列，可翻译块带 `source_html` / `translation_html`
+    /// （这条流水线没译这章时所有块只有原文，`translated` 为 false）。`translation_text` 仍保留给旧客户端。
+    pub doc: super::render::RenderDoc,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

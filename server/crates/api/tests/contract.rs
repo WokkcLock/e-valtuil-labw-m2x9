@@ -218,8 +218,13 @@ fn openapi_contract_contains_all_frontend_endpoints() {
                 "total_chapters",
                 "translation_status",
                 "pipeline_name",
+                "chapter_kind",
+                "doc",
             ],
         ),
+        ("RenderDoc", &["schema_version", "kind", "title", "translated_title", "translated", "blocks", "footnotes"]),
+        ("RenderBlock", &["idx", "type", "source_html", "translation_html", "absorbed"]),
+        ("RenderFootnote", &["id", "source_html", "translation_html"]),
         (
             "ProgressResponse",
             &["novel_id", "section_idx", "scroll_y", "updated_at"],
@@ -1399,4 +1404,179 @@ async fn api_types_switch_gates_provider_kinds() {
         "{}",
         body["data"]["error"]
     );
+}
+
+
+/// 阅读器结构保持：章节接口随章节下发逐块对照的 `doc`——插画、装饰等不可翻译块回到原位，
+/// 可翻译块带原文；这条流水线没有译文时整章都是原文，有译文时逐块带 `translation_html`。
+#[tokio::test]
+async fn chapter_endpoint_returns_render_doc_with_blocks_assets_and_translation() {
+    use axum::http::header::COOKIE;
+    use common::constants::{chapter_kind, chapter_status};
+    use common::doc_ir::ChapterDocument;
+    use common::entities::chapters;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+    use std::collections::BTreeMap;
+
+    let harness = spawn_isolated_harness().await;
+    let (_owner_id, cookie) =
+        create_authenticated_user(harness.db(), "reader@example.com").await;
+    let kuchie_png = make_test_png(800, 1200);
+    let ornament_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>"#;
+    let epub_bytes = build_synthetic_epub_bytes(&kuchie_png, ornament_svg);
+    let (content_type, body) = build_multipart_upload("doc.epub", &epub_bytes);
+    let upload: Value = harness
+        .server()
+        .post("/api/v1/novels/upload")
+        .add_header(COOKIE, cookie.as_str())
+        .content_type(&content_type)
+        .bytes(body.into())
+        .await
+        .json();
+    let novel_id = upload["data"]["novel_id"]
+        .as_str()
+        .expect("novel_id in upload response")
+        .to_string();
+    let ch_rows = chapters::Entity::find()
+        .filter(chapters::Column::NovelId.eq(&novel_id))
+        .order_by_asc(chapters::Column::ChapterIdx)
+        .all(harness.db())
+        .await
+        .expect("query chapters");
+    assert_eq!(ch_rows.len(), 3, "kuchie + ch1 + colophon");
+    let (ill, story) = (&ch_rows[0], &ch_rows[1]);
+    assert_eq!(ill.chapter_kind, chapter_kind::ILLUSTRATION);
+    assert_eq!(story.chapter_kind, chapter_kind::STORY);
+
+    // 1. 没有译文：结构原样下发，全部是原文
+    let (status, json) = get_json_auth(
+        harness.server(),
+        &format!("/api/v1/translation/chapter/{}", story.id),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let data = &json["data"];
+    assert_eq!(data["translation_status"], chapter_status::NO_TRANSLATE);
+    assert_eq!(data["translation_text"], "");
+    let doc = &data["doc"];
+    assert_eq!(doc["translated"], false);
+    assert_eq!(doc["kind"], "story");
+    assert_eq!(doc["title"], data["title"], "doc.title mirrors chapter title");
+    assert!(doc["footnotes"].is_array());
+    let blocks = doc["blocks"].as_array().expect("blocks array");
+    assert!(blocks.len() >= 3, "{blocks:?}");
+    assert_eq!(blocks[0]["type"], "heading");
+    assert_eq!(blocks[0]["level"], 1);
+    assert_eq!(blocks[0]["idx"], 0);
+    assert!(blocks[0]["source_html"].as_str().unwrap().contains("第一章"));
+    // 正文块原样下发（解析器上传时已把 ruby 归一成基字，这里只要求文本原样、首尾干净）
+    assert!(
+        blocks[1]["source_html"]
+            .as_str()
+            .unwrap()
+            .contains("小鳩は放課後の帰り道"),
+        "{blocks:?}"
+    );
+    // 装饰图（不可翻译块）按原位出现，且没有任何译文
+    assert!(
+        blocks.iter().any(|b| b["type"] != "paragraph" && b["type"] != "heading"),
+        "{blocks:?}"
+    );
+    assert!(
+        blocks.iter().all(|b| b["translation_html"].is_null() && b["absorbed"] == false),
+        "{blocks:?}"
+    );
+
+    // 插画章节：资源名、尺寸、布局都在块上
+    let (status, json) = get_json_auth(
+        harness.server(),
+        &format!("/api/v1/translation/chapter/{}", ill.id),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(json["data"]["translation_status"], chapter_status::NO_TRANSLATE);
+    let doc = &json["data"]["doc"];
+    assert_eq!(doc["kind"], "illustration");
+    let b = &doc["blocks"][0];
+    assert_eq!(b["type"], "illustration");
+    assert_eq!(b["asset"], "asset_0001.png");
+    assert_eq!((b["width"].as_u64(), b["height"].as_u64()), (Some(800), Some(1200)));
+    assert_eq!(b["layout"], "full_page");
+
+    // 2. 写入本流水线译文：可翻译块逐块带译文，不可翻译块仍为 null
+    let source_doc: ChapterDocument = serde_json::from_str(&story.source_doc_json).expect("source doc");
+    let input = translate::contract::ChapterTranslationInput::from_doc(
+        &story.id,
+        1,
+        story.title.clone(),
+        &source_doc,
+    );
+    let by_block: BTreeMap<u32, String> = input
+        .iter_blocks()
+        .map(|b| (b.block_idx, format!("译{}", b.block_idx)))
+        .collect();
+    assert!(by_block.len() >= 2, "{by_block:?}");
+    let output = translate::contract::ChapterTranslationOutput::from_one_to_one(
+        "bootstrap_qa",
+        Some("第一章 译".into()),
+        by_block,
+        BTreeMap::new(),
+    );
+    translate::contract::persist_chapter_translation(
+        harness.db(),
+        &story.id,
+        &source_doc,
+        output,
+        chapter_status::TRANSLATED,
+    )
+    .await
+    .expect("persist translation");
+
+    let (status, json) = get_json_auth(
+        harness.server(),
+        &format!("/api/v1/translation/chapter/{}?pipeline=bootstrap_qa", story.id),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let data = &json["data"];
+    assert_eq!(data["translation_status"], "translated");
+    assert_eq!(data["pipeline_name"], "bootstrap_qa");
+    let doc = &data["doc"];
+    assert_eq!(doc["translated"], true);
+    assert_eq!(doc["translated_title"], "第一章 译");
+    let blocks = doc["blocks"].as_array().expect("blocks array");
+    let mut translated_blocks = 0;
+    let mut untouched_blocks = 0;
+    for b in blocks {
+        let idx = b["idx"].as_u64().expect("idx");
+        assert_eq!(b["absorbed"], false, "{b:?}");
+        match b["translation_html"].as_str() {
+            Some(t) => {
+                assert_eq!(t, format!("译{idx}"), "{b:?}");
+                translated_blocks += 1;
+            }
+            None => {
+                assert!(
+                    b["type"] != "paragraph" && b["type"] != "heading" || b["source_html"].is_null(),
+                    "translatable block lost its translation: {b:?}"
+                );
+                untouched_blocks += 1;
+            }
+        }
+    }
+    assert!(translated_blocks >= 2, "{translated_blocks}");
+    assert!(untouched_blocks >= 1, "illustration / scene break stays untranslated: {blocks:?}");
+
+    // 其他流水线看这章仍是原文
+    let (status, json) = get_json_auth(
+        harness.server(),
+        &format!("/api/v1/translation/chapter/{}?pipeline=jsonl_window", story.id),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(json["data"]["doc"]["translated"], false);
 }
