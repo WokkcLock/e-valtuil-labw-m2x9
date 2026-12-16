@@ -1,4 +1,4 @@
-//! 分波并发执行：每一波并发跑完当前所有块并提交结果，再为仍未译出的条目规划下一波。
+//! 分波并发执行：每个请求一返回就写回章节状态并上报进度，一波结束再统一落盘、收尾、规划下一波。
 //!
 //! 只对「内容无效」做有限收敛（对半切 → 逐条）。传输层错误在 `LlmClient` 内部退避重试之后仍然失败时，
 //! 当前这一波结束后立即中止并保留已提交的部分，避免对故障中的供应商放大请求。
@@ -191,19 +191,35 @@ pub async fn execute_chunk(
     cancel: &CancellationToken,
 ) -> Result<ChunkResult, CompleteError> {
     let user = templates.user_message(chapter, chunk, glossary);
-    let response = completer
-        .complete_text(&templates.system, &user, cancel)
-        .await?;
+    execute_prepared(completer, &templates.system, &user, chunk.item_indexes.len(), cancel).await
+}
+
+/// [`execute_chunk`] 的后半段：提示词已经组装好，不再借用章节状态，调用方可以边收结果边改写章节。
+async fn execute_prepared(
+    completer: &dyn Completer,
+    system: &str,
+    user: &str,
+    expected: usize,
+    cancel: &CancellationToken,
+) -> Result<ChunkResult, CompleteError> {
+    let response = completer.complete_text(system, user, cancel).await?;
     let (_, body) = strip_leading_analysis(&response);
     let decoded = decode_jsonl(&body);
     Ok(ChunkResult {
-        translations: align_decoded(decoded, chunk.item_indexes.len()),
+        translations: align_decoded(decoded, expected),
     })
 }
 
-/// 每波结束后的回调：持久化已变更的章节、收尾完成的章节、上报进度。返回 `Err` 会中止运行。
+/// 运行过程的回调。两个方法返回 `Err` 都会中止运行。
 #[async_trait]
 pub trait WaveSink: Send {
+    /// 一个请求返回、译文写回章节状态之后调用：用来上报进度，让前端按块推进而不是按波推进。
+    /// 默认什么都不做。
+    async fn on_item_done(&mut self, _chapters: &[ChapterRun]) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// 一波结束后的回调：持久化已变更的章节、收尾完成的章节。
     async fn on_wave_done(&mut self, chapters: &[ChapterRun]) -> AppResult<()>;
 }
 
@@ -238,7 +254,8 @@ pub(crate) fn wave_size(concurrency: usize) -> usize {
 
 /// 运行整个计划。`queue` 是初始块；返回时 `chapters` 里的条目状态即为最终状态。
 ///
-/// 队列按 [`wave_size`] 分成若干波，每波结束提交一次（落盘、收尾、上报进度）。
+/// 队列按 [`wave_size`] 分成若干波；每个请求返回后立刻回调 [`WaveSink::on_item_done`]（上报进度），
+/// 每波结束提交一次（落盘、收尾、规划重试）。
 /// - 取消：在途请求不被打断，返回后不再派发；已完成的译文照常保留，`cancelled` 置真。
 /// - 传输层失败：当前这一波结束并提交之后返回 `Err`，之前各波的结果不受影响。
 pub async fn run_waves<S: WaveSink>(
@@ -267,21 +284,35 @@ pub async fn run_waves<S: WaveSink>(
         let chunks: Vec<Chunk> = queue.drain(..take).collect();
         stats.waves += 1;
 
+        // 提示词在发请求之前组装好，在途请求就不借用章节状态，结果一返回就能写回去
+        let prepared: Vec<(Chunk, Option<String>)> = chunks
+            .into_iter()
+            .map(|chunk| {
+                let user = chapters
+                    .get(chunk.chapter_index)
+                    .map(|chapter| templates.user_message(chapter, &chunk, glossary));
+                (chunk, user)
+            })
+            .collect();
         // 一个请求撞上传输层错误后，这一波里还没发出的请求不再发出
         let abort = Arc::new(AtomicBool::new(false));
-        let shared: &[ChapterRun] = chapters;
-        let outcomes: Vec<Option<WaveItem>> = stream::iter(chunks)
-            .map(|chunk| {
-                let chapter = shared.get(chunk.chapter_index);
+        let mut results = stream::iter(prepared)
+            .map(|(chunk, user)| {
                 let abort = Arc::clone(&abort);
                 async move {
                     if cancel.is_cancelled() || abort.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let outcome = match chapter {
-                        Some(chapter) => {
-                            execute_chunk(completer, templates, chapter, glossary, &chunk, cancel)
-                                .await
+                    let outcome = match user {
+                        Some(user) => {
+                            execute_prepared(
+                                completer,
+                                &templates.system,
+                                &user,
+                                chunk.item_indexes.len(),
+                                cancel,
+                            )
+                            .await
                         }
                         None => Err(CompleteError::Transport(format!(
                             "chunk references unknown chapter {}",
@@ -297,43 +328,15 @@ pub async fn run_waves<S: WaveSink>(
                     Some(WaveItem { chunk, outcome })
                 }
             })
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
+            .buffer_unordered(concurrency);
 
         let mut retries = Vec::new();
-        for wave_item in outcomes.into_iter().flatten() {
-            let WaveItem { chunk, outcome } = wave_item;
-            let Some(chapter) = chapters.get_mut(chunk.chapter_index) else {
+        while let Some(item) = results.next().await {
+            let Some(item) = item else {
                 continue;
             };
-            match outcome {
-                Ok(result) => {
-                    stats.requests += 1;
-                    let failed = apply_translations(chapter, &chunk, result.translations);
-                    if failed.is_empty() {
-                        continue;
-                    }
-                    if failed.len() == chunk.item_indexes.len() {
-                        stats.invalid_responses += 1;
-                    }
-                    mark_failed(chapter, &chunk, &failed);
-                    retries.extend(plan_retry(&chunk, &failed));
-                }
-                Err(CompleteError::Incomplete(_)) => {
-                    stats.requests += 1;
-                    stats.invalid_responses += 1;
-                    let failed: Vec<usize> = (0..chunk.item_indexes.len()).collect();
-                    mark_failed(chapter, &chunk, &failed);
-                    retries.extend(plan_retry(&chunk, &failed));
-                }
-                Err(CompleteError::Transport(message)) => {
-                    stats.requests += 1;
-                    transport_error.get_or_insert(message);
-                }
-                // 任务已取消：波次结束后由下方的取消检查收尾
-                Err(CompleteError::Cancelled) => {}
-            }
+            retries.extend(apply_outcome(chapters, &mut stats, &mut transport_error, item));
+            sink.on_item_done(chapters).await?;
         }
 
         sink.on_wave_done(chapters).await?;
@@ -356,6 +359,46 @@ pub async fn run_waves<S: WaveSink>(
         stats,
         cancelled: false,
     })
+}
+
+/// 把一个已返回请求的结果写回章节状态；返回需要排进后面波次重试的块。
+fn apply_outcome(
+    chapters: &mut [ChapterRun],
+    stats: &mut RunStats,
+    transport_error: &mut Option<String>,
+    WaveItem { chunk, outcome }: WaveItem,
+) -> Vec<Chunk> {
+    let Some(chapter) = chapters.get_mut(chunk.chapter_index) else {
+        return Vec::new();
+    };
+    match outcome {
+        Ok(result) => {
+            stats.requests += 1;
+            let failed = apply_translations(chapter, &chunk, result.translations);
+            if failed.is_empty() {
+                return Vec::new();
+            }
+            if failed.len() == chunk.item_indexes.len() {
+                stats.invalid_responses += 1;
+            }
+            mark_failed(chapter, &chunk, &failed);
+            plan_retry(&chunk, &failed)
+        }
+        Err(CompleteError::Incomplete(_)) => {
+            stats.requests += 1;
+            stats.invalid_responses += 1;
+            let failed: Vec<usize> = (0..chunk.item_indexes.len()).collect();
+            mark_failed(chapter, &chunk, &failed);
+            plan_retry(&chunk, &failed)
+        }
+        Err(CompleteError::Transport(message)) => {
+            stats.requests += 1;
+            transport_error.get_or_insert(message);
+            Vec::new()
+        }
+        // 任务已取消：波次结束后由下方的取消检查收尾
+        Err(CompleteError::Cancelled) => Vec::new(),
+    }
 }
 
 /// 写回有效译文，返回没有拿到译文的请求位置。
@@ -523,6 +566,8 @@ pub(crate) mod test_support {
     #[derive(Default)]
     pub(crate) struct RecordingSink {
         pub commits: Vec<Vec<Vec<ItemStatus>>>,
+        /// 每次 on_item_done 时的已译条目数
+        pub item_done: Vec<usize>,
         pub token: Option<CancellationToken>,
         pub cancel_at_commit: Option<usize>,
         pub fail_at_commit: Option<usize>,
@@ -530,6 +575,16 @@ pub(crate) mod test_support {
 
     #[async_trait]
     impl WaveSink for RecordingSink {
+        async fn on_item_done(&mut self, chapters: &[ChapterRun]) -> AppResult<()> {
+            self.item_done.push(
+                chapters
+                    .iter()
+                    .map(|run| run.translated_count())
+                    .sum(),
+            );
+            Ok(())
+        }
+
         async fn on_wave_done(&mut self, chapters: &[ChapterRun]) -> AppResult<()> {
             self.commits.push(
                 chapters
@@ -671,8 +726,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_queue_is_committed_in_bounded_waves() {
-        // 并发 1 时每波 16 块：40 块的队列分成 16 / 16 / 8 三波，每波结束提交一次，
-        // 前两波之后分别已译 16、32 条——进度和落盘都不必等到整本结束
+        // 并发 1 时每波 16 块：40 块的队列分成 16 / 16 / 8 三波，每波结束落盘一次（16 / 32 / 40 条）；
+        // 进度则每个请求返回就上报一次（40 次，逐条递增），不必等到波结束
         let texts: Vec<String> = (0..40).map(|n| format!("文{n}")).collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let mut chapters = runs(&[refs.as_slice()]);
@@ -713,6 +768,11 @@ mod tests {
             })
             .collect();
         assert_eq!(translated_after_each_wave, [16, 32, 40]);
+        assert_eq!(
+            sink.item_done,
+            (1..=40).collect::<Vec<_>>(),
+            "每个请求返回后都上报一次进度，而不是每波一次"
+        );
     }
 
     #[tokio::test]

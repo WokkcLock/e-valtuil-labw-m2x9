@@ -525,6 +525,11 @@ impl<'a> DbWaveSink<'a> {
 
 #[async_trait]
 impl WaveSink for DbWaveSink<'_> {
+    /// 每个请求返回就上报一次进度：一波有几十个块，按波上报前端会长时间不动
+    async fn on_item_done(&mut self, chapters: &[ChapterRun]) -> AppResult<()> {
+        report_progress(self.db, self.job_id, chapters).await
+    }
+
     async fn on_wave_done(&mut self, chapters: &[ChapterRun]) -> AppResult<()> {
         for run in chapters {
             if !run.is_complete() {
