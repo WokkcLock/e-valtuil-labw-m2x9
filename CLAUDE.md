@@ -145,14 +145,18 @@ queued → running → done
 ```
 api/             → axios HTTP 客户端分模块 (auth, novels, reader, tasks, pipelines, llm)
 pages/           → LibraryPage, ReaderPage, LoginPage, RegisterPage, SettingsPage
-components/      → BookCard, FileUploader, NavBar, ProgressBar, TocSidebar, GlossaryModal, TasksPanel,
-                   ReaderContent（原文 / 译文切换）, ChapterDoc（按块类型渲染 doc）, MicroText（微标记 → VNode）
+components/      → BookCard, FileUploader, ProgressBar, TocSidebar, GlossaryModal, TasksPanel, ChapterNav,
+                   ReaderContent（原文 / 译文切换）, ReaderSettings（Aa：字号 / 行高 / 页宽）, ChapterDoc（按块类型渲染 doc）, MicroText（微标记 → VNode）
 stores/          → Pinia stores: auth, library, reader, tasks, pipelines, llm, toast
+stores/readerSettings.ts → 阅读设置（字号 14–26 / 行高 1.5–2.5 / 页宽 窄中宽），localStorage `reader-settings`，应用为 CSS 变量 `--reader-font-size` / `--reader-line-height` / `--reader-max-width`（App 启动时 `useReaderSettings()` 读一次）
+composables/       → useTaskDisplay（任务阶段 / 进度文案）、useIsMobile（`matchMedia('(max-width: 768px)')` 单例）
 router/          → Vue Router (history mode)
 styles/          → Tailwind CSS + CSS variables
 ```
 
-阅读与任务都按流水线：BookCard 的动作按钮来自 `GET /pipelines` 的 `actions[]`（预分析 / 提取术语），「重译」只对所选流水线且已有译文时出现，「术语表」只在 `capabilities.glossary` 为真时出现；GlossaryModal 单一列表，`glossary_editable` 时可增删；ReaderPage 在有多个可读流水线时显示流水线下拉（`reader.switchPipeline`）；任务阶段文案由 `stage` 驱动（`composables/useTaskDisplay.ts`）。阅读器用章节接口的 `doc` 按块渲染（标题 / 段落 / 分隔 / 插画 / 脚注）：有译文默认显示译文，「看原文」纯前端切换（两种文本同一次响应到达）；未译章节显示原文并保留「看下一章已译」入口，插画章直接可读；微标记（em / strong / ruby / sup）由 `utils/microMarkup.ts` 转成 VNode，不用 v-html。
+阅读与任务都按流水线：BookCard 的动作按钮来自 `GET /pipelines` 的 `actions[]`（预分析 / 提取术语），「重译」只对所选流水线且已有译文时出现，「术语表」只在 `capabilities.glossary` 为真时出现；GlossaryModal 单一列表，`glossary_editable` 时可增删；ReaderPage 在有多个可读流水线时显示流水线下拉（`reader.switchPipeline`）；任务阶段文案由 `stage` 驱动（`composables/useTaskDisplay.ts`）。阅读器用章节接口的 `doc` 按块渲染（标题 / 段落 / 分隔 / 插画 / 脚注）：有译文默认显示译文，「看原文」纯前端切换（两种文本同一次响应到达）；未译章节显示原文并保留「看下一章已译」入口，插画章直接可读，所以每本书的「阅读」按钮永远在（没译文时是次要样式，点封面同样进阅读器）；微标记（em / strong / ruby / sup）由 `utils/microMarkup.ts` 转成 VNode，不用 v-html。
+
+移动端（单一断点 `@media (max-width: 768px)`，各组件 scoped CSS + `main.css` 的表单 / 弹窗通用规则）：书架的系列侧栏和阅读器的目录都变成抽屉（`open` prop + `close` emit + 遮罩，关着时 `inert`），顶栏多了「☰ 系列」/「‹ 书架」+「☰ 目录」入口；章节导航钉在底部；设置页 / 登录页单列。阅读设置（Aa）桌面是按钮下方的弹出层，手机是底部弹层（带「完成」）。
 
 构建产物输出到 `web/dist/`，后端直接 serve 并做 SPA fallback（Vue Router history mode）。
 

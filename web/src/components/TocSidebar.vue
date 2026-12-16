@@ -1,6 +1,11 @@
 <template>
-  <aside class="toc-side">
-    <router-link to="/" class="back">‹ 返回书架</router-link>
+  <!-- 手机：抽屉外面点一下关掉 -->
+  <div v-if="open" class="drawer-mask" @click="emit('close')"></div>
+  <aside class="toc-side" :class="{ open }" :inert="isMobile && !open">
+    <div class="toc-head">
+      <router-link to="/" class="back">‹ 返回书架</router-link>
+      <button class="drawer-x" aria-label="关闭目录" @click="emit('close')">×</button>
+    </div>
     <div class="toc-title" :title="reader.title">{{ reader.title }}</div>
     <div v-if="job" class="toc-job" :title="jobLine">{{ jobLine }}</div>
     <div
@@ -19,15 +24,20 @@
 import { computed } from 'vue'
 import { useReaderStore } from '../stores/reader'
 import { isActive, useTasksStore } from '../stores/tasks'
+import { usePipelinesStore } from '../stores/pipelines'
+import { useIsMobile } from '../composables/useIsMobile'
 import type { TocItem } from '../types'
 import { isSkipped } from '../composables/useTranslationStatus'
-import { usePipelinesStore } from '../stores/pipelines'
 import { modeLabel, pipelineLabel, stageProgressText, stageLabel } from '../composables/useTaskDisplay'
+
+// 桌面常驻左侧；手机上是抽屉，由父组件用 open 控制开关
+defineProps<{ open?: boolean }>()
+const emit = defineEmits<{ select: [idx: number]; close: [] }>()
+const isMobile = useIsMobile()
 
 const reader = useReaderStore()
 const tasks = useTasksStore()
 const pipelines = usePipelinesStore()
-const emit = defineEmits<{ select: [idx: number] }>()
 
 // 圆点：绿 = 已有译文，黄 = 正在翻译，灰 = 还没有
 function dotClass(item: TocItem): string {
@@ -66,7 +76,9 @@ const jobLine = computed(() => {
 .toc-side { width: 250px; background: var(--paper-deep); padding: 16px 12px; border-right: 1px solid var(--border);
   /* 钉在视口左侧：滚动正文时目录不动；目录过长时内部独立滚动 */
   position: sticky; top: 0; align-self: flex-start; height: 100vh; overflow-y: auto; }
-.back { display: block; font-size: 13px; margin-bottom: 10px; }
+.toc-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.back { font-size: 13px; }
+.drawer-x { display: none; width: 28px; height: 28px; padding: 0; border: none; background: transparent; color: var(--ink-soft); font-size: 18px; line-height: 1; cursor: pointer; }
 .toc-title { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 8px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toc-job { font-size: 12px; color: var(--warn); margin-bottom: 10px; padding: 6px 8px; background: rgba(240, 224, 192, .55);
@@ -81,4 +93,15 @@ const jobLine = computed(() => {
 .dot.run { background: #d9b25a; }
 .dot.skip { background: transparent; box-shadow: inset 0 0 0 1px var(--muted); }
 .ch.act .dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, .7); }
+
+/* 手机：目录变成从左滑出的抽屉，关着时不占位、不可聚焦 */
+@media (max-width: 768px) {
+  .toc-side { position: fixed; top: 0; bottom: 0; left: 0; width: min(300px, 85vw); height: auto; z-index: 1001;
+    transform: translateX(-100%); transition: transform .2s ease-out; }
+  .toc-side.open { transform: none; box-shadow: 0 0 40px rgba(40, 30, 15, .35); }
+  .drawer-mask { position: fixed; inset: 0; background: rgba(40, 30, 15, .45); z-index: 1000; }
+  .drawer-x { display: block; }
+  .ch { padding: 10px; }
+}
+@media (min-width: 769px) { .drawer-mask { display: none; } }
 </style>

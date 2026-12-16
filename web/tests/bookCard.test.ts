@@ -75,6 +75,16 @@ const confirmButton = (text: string) =>
   [...document.body.querySelectorAll('.modal-foot button')].find(b => b.textContent?.trim() === text)
 
 describe('BookCard：流水线声明的动作', () => {
+  it('没有译文也有「阅读」（次要样式），点封面同样打开：未译章节在阅读器里显示原文', async () => {
+    const { wrapper, button } = await mountCard(novel())
+    const read = button('阅读')!
+    expect(read).toBeTruthy()
+    expect(read.classes()).toContain('btn-ghost')
+    expect(read.attributes('title')).toBe('还没有译文，先读原文')
+    await read.trigger('click')
+    await wrapper.find('.cover').trigger('click')
+    expect(wrapper.emitted('open')).toEqual([['n1'], ['n1']])
+  })
   it('未翻译的书：选择器默认是服务端的默认流水线，「开始翻译」带上它', async () => {
     const { wrapper, mock, button, bodyOfLastPost } = await mountCard(novel())
 
@@ -131,7 +141,8 @@ describe('BookCard：流水线声明的动作', () => {
       pipelines: [{ name: 'bootstrap_qa', description: '预分析后逐章精翻', actions: [], capabilities: { glossary: true, glossary_editable: false } }],
     })
     expect(button('预分析')).toBeUndefined()
-    expect(wrapper.findAll('.actions:not(.minor) button').map(b => b.text())).toEqual(['开始翻译'])
+    // 「阅读」不是流水线动作，永远在
+    expect(wrapper.findAll('.actions:not(.minor) button').map(b => b.text())).toEqual(['开始翻译', '阅读'])
   })
 
   it('只有 capabilities.glossary 为真才显示「术语表」', async () => {

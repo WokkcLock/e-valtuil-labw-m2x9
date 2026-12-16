@@ -80,3 +80,12 @@ select:disabled { opacity: 0.6; cursor: not-allowed; }
   color: var(--ink);
 }
 .reader-text p { text-indent: 2em; margin-bottom: 1em; }
+
+/* 手机：可点区域够大，输入控件 16px 以上不触发 iOS 聚焦缩放；弹窗贴边 */
+@media (max-width: 768px) {
+  .modal-mask { padding: 12px; }
+  .modal { max-height: calc(100vh - 24px); }
+  input, textarea, select { font-size: 16px; }
+  .btn-link { padding: 6px 8px; }
+  .modal-foot .btn-ghost, .modal-foot .btn-danger, .modal-foot .btn-primary { padding: 8px 14px; }
+}

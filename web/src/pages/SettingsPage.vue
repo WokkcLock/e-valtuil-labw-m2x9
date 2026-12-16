@@ -324,4 +324,13 @@ onMounted(async () => {
 .advanced summary { font-size: 13px; color: var(--ink-soft); cursor: pointer; }
 .advanced[open] summary { margin-bottom: 4px; }
 .error { font-size: 13px; color: var(--danger); margin: 0; }
+
+/* 手机：单列，装载表单的三个下拉竖着排 */
+@media (max-width: 768px) {
+  .settings-page { padding: 16px 16px 40px; }
+  .page-top { flex-wrap: wrap; gap: 8px; }
+  .cards { grid-template-columns: 1fr; }
+  .slot { grid-template-columns: 1fr; gap: 4px; }
+  .slot select { width: 100%; }
+}
 </style>

@@ -1,13 +1,6 @@
 <template>
   <div class="reader-text">
     <template v-if="chapter?.doc">
-      <div class="ch-bar">
-        <span class="ch-meta">{{ sourceLine }}</span>
-        <!-- 原文与译文都在同一次响应里，切换只是换显示，不重新请求 -->
-        <button v-if="chapter.doc.translated" class="btn-toggle" @click="mode = mode === 'translation' ? 'source' : 'translation'">
-          {{ mode === 'translation' ? '看原文' : '看译文' }}
-        </button>
-      </div>
       <p v-if="notice" class="ch-notice">{{ notice }}</p>
       <ChapterDoc :doc="chapter.doc" :mode="mode" :novel-id="reader.novelId" />
       <div v-if="!readable" class="empty">
@@ -32,7 +25,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, watch } from 'vue'
 import { pipelineLabel } from '../composables/useTaskDisplay'
 import { isSkipped } from '../composables/useTranslationStatus'
 import { useReaderStore } from '../stores/reader'
@@ -40,10 +33,11 @@ import ChapterDoc from './ChapterDoc.vue'
 import type { ChapterTranslation } from '../types'
 
 const props = defineProps<{ chapter: ChapterTranslation | null }>()
+// 看原文 / 看译文的开关在顶栏（ReaderPage），这里只按传进来的值显示
+const mode = defineModel<'source' | 'translation'>('mode', { default: 'translation' })
 const reader = useReaderStore()
 
 // 默认看译文；换章回到默认
-const mode = ref<'source' | 'translation'>('translation')
 watch(() => props.chapter?.id, () => { mode.value = 'translation' })
 
 const hasTranslation = computed(() => !!props.chapter && props.chapter.translation_text.trim().length > 0)
@@ -52,11 +46,10 @@ const paragraphs = computed(() => {
   return text.split(/\n+/).map(s => s.trim()).filter(Boolean)
 })
 
-// 译文来源与质量提示：换过流水线重译时，一眼能看出这一章是谁译的（没译文时不说「来自」）
+// 旧后端（整章纯文本）的出处提示
 const sourceLine = computed(() => {
   const parts: string[] = []
-  const translated = props.chapter?.doc ? props.chapter.doc.translated : hasTranslation.value
-  if (props.chapter?.pipeline_name && translated) parts.push(`译文来自 ${pipelineLabel(props.chapter.pipeline_name)}`)
+  if (props.chapter?.pipeline_name && hasTranslation.value) parts.push(`译文来自 ${pipelineLabel(props.chapter.pipeline_name)}`)
   if (props.chapter?.translation_status === 'qa_failed') parts.push('本章未通过质量检查，译文可能有误')
   return parts.join(' · ')
 })
@@ -96,10 +89,7 @@ async function goNext() {
 
 <style scoped>
 .ch-title { font-size: 20px; color: var(--ink); margin-bottom: 12px; text-align: center; font-weight: 600; }
-.ch-bar { display: flex; justify-content: center; align-items: center; gap: 12px; margin-bottom: 8px; }
-.ch-meta { text-align: center; font-size: 12px; color: var(--muted); text-indent: 0 !important; }
-.btn-toggle { font-size: 12px; padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--ink-soft); cursor: pointer; }
-.btn-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.ch-meta { text-align: center; font-size: 12px; color: var(--muted); margin-bottom: 8px; text-indent: 0 !important; }
 .ch-notice { text-align: center; font-size: 12px; color: var(--warn); margin-bottom: 16px; text-indent: 0 !important; }
 .empty { text-align: center; padding: 40px 0 60px; color: var(--ink-soft); }
 .empty p { margin-bottom: 16px; font-size: 15px; }

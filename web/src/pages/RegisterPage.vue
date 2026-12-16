@@ -45,6 +45,10 @@ async function onRegister() {
 .auth-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
 .auth-card { width: 320px; background: var(--paper-card); border: 1px solid var(--border);
   border-radius: 12px; padding: 32px; display: flex; flex-direction: column; gap: 14px; }
+@media (max-width: 768px) {
+  .auth-wrap { padding: 16px; }
+  .auth-card { width: 100%; max-width: 360px; padding: 24px; }
+}
 .auth-card h1 { font-size: 22px; color: var(--ink); text-align: center; }
 .code-row { display: flex; gap: 8px; }
 .code-row input { flex: 1; }

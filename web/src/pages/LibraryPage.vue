@@ -1,9 +1,12 @@
 <template>
   <div class="lib-layout">
-    <FolderSidebar @select="onFolderSelect" />
+    <FolderSidebar :open="seriesOpen" @select="onFolderSelect" @close="seriesOpen = false" />
     <main class="lib-main">
       <header class="lib-top">
-        <h1>{{ currentName }}</h1>
+        <div class="lib-title">
+          <button class="menu-btn" title="系列" @click="seriesOpen = true">☰ 系列</button>
+          <h1>{{ currentName }}</h1>
+        </div>
         <div class="top-actions">
           <button class="btn-ghost" @click="tasksOpen = true">任务</button>
           <button class="btn-ghost" @click="router.push({ name: 'settings' })">设置</button>
@@ -54,11 +57,13 @@ const auth = useAuthStore()
 const router = useRouter()
 
 const tasksOpen = ref(false)
+// 手机上系列列表是抽屉，这里记它开没开
+const seriesOpen = ref(false)
 // 正在看哪本书的术语表；`pipeline` 是书卡上选中的 / 那条任务所用的流水线，不传时弹窗自己按书卡的选择来
 const glossaryTarget = ref<{ id: string; title: string; pipeline?: string } | null>(null)
 
 const currentName = computed(() =>
-  library.currentFolder ? library.folders.find(f => f.id === library.currentFolder)?.name || '文件夹' : '全部',
+  library.currentFolder ? library.folders.find(f => f.id === library.currentFolder)?.name || '系列' : '全部',
 )
 
 async function onFolderSelect() { await library.loadNovels() }
@@ -105,10 +110,23 @@ watch(jobKey, () => { void library.loadNovels(true) })
 
 <style scoped>
 .lib-layout { display: flex; min-height: 100vh; }
-.lib-main { flex: 1; padding: 24px 32px; }
-.lib-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.lib-main { flex: 1; min-width: 0; padding: 24px 32px; }
+.lib-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+.lib-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .lib-top h1 { font-size: 22px; color: var(--ink); }
+.menu-btn { display: none; align-items: center; gap: 4px; padding: 4px 8px; font-size: 13px; }
 .top-actions { display: flex; gap: 10px; align-items: center; }
 .empty { text-align: center; color: var(--ink-soft); padding: 60px 0; font-size: 14px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 18px; }
+
+/* 手机：单列，书卡横排；系列列表收进左上角按钮 */
+@media (max-width: 768px) {
+  .lib-main { padding: 14px 16px 32px; }
+  .lib-top { flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+  .lib-top h1 { font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .menu-btn { display: inline-flex; }
+  .top-actions { gap: 6px; }
+  .top-actions .btn-ghost { padding: 6px 10px; font-size: 13px; }
+  .grid { grid-template-columns: 1fr; gap: 12px; }
+}
 </style>

@@ -1,21 +1,24 @@
 <template>
   <div class="book-card">
-    <div class="cover" :class="{ clickable: canRead }" :title="canRead ? '打开阅读' : '这条流水线还没有可读的译文'" @click="onOpen">
+    <!-- 封面随时能点开：没译文时阅读器显示原文 -->
+    <div class="cover" title="打开阅读" @click="emit('open', novel.id)">
       <img v-if="novel.cover_path" :src="coverSrc" alt="cover" />
       <span v-else class="cover-fallback">{{ novel.title.slice(0, 4) }}</span>
     </div>
-    <div class="title" :title="novel.title">{{ novel.title }}</div>
-    <div class="author">{{ novel.author || '未知作者' }}</div>
+    <div class="body">
+      <div class="title" :title="novel.title">{{ novel.title }}</div>
+      <div class="author">{{ novel.author || '未知作者' }}</div>
 
-    <div class="meta">
-      <span class="badge" :class="badge.cls">{{ badge.text }}</span>
-      <!-- 译文是别的流水线出的：提醒一下这本书其实有译文，换回去就能读 -->
-      <span v-if="otherSources.length" class="src" :title="`已有 ${otherSources.map(pipelineLabel).join('、')} 的译文`">
-        {{ otherSources.map(pipelineShort).join(' / ') }}
-      </span>
+      <div class="meta">
+        <span class="badge" :class="badge.cls">{{ badge.text }}</span>
+        <!-- 译文是别的流水线出的：提醒一下这本书其实有译文，换回去就能读 -->
+        <span v-if="otherSources.length" class="src" :title="`已有 ${otherSources.map(pipelineLabel).join('、')} 的译文`">
+          {{ otherSources.map(pipelineShort).join(' / ') }}
+        </span>
+      </div>
+      <div v-if="showBar" class="prog"><div :style="{ width: pct + '%' }"></div></div>
+      <div v-if="active && job" class="job-line">{{ jobLine }}</div>
     </div>
-    <div v-if="showBar" class="prog"><div :style="{ width: pct + '%' }"></div></div>
-    <div v-if="active && job" class="job-line">{{ jobLine }}</div>
 
     <label v-if="pipelines.selectable" class="pipe">
       <span>流水线</span>
@@ -29,7 +32,6 @@
     <div class="actions">
       <template v-if="active">
         <button class="btn-ghost sm" @click="onCancel">取消任务</button>
-        <button v-if="canRead" class="btn-primary sm" @click="emit('open', novel.id)">阅读</button>
       </template>
       <template v-else>
         <!-- 流水线自己声明的动作（预分析、提取术语……）：动作键就是任务的 mode -->
@@ -41,6 +43,8 @@
           {{ primary.label }}
         </button>
       </template>
+      <!-- 没译文也能读：未译章节在阅读器里显示原文，所以这个按钮永远在 -->
+      <button class="sm" :class="canRead ? 'btn-primary' : 'btn-ghost'" :title="readTitle" @click="emit('open', novel.id)">阅读</button>
     </div>
     <div class="actions minor">
       <button v-if="!active && canRetranslate" class="btn-link" :disabled="blocked" @click="confirming = true">重译</button>
@@ -100,6 +104,7 @@ function summaryFor(name: string | undefined): PipelineChapterSummary {
 }
 const summary = computed(() => summaryFor(pipeline.value))
 const canRead = computed(() => hasTranslation(summary.value))
+const readTitle = computed(() => canRead.value ? '打开阅读' : '还没有译文，先读原文')
 // 别的流水线已经出的译文
 const otherSources = computed(() =>
   (props.novel.translations ?? []).filter(t => t.pipeline_name !== pipeline.value && t.chapter_translated > 0).map(t => t.pipeline_name))
@@ -142,7 +147,7 @@ const primary = computed<PrimaryAction | null>(() => {
       run: () => { void run('translate') },
     }
   }
-  return canRead.value ? { label: '阅读', kind: 'btn-primary', run: () => emit('open', props.novel.id) } : null
+  return null
 })
 
 // 失败提示（比如这本书已有别的任务在跑）由请求层的拦截器统一弹出，这里只管收尾
@@ -163,17 +168,15 @@ async function onCancel() {
 function onPick(e: Event) {
   pipelines.pick((e.target as HTMLSelectElement).value, props.novel.id)
 }
-function onOpen() {
-  if (canRead.value) emit('open', props.novel.id)
-}
 </script>
 
 <style scoped>
 .book-card { background: var(--paper-card); border: 1px solid var(--border); border-radius: 10px;
   padding: 14px; display: flex; flex-direction: column; gap: 6px; }
+/* 封面右边的书名 / 作者 / 状态 / 进度：手机上和封面并排 */
+.body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .cover { position: relative; height: 160px; background: var(--paper-deep); border-radius: 6px;
-  display: flex; align-items: center; justify-content: center; overflow: hidden; }
-.cover.clickable { cursor: pointer; }
+  display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }
 .cover img { width: 100%; height: 100%; object-fit: cover; }
 .cover-fallback { font-size: 18px; color: var(--ink-soft); }
 .title { font-size: 14px; font-weight: 600; color: var(--ink); line-height: 1.3;
@@ -194,4 +197,13 @@ function onOpen() {
 .actions.minor { justify-content: center; flex-wrap: wrap; }
 .btn-link.warn { color: var(--danger); display: inline-block; }
 .confirm-text { font-size: 14px; line-height: 1.7; color: var(--ink); margin-bottom: 10px; }
+
+/* 手机：横排书卡——封面在左，书名等信息在右，流水线和按钮在下方一行 */
+@media (max-width: 768px) {
+  .book-card { display: grid; grid-template-columns: 72px 1fr; column-gap: 12px; row-gap: 8px; }
+  .cover { grid-row: 1; height: 104px; }
+  .body { grid-column: 2; grid-row: 1; }
+  .pipe, .actions, .actions.minor { grid-column: 1 / -1; }
+  .actions .sm { flex: 1 1 auto; }
+}
 </style>

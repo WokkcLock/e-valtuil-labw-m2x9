@@ -64,24 +64,26 @@ describe('ReaderContent：结构保持文档', () => {
     expect(w.find('.doc-para').text()).toBe('第一段')
     expect(w.find('.doc-break').text()).toBe('＊ ＊ ＊')
     expect(w.find('.ch-notice').text()).toContain('尚未翻译')
-    expect(w.find('.btn-toggle').exists()).toBe(false)
     expect(w.find('.empty').text()).toContain('看下一章已译')
   })
 
-  it('已译章节默认显示译文，点「看原文」切到原文，再点切回', async () => {
-    const w = mountWith(chapter({
+  it('已译章节默认显示译文；顶栏把 mode 切到原文就显示原文，换章后要求切回译文', async () => {
+    const translated = chapter({
       translation_text: '译文', translation_status: 'translated',
       doc: doc({ translated: true, translated_title: '译章', blocks: [block({ source_html: '原文<em>强调</em>', translation_html: '<strong>译文</strong>' })] }),
-    }))
+    })
+    const w = mountWith(translated)
     expect(w.find('.doc-title').text()).toBe('译章')
     expect(w.find('.doc-para').html()).toContain('<strong>译文</strong>')
     expect(w.find('.ch-notice').exists()).toBe(false)
-    await w.find('.btn-toggle').trigger('click')
-    expect(w.find('.btn-toggle').text()).toBe('看译文')
+
+    await w.setProps({ mode: 'source' })
     expect(w.find('.doc-title').text()).toBe('章')
     expect(w.find('.doc-para').html()).toContain('<em>强调</em>')
-    await w.find('.btn-toggle').trigger('click')
-    expect(w.find('.doc-para').text()).toBe('译文')
+
+    // 换到另一章：开关在父组件手里，这里只能发 update:mode 让它回到译文
+    await w.setProps({ chapter: chapter({ id: 'c9', doc: doc({ translated: true, blocks: [block({ translation_html: '第二章' })] }) }) })
+    expect(w.emitted('update:mode')!.at(-1)).toEqual(['translation'])
   })
 
   it('n:m 并入的块看译文时藏起来，看原文时原位出现；脚注列表随模式切换', async () => {
@@ -93,7 +95,7 @@ describe('ReaderContent：结构保持文档', () => {
     expect(paras()).toEqual(['合一1'])
     expect(w.find('.doc-notes').text()).toContain('译注')
     expect(w.find('li#fn-1').exists()).toBe(true)
-    await w.find('.btn-toggle').trigger('click')
+    await w.setProps({ mode: 'source' })
     expect(paras()).toEqual(['源一', '源二'])
     expect(w.find('.doc-notes').text()).toContain('原注')
   })
