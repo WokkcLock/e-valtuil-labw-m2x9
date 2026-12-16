@@ -20,7 +20,10 @@ pub const SINGLE_RETRY_LIMIT: u32 = 1;
 /// 默认并发数；全局上限仍由 `LlmClient` 的限流器约束。
 pub const DEFAULT_CONCURRENCY: usize = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 发给模型的采样温度：翻译与术语提取共用。流水线策略，不属于 provider 配置。
+pub const DEFAULT_TEMPERATURE: f32 = 0.3;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JsonlWindowParams {
     /// 单块输入 token 预算，`0` 表示一条一块。
@@ -31,6 +34,8 @@ pub struct JsonlWindowParams {
     pub following_context_items: usize,
     /// 单个任务内的并发请求数。
     pub concurrency: usize,
+    /// 采样温度。
+    pub temperature: f32,
     /// 是否在 system 提示词里要求先输出结构化思考段。
     pub prompt_enhancement: bool,
     /// token 计数口径：`"o200k"`（tiktoken）或 `"estimate"`（字符估算）。
@@ -62,6 +67,7 @@ impl Default for JsonlWindowParams {
             preceding_context_items: 0,
             following_context_items: 0,
             concurrency: DEFAULT_CONCURRENCY,
+            temperature: DEFAULT_TEMPERATURE,
             prompt_enhancement: true,
             token_counter: token_count::O200K.to_owned(),
             target_language: None,
@@ -78,6 +84,11 @@ impl Default for JsonlWindowParams {
 }
 
 impl JsonlWindowParams {
+    /// 流水线固定叠加到每次 LLM 请求上的参数。
+    pub fn extra_param_overlay(&self) -> serde_json::Value {
+        serde_json::json!({ "temperature": self.temperature })
+    }
+
     /// 从 `PipelineRunOptions.params` 反序列化；`Null` 或空对象即默认值。
     pub fn from_value(value: &serde_json::Value) -> AppResult<Self> {
         let mut params = match value {

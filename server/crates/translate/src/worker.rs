@@ -350,10 +350,20 @@ async fn run_claimed_job(
         }
     };
 
+    // cancelled 状态由 cancel 接口直接写 DB；此处不覆盖已 cancelled 的 job
+    let cur = J::Entity::find_by_id(&job_id).one(&db).await.ok().flatten();
+    let already_cancelled = matches!(
+        cur.as_ref().map(|j| j.status.as_str()),
+        Some(premium_job_status::CANCELLED)
+    );
     let final_status = match outcome {
         Ok(Ok(())) => premium_job_status::DONE,
         Ok(Err(e)) => {
-            tracing::error!(error = %e, "job failed");
+            if already_cancelled {
+                tracing::info!(error = %e, "job ended after cancel");
+            } else {
+                tracing::error!(error = %e, "job failed");
+            }
             premium_job_status::FAILED
         }
         Err(panic) => {
@@ -362,12 +372,6 @@ async fn run_claimed_job(
         }
     };
 
-    // cancelled 状态由 cancel 接口直接写 DB；此处不覆盖已 cancelled 的 job
-    let cur = J::Entity::find_by_id(&job_id).one(&db).await.ok().flatten();
-    let already_cancelled = matches!(
-        cur.as_ref().map(|j| j.status.as_str()),
-        Some(premium_job_status::CANCELLED)
-    );
     if !already_cancelled {
         let _ = J::Entity::update_many()
             .col_expr(J::Column::Status, Expr::value(final_status))

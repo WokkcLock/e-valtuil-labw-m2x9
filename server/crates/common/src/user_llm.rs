@@ -22,7 +22,6 @@ pub fn provider_config_from_row(row: &P::Model) -> Result<LlmProviderConfig> {
         timeout_seconds: row.timeout_seconds.max(0) as u64,
         stream: row.stream,
         default_model: row.default_model.clone(),
-        default_temperature: row.default_temperature,
         models,
         rate_limit_per_min: row.rate_limit_per_min.map(|v| v.max(0) as u32),
         max_concurrency: row.max_concurrency.map(|v| v.max(0) as u32),
@@ -77,7 +76,6 @@ mod tests {
             timeout_seconds: 1,
             stream: false,
             default_model: "b".into(),
-            default_temperature: 0.3,
             models: HashMap::from([
                 ("a".to_string(), LlmModelConfig::default()),
                 ("b".to_string(), LlmModelConfig::default()),

@@ -57,7 +57,6 @@ api_key = "REPLACE_WITH_YOUR_KEY"
 base_url = "https://windhub.cc/v1"
 timeout_seconds = 180
 default_model =  "doubao-seed-2-0-pro-260215"
-default_temperature = 1.0
 rate_limit_per_min = 8
 max_concurrency = 2
 

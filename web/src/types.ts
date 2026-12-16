@@ -63,7 +63,7 @@ export interface LlmProviderBody {
   api_key: string
   chat_path?: string | null; headers?: Record<string, string>
   timeout_seconds?: number | null; stream?: boolean | null
-  default_model: string; default_temperature?: number | null
+  default_model: string
   models: Record<string, LlmModelConfig>
   rate_limit_per_min?: number | null; max_concurrency?: number | null
 }

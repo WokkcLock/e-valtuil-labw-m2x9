@@ -17,7 +17,6 @@ pub struct Model {
     pub timeout_seconds: i64,
     pub stream: bool,
     pub default_model: String,
-    pub default_temperature: f32,
     /// model 级覆盖：JSON 对象，结构同 common::config::LlmModelConfig
     pub models_json: String,
     pub rate_limit_per_min: Option<i64>,

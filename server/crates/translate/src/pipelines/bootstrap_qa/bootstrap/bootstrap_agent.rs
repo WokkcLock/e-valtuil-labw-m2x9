@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use common::config::Config;
 use crate::llm_client::{LlmClient, LlmMessage, LlmRequest};
@@ -259,11 +260,20 @@ pub struct BootStrapAgent {
     config: Arc<Config>,
     /// 启动时缓存 BootstrapState 的 JSON Schema，所有 run_segment 复用（避免每次 schema_for!）。
     schema: serde_json::Value,
+    /// 所属任务的取消令牌：触发时 LlmClient 丢弃进行中的请求、停止重试。
+    cancel: Option<CancellationToken>,
+    /// 流水线固定请求参数（temperature）。
+    extra_param_overlay: serde_json::Value,
 }
 
 impl BootStrapAgent {
     /// 从已有的 BootstrapState 恢复（断点续传）
-    pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
+    pub fn new(
+        llm_client: Arc<LlmClient>,
+        config: Arc<Config>,
+        cancel: Option<CancellationToken>,
+        temperature: f32,
+    ) -> Self {
         // schema_for! 只在此执行一次（运行时类型反射，昂贵）。
         // 序列化真失败时记告警、用空 schema 往下走：错误会以请求失败的形式暴露，而不是让任务线程 panic
         let schema =
@@ -275,6 +285,8 @@ impl BootStrapAgent {
             llm_client,
             config,
             schema,
+            cancel,
+            extra_param_overlay: serde_json::json!({ "temperature": temperature }),
         }
     }
 
@@ -329,7 +341,8 @@ impl BootStrapAgent {
                     system: &strict_prompt,
                     fallback_system: Some(&fallback_prompt),
                     schema: Some(&self.schema),
-                    extra_param_overlay: None,
+                    extra_param_overlay: Some(&self.extra_param_overlay),
+                    cancel: self.cancel.as_ref(),
                 })
                 .await
             {

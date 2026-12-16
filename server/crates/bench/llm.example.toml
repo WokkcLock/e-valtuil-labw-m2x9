@@ -32,7 +32,6 @@ api_key = "REPLACE_WITH_YOUR_ARK_AGENT_PLAN_KEY"
 timeout_seconds = 300
 stream = true
 default_model = "deepseek-v4.1-flash-economy"
-default_temperature = 0.7
 rate_limit_per_min = 30
 max_concurrency = 4
 
@@ -60,7 +59,6 @@ api_key = "REPLACE_WITH_YOUR_DEEPSEEK_API_KEY"
 timeout_seconds = 180
 stream = true
 default_model = "deepseek-chat"
-default_temperature = 0.7
 rate_limit_per_min = 30
 max_concurrency = 4
 
@@ -78,7 +76,6 @@ headers = { "User-Agent" = "elab-rs/0.1", "x-opencode-session" = "{{session_id}}
 timeout_seconds = 180
 stream = true
 default_model = "glm-5.3"
-default_temperature = 0.0
 rate_limit_per_min = 20
 max_concurrency = 4
 
@@ -94,7 +91,6 @@ api_key = "REPLACE_WITH_YOUR_API_KEY"
 timeout_seconds = 180
 stream = true
 default_model = "doubao-seed-2-0-pro-260215"
-default_temperature = 0.7
 rate_limit_per_min = 8
 max_concurrency = 2
 

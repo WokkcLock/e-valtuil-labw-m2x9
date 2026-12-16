@@ -160,7 +160,7 @@ pub async fn extract_glossary(
                 seed_round_user(&state.entries, &seeds_batch, &evidences, corpus)
             };
 
-            match ask(completer, &system, &fallback, &user).await {
+            match ask(completer, &system, &fallback, &user, cancel).await {
                 Ok(Some(response)) => {
                     let stats = apply_terms(&mut state.entries, &response.terms, corpus);
                     tracing::debug!(
@@ -193,6 +193,11 @@ pub async fn extract_glossary(
                     )));
                 }
                 Err(CompleteError::Incomplete(_)) => {}
+                // 任务已取消：保存账本后按取消收尾，不算失败
+                Err(CompleteError::Cancelled) => {
+                    sink.save(&state).await?;
+                    return Ok(state);
+                }
             }
 
             state.completed_rounds = round;
@@ -204,7 +209,8 @@ pub async fn extract_glossary(
         }
 
         if !cancel.is_cancelled()
-            && adjudicate_relations(completer, &mut state, params, target_language, corpus).await?
+            && adjudicate_relations(completer, &mut state, params, target_language, corpus, cancel)
+                .await?
         {
             dirty = true;
         }
@@ -229,6 +235,7 @@ async fn adjudicate_relations(
     params: &JsonlWindowParams,
     target_language: &str,
     corpus: &Corpus<'_>,
+    cancel: &CancellationToken,
 ) -> AppResult<bool> {
     if state.entries.is_empty() {
         return Ok(false);
@@ -248,7 +255,7 @@ async fn adjudicate_relations(
     let system = relation_system(params, target_language);
     let fallback = fallback_system(&system);
     let user = relation_user(&state.entries, &relations);
-    match ask(completer, &system, &fallback, &user).await {
+    match ask(completer, &system, &fallback, &user, cancel).await {
         Ok(Some(response)) => {
             let stats = apply_terms(&mut state.entries, &response.terms, corpus);
             tracing::debug!(
@@ -262,6 +269,8 @@ async fn adjudicate_relations(
         }
         Ok(None) => Ok(false),
         Err(CompleteError::Incomplete(_)) => Ok(false),
+        // 任务已取消：裁决没有生效，按未改动处理，由调用方按取消收尾
+        Err(CompleteError::Cancelled) => Ok(false),
         Err(CompleteError::Transport(message)) => Err(AppError::Internal(anyhow::anyhow!(
             "jsonl_window: glossary adjudication failed: {message}"
         ))),
@@ -274,10 +283,11 @@ async fn ask(
     system: &str,
     fallback: &str,
     user: &str,
+    cancel: &CancellationToken,
 ) -> Result<Option<ExtractionResponse>, CompleteError> {
     for attempt in 0..=PARSE_RETRIES {
         let text = completer
-            .complete_json(system, user, fallback, response_schema())
+            .complete_json(system, user, fallback, response_schema(), cancel)
             .await?;
         match parse_response(&text) {
             Some(parsed) => return Ok(Some(parsed)),
@@ -653,6 +663,29 @@ mod tests {
         assert_eq!(evidences[0].patterns[0].matched_item_count, 2);
         assert_eq!(evidences[0].patterns[0].samples.len(), 2);
         assert!(evidences[1].patterns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_saves_the_ledger_and_returns() {
+        let corpus = corpus();
+        let completer = FakeCompleter::with(|_, _, _| Err(CompleteError::Cancelled));
+        let mut sink = RecordingSink::default();
+
+        let state = extract_glossary(
+            &completer,
+            &corpus,
+            GlossaryState::default(),
+            "fp-1",
+            &JsonlWindowParams::default(),
+            "中文",
+            &CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .expect("cancel is not a failure");
+
+        assert_eq!(state.completed_rounds, 0);
+        assert_eq!(sink.saves.len(), 1, "账本在退出前保存");
     }
 
     #[tokio::test]

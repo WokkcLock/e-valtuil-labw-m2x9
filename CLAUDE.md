@@ -110,7 +110,7 @@ SQLite (WAL mode)。**14 个 migration 文件**在 `server/migrations/`（启动
 `task_man` 模块只管 **job 记录的 CRUD + 入队**，`translate/worker` 负责 **执行**，两者通过 `AppState` 共享的 `JobQueue`（tokio::mpsc）解耦：
 
 - `POST /api/v1/tasks`（task_man::start）：参数 `pipeline_name`（**必填**，必须是已注册名；缺失 / 空串 / 未注册 → 400。历史 job 行里名称为空时读写都按 `DEFAULT_PIPELINE_NAME` = `bootstrap_qa` 退默认）+ `mode`（缺省 `translate`：只译待翻译章节 / `retranslate`：清掉**本流水线**的译文与进度后整本重译 / 其他值必须是该流水线 `GET /pipelines` 里 `actions[]` 的 key（今天只有 `bootstrap` = bootstrap_qa 预分析、`glossary` = jsonl_window 提取术语），否则 400 `unknown_mode: <raw>`）。handler 先校验：流水线已注册、该用户该流水线的 LLM 槽位已全部装载（未装载 → 400，文案面向用户），同一本书上已有活动任务且模式兼容（`translate` 可搭 `retranslate` 的便车，其余必须完全相同）则直接复用，否则 400 `novel_busy`（一本书同时只有一个活动任务）；通过后建 job 记录(queued) → `state.job_queue.enqueue(job_id)` → 立即返回。handler **完全不知道 worker 如何执行**。
-- `POST /api/v1/tasks/{id}/cancel`（task_man::cancel）：从 `state.cancel_registry` 取出该 job 的 CancellationToken 并 `cancel()`；worker 在 checkpoint 处感知退出。
+- `POST /api/v1/tasks/{id}/cancel`（task_man::cancel）：从 `state.cancel_registry` 取出该 job 的 CancellationToken 并 `cancel()`。令牌会一路传进 `LlmClient::complete`（`LlmRequest.cancel`）：进行中的 LLM 请求立即丢弃、网络重试与退避立即停止（返回 `LlmProviderError::Cancelled`，不算失败），流水线在下一个 checkpoint 按取消收尾并保存账本。
 - 上传小说（`novel::upload_novel`）**只解析入库，不自动入队翻译**——翻译必须由用户手动 `POST /tasks` 触发。
 
 ### Job 状态机
@@ -132,7 +132,7 @@ queued → running → done
 
 ### LLM 配置：用户级 provider + 流水线装载（存 DB），TOML 只给 bench
 
-- Web 服务里 provider 属于**用户**：表 `user_llm_providers`，由设置页通过 `/api/v1/llm/providers` CRUD 维护，`POST /llm/providers/{id}/test` 测连接。字段与 TOML `[providers.*]` 对齐（kind / base_url / api_key / chat_path / headers_json / timeout_seconds / stream / default_model / default_temperature / models_json / rate_limit_per_min / max_concurrency）。**provider 不再有分段长度字段**：一次调用塞多少文本是流水线策略，由各流水线自己的参数决定（`bootstrap_qa` → `BootstrapQaParams`，来自任务的 `PipelineRunOptions::params`，默认预分析 20000 / 翻译 10000，未知键报错）。`api_key` 当前**明文入库**（见 `docs/database-design.md` 4.12），接口返回一律经 `mask_secret` 打码。
+- Web 服务里 provider 属于**用户**：表 `user_llm_providers`，由设置页通过 `/api/v1/llm/providers` CRUD 维护，`POST /llm/providers/{id}/test` 测连接。字段与 TOML `[providers.*]` 对齐（kind / base_url / api_key / chat_path / headers_json / timeout_seconds / stream / default_model / models_json / rate_limit_per_min / max_concurrency）。**provider 不再有分段长度字段**：一次调用塞多少文本是流水线策略，由各流水线自己的参数决定（`bootstrap_qa` → `BootstrapQaParams`，来自任务的 `PipelineRunOptions::params`，默认预分析 20000 / 翻译 10000，未知键报错；`temperature` 也在这里，默认 0.3，由流水线叠加到每次请求上；provider 的 `extra_params` 里写 `"temperature": null` 可钉住不发，用于不接受该参数的模型）。`api_key` 当前**明文入库**（见 `docs/database-design.md` 4.12），接口返回一律经 `mask_secret` 打码。
 - provider 接口类型开关在 TOML `[llm.api_types]`（`openai_chat` / `openai_responses` / `anthropic`，默认 true / false / false）。`GET /api/v1/llm/api-types` 给设置页渲染类型下拉；关闭的类型：新建 / 改类型 → 400，装载到流水线 → 400，测连接 / 开任务给明确错误；存量行保留但接口返回 `enabled: false`。开关只是准入，**不代表已实现**：目前只有 `openai_chat` 有实现，其余类型打开后调用会得到「未实现」错误。
 - 流水线只声明自己需要哪些 LLM 槽位（`TranslationPipeline::llm_slots() -> Vec<LlmSlot{key,label,description}>`，`LlmSlot::TRANSLATE` 是通用正文翻译槽）；「某用户给某流水线每个槽位绑哪个 provider / model」存 `user_pipeline_bindings`（`GET /llm/bindings`，`PUT /llm/bindings/{pipeline_name}`；`model` 为空用 provider 的 `default_model`）。
 - 任务开始时 `ProviderResolver::resolve` 把两者拼成 `LlmSlots`（槽位 → `Arc<LlmClient>`），并按 (provider_id, updated_at, model) 缓存客户端，同一 provider 的限流器跨任务复用；改 key / base_url 后 `updated_at` 变化自然失效。任一槽位未装载、provider 已删或配置非法 → 任务不能开始（接口侧 400）。bench 与测试用 `ProviderResolver::fixed(client)`（所有槽位同一客户端，不查库）。

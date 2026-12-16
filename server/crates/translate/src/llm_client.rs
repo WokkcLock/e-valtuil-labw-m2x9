@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::providers::{
@@ -129,12 +130,50 @@ impl LlmClientRequestConfig {
 /// - `fallback_system`：降级 system（含 schema + 防御文案）。Some 启用 Phase 2 兜底；None 则 strict 失败直接 Err。
 /// - `schema`：结构化意图。Some 且 model tier==JsonSchema 时触发 Phase 1 strict；None 为非结构化（纯续写）。
 /// - `extra_param_overlay`：agent 覆盖层，shallow merge 到 config extra_params（同名字段覆盖）。
+/// - `cancel`：所属任务的取消令牌；触发时丢弃进行中的请求并停止重试（见 `or_cancel`）。
 pub struct LlmRequest<'a> {
     pub history: &'a mut Vec<LlmMessage>,
     pub system: &'a str,
     pub fallback_system: Option<&'a str>,
     pub schema: Option<&'a serde_json::Value>,
     pub extra_param_overlay: Option<&'a serde_json::Value>,
+    pub cancel: Option<&'a CancellationToken>,
+}
+
+/// extra_param 合并：config 为 base，overlay 覆盖同名字段（shallow merge）。
+/// 值为 `null` 的键最终不发送：config 里写 `null` 表示钉住「不发」（抵消流水线叠加的参数，
+/// 例如推理模型不接受 `temperature`），overlay 里的 `null` 同样被丢弃。
+fn merged_extra_params(
+    base: &serde_json::Value,
+    overlay: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut merged = base.clone();
+    let pinned: Vec<String> = base
+        .as_object()
+        .map(|o| o.iter().filter(|(_, v)| v.is_null()).map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    if let Some(overlay) = overlay {
+        json_value_merge(&mut merged, overlay);
+    }
+    if let Some(obj) = merged.as_object_mut() {
+        obj.retain(|k, v| !v.is_null() && !pinned.contains(k));
+    }
+    merged
+}
+
+/// 有取消令牌时，令牌一触发就丢弃 `fut`（进行中的 HTTP 请求随之取消）并返回
+/// [`LlmProviderError::Cancelled`]；没有令牌则原样等待。
+async fn or_cancel<T>(
+    cancel: Option<&CancellationToken>,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, LlmProviderError> {
+    match cancel {
+        None => Ok(fut.await),
+        Some(token) => tokio::select! {
+            _ = token.cancelled() => Err(LlmProviderError::Cancelled),
+            output = fut => Ok(output),
+        },
+    }
 }
 
 /// 统一的 LLM 调用客户端。
@@ -197,18 +236,20 @@ impl LlmClient {
     /// provider.execute 返回可重试错误（Network/5xx/429）→ 指数退避后重发；不可重试错误立即返回。
     /// 下沉至此使所有 agent（bootstrap / translate / ...）自动获得抖动容错，无需各自实现。
     /// 退避必须 sleep：代理瞬时熔断有窗口期，立即重试会撞同一窗口。
+    /// `cancel`：任务取消时丢弃进行中的请求并停止重试。
     async fn execute_with_retry<'a>(
         &self,
         system: &str,
         history: &Vec<LlmMessage>,
         cfg: &ProviderExecConfig<'a>,
+        cancel: Option<&CancellationToken>,
     ) -> Result<String, LlmProviderError> {
         const MAX_NETWORK_RETRIES: usize = 4;
         let mut fails: usize = 0;
         loop {
-            match self.provider.execute(system, history, cfg).await {
-                Ok(s) => return Ok(s),
-                Err(e) if e.is_retryable() => {
+            match or_cancel(cancel, self.provider.execute(system, history, cfg)).await {
+                Ok(Ok(s)) => return Ok(s),
+                Ok(Err(e)) if e.is_retryable() => {
                     fails += 1;
                     if fails >= MAX_NETWORK_RETRIES {
                         return Err(e);
@@ -220,9 +261,11 @@ impl LlmClient {
                         error = %e,
                         "LLM execute: retryable error, backing off"
                     );
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                    or_cancel(cancel, tokio::time::sleep(std::time::Duration::from_secs(backoff)))
+                        .await?;
                 }
-                Err(e) => return Err(e),
+                Ok(Err(e)) => return Err(e),
+                Err(cancelled) => return Err(cancelled),
             }
         }
     }
@@ -244,11 +287,7 @@ impl LlmClient {
         &self,
         request: LlmRequest<'a>,
     ) -> Result<String, LlmProviderError> {
-        // ── extra_param 合并：config 为 base，agent overlay 覆盖同名字段（shallow merge）──
-        let mut merged_extra = self.config_extra_params.clone();
-        if let Some(overlay) = request.extra_param_overlay {
-            json_value_merge(&mut merged_extra, overlay);
-        }
+        let merged_extra = merged_extra_params(&self.config_extra_params, request.extra_param_overlay);
 
         // ── Phase 1: strict 尝试（仅当 schema 提供 且 model 声明支持 json_schema）──
         let can_strict =
@@ -264,7 +303,7 @@ impl LlmClient {
             // 下面使用了再借用技巧, &*request.history, 因为方法需要的是一个不可变引用，但是
             // request.history是一个可变引用, 通过再借用的方式进行降级
             match self
-                .execute_with_retry(request.system, &*request.history, &cfg)
+                .execute_with_retry(request.system, &*request.history, &cfg, request.cancel)
                 .await
             {
                 Ok(text) => {
@@ -309,11 +348,14 @@ impl LlmClient {
         loop {
             // 有限流器则获取许可，否则直接放行（每次 provider 调用，含续写轮，都计限流）
             let _permit = match &self.limiter {
-                Some(lim) => Some(lim.acquire().await),
+                Some(lim) => Some(or_cancel(request.cancel, lim.acquire()).await?),
                 None => None,
             };
 
-            match self.execute_with_retry(system, &*request.history, &cfg).await {
+            match self
+                .execute_with_retry(system, &*request.history, &cfg, request.cancel)
+                .await
+            {
                 Ok(text) => {
                     accumulated.push_str(&text);
                     // 成功：清理续写期间追加的消息，history 恢复到调用前状态
@@ -363,9 +405,9 @@ impl LlmClient {
                             attempt = attempts,
                             error = %e,
                             delay_ms = delay.as_millis(),
-                            "LLM request failed, retrying"
-                        );
-                        tokio::time::sleep(delay).await;
+                        "LLM request failed, retrying"
+                    );
+                        or_cancel(request.cancel, tokio::time::sleep(delay)).await?;
                         delay *= 2;
                         continue;
                     }
@@ -385,6 +427,24 @@ impl LlmClient {
 mod tests {
     use super::*;
     use common::config::{LlmModelConfig, ResponseFormatTier};
+
+    #[tokio::test]
+    async fn or_cancel_drops_the_pending_request_once_the_token_fires() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let outcome = or_cancel(Some(&token), std::future::pending::<String>()).await;
+        assert!(matches!(outcome, Err(LlmProviderError::Cancelled)));
+        assert!(!LlmProviderError::Cancelled.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn or_cancel_passes_the_result_through_otherwise() {
+        let token = CancellationToken::new();
+        let outcome = or_cancel(Some(&token), async { "ok".to_string() }).await;
+        assert_eq!(outcome.unwrap(), "ok");
+        let outcome = or_cancel(None, async { 7u32 }).await;
+        assert_eq!(outcome.unwrap(), 7);
+    }
 
     #[test]
     fn merge_headers_overrides_case_insensitively() {
@@ -424,7 +484,6 @@ mod tests {
             timeout_seconds: 30,
             stream: true,
             default_model: "m1".into(),
-            default_temperature: 0.0,
             models,
             rate_limit_per_min: None,
             max_concurrency: None,

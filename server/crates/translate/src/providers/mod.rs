@@ -54,7 +54,9 @@ pub enum LlmProviderError {
     RequestSerialize(#[from] serde_json::Error),
 
     /// 网络层错误：连接失败 / 超时 / 读响应体失败。
-    #[error("LLM network request failed: {0}")]
+    /// 显示时拼接 source 链：reqwest 顶层文案只有 "error sending request for url (...)"，
+    /// 超时 / 连接被重置等真实原因在 source 里。
+    #[error("LLM network request failed: {}", error_chain_text(.0))]
     Network(#[from] reqwest::Error),
 
     /// API 返回非 2xx，保留状态码供上层重试判断
@@ -86,6 +88,10 @@ pub enum LlmProviderError {
     /// （目前只有 `openai_chat` 有实现）。不可重试。
     #[error("provider type '{}' is not implemented yet", kind.as_str())]
     Unsupported { kind: ProviderKind },
+
+    /// 调用被任务的 CancellationToken 取消：进行中的请求已丢弃，不再重试。
+    #[error("LLM request cancelled")]
+    Cancelled,
 }
 
 impl LlmProviderError {
@@ -96,6 +102,40 @@ impl LlmProviderError {
             LlmProviderError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
             _ => false,
         }
+    }
+}
+
+/// 逐层拼接 source 链（`顶层: 原因: 更底层原因`），让日志直接显示 "operation timed out" 这类真实原因。
+pub(crate) fn error_chain_text(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("send failed")]
+    struct Top(#[source] Leaf);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Leaf(&'static str);
+
+    #[test]
+    fn error_chain_text_appends_every_source() {
+        assert_eq!(
+            error_chain_text(&Top(Leaf("operation timed out"))),
+            "send failed: operation timed out"
+        );
+        assert_eq!(error_chain_text(&Leaf("x")), "x");
     }
 }
 

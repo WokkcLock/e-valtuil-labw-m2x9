@@ -63,7 +63,6 @@ fn build_config(
         timeout_seconds: body.timeout_seconds.unwrap_or(20),
         stream: body.stream.unwrap_or(false),
         default_model: body.default_model.trim().to_owned(),
-        default_temperature: body.default_temperature.unwrap_or(0.3),
         models,
         rate_limit_per_min: body.rate_limit_per_min,
         max_concurrency: body.max_concurrency,
@@ -95,7 +94,6 @@ fn active_model(
         timeout_seconds: Set(cfg.timeout_seconds as i64),
         stream: Set(cfg.stream),
         default_model: Set(cfg.default_model.clone()),
-        default_temperature: Set(cfg.default_temperature),
         models_json: Set(serde_json::to_string(&cfg.models).unwrap_or_else(|_| "{}".into())),
         rate_limit_per_min: Set(cfg.rate_limit_per_min.map(|v| v as i64)),
         max_concurrency: Set(cfg.max_concurrency.map(|v| v as i64)),
@@ -164,7 +162,6 @@ fn to_item(
         timeout_seconds: cfg.timeout_seconds,
         stream: row.stream,
         default_model: row.default_model,
-        default_temperature: row.default_temperature,
         models,
         rate_limit_per_min: cfg.rate_limit_per_min,
         max_concurrency: cfg.max_concurrency,
@@ -405,6 +402,7 @@ pub async fn test_provider(
             fallback_system: None,
             schema: None,
             extra_param_overlay: None,
+            cancel: None,
         }),
     )
     .await;

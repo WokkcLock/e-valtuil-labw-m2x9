@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use common::config::Config;
 use common::error::AppResult;
 use crate::llm_client::{LlmClient, LlmMessage, LlmRequest};
@@ -87,10 +88,19 @@ pub struct TranslatorAgent {
     llm_client: Arc<LlmClient>,
     config: Arc<Config>,
     schema: serde_json::Value, // TranslationOutput 的 JSON Schema，启动时缓存
+    /// 所属任务的取消令牌：触发时 LlmClient 丢弃进行中的请求、停止重试。
+    cancel: Option<CancellationToken>,
+    /// 流水线固定请求参数（temperature）。
+    extra_param_overlay: serde_json::Value,
 }
 
 impl TranslatorAgent {
-    pub fn new(llm_client: Arc<LlmClient>, config: Arc<Config>) -> Self {
+    pub fn new(
+        llm_client: Arc<LlmClient>,
+        config: Arc<Config>,
+        cancel: Option<CancellationToken>,
+        temperature: f32,
+    ) -> Self {
         // 序列化真失败时记告警、用空 schema 往下走，不让任务线程 panic
         let schema = serde_json::to_value(schemars::schema_for!(
             crate::pipelines::bootstrap_qa::types::TranslationOutput
@@ -99,7 +109,13 @@ impl TranslatorAgent {
             tracing::warn!(error = %err, "TranslationOutput schema serialization failed");
             serde_json::Value::Null
         });
-        Self { llm_client, config, schema }
+        Self {
+            llm_client,
+            config,
+            schema,
+            cancel,
+            extra_param_overlay: serde_json::json!({ "temperature": temperature }),
+        }
     }
 
     /// 翻译一个 segment。返回 per-section 译文（id 对齐）。
@@ -159,7 +175,8 @@ impl TranslatorAgent {
                     system: &system,
                     fallback_system: None,       // strict 失败直接 Err（不降级，靠上层 repair）
                     schema: Some(&self.schema),
-                    extra_param_overlay: None,
+                    extra_param_overlay: Some(&self.extra_param_overlay),
+                    cancel: self.cancel.as_ref(),
                 })
                 .await?;
 

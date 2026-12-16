@@ -167,7 +167,6 @@ erDiagram
         INTEGER timeout_seconds
         INTEGER stream
         TEXT default_model
-        REAL default_temperature
         TEXT models_json
         INTEGER rate_limit_per_min
         INTEGER max_concurrency
@@ -415,7 +414,6 @@ CREATE TABLE user_llm_providers (
     timeout_seconds          INTEGER NOT NULL DEFAULT 20,
     stream                   INTEGER NOT NULL DEFAULT 1,
     default_model            TEXT    NOT NULL,
-    default_temperature      REAL    NOT NULL DEFAULT 0.3,
     models_json              TEXT    NOT NULL DEFAULT '{}',       -- 额外可选模型 {"<model>": {参数覆盖}}
     rate_limit_per_min       INTEGER,                             -- NULL = 不限
     max_concurrency          INTEGER,                             -- NULL = 不限

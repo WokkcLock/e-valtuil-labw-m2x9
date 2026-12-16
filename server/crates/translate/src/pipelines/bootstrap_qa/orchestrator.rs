@@ -270,8 +270,15 @@ impl Orchestrator {
         llm_client: Arc<LlmClient>,
         config: Arc<Config>,
         translation_segment_size: usize,
+        temperature: f32,
+        cancel: Option<CancellationToken>,
     ) -> Self {
-        let translator = Arc::new(TranslatorAgent::new(Arc::clone(&llm_client), Arc::clone(&config)));
+        let translator = Arc::new(TranslatorAgent::new(
+            Arc::clone(&llm_client),
+            Arc::clone(&config),
+            cancel,
+            temperature,
+        ));
         let repair = Arc::new(RepairAgent::new(Arc::clone(&translator)));
         Self {
             db: db.clone(),
@@ -1158,7 +1165,14 @@ mod tests {
         }
 
         let (llm, cfg) = dummy_llm_and_config();
-        let orch = Orchestrator::new(db.clone(), llm, cfg, BootstrapQaParams::default().translation_segment_size);
+        let orch = Orchestrator::new(
+            db.clone(),
+            llm,
+            cfg,
+            BootstrapQaParams::default().translation_segment_size,
+            BootstrapQaParams::default().temperature,
+            None,
+        );
         orch.resume_selected_chapters("n_orch_skip", None, CancellationToken::new())
             .await
             .expect("resume_selected_chapters should skip non-story / translated chapters");

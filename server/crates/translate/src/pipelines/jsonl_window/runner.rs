@@ -23,10 +23,16 @@ use crate::pipelines::jsonl_window::prompt::{UserPromptParts, build_system, buil
 use crate::pipelines::jsonl_window::state::{ChapterRun, ItemState, ItemStatus};
 
 /// 模型补全的最小抽象：生产环境由 [`LlmClient`] 实现，测试用可编排的桩，整个引擎不联网可测。
+/// `cancel`：任务取消时丢弃进行中的请求，返回 [`CompleteError::Cancelled`]。
 #[async_trait]
 pub trait Completer: Send + Sync {
     /// 非结构化补全，返回模型的完整回复文本。
-    async fn complete_text(&self, system: &str, user: &str) -> Result<String, CompleteError>;
+    async fn complete_text(
+        &self,
+        system: &str,
+        user: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, CompleteError>;
 
     /// 结构化补全：优先按 JSON Schema 严格输出，不支持时退回带 schema 说明的降级提示词。
     async fn complete_json(
@@ -35,6 +41,7 @@ pub trait Completer: Send + Sync {
         user: &str,
         fallback_system: &str,
         schema: &serde_json::Value,
+        cancel: &CancellationToken,
     ) -> Result<String, CompleteError>;
 }
 
@@ -46,6 +53,9 @@ pub enum CompleteError {
     /// 模型输出被截断或超出续写上限。属于内容问题，交给切块重试收敛。
     #[error("llm output incomplete: {0}")]
     Incomplete(String),
+    /// 任务被取消：进行中的请求已丢弃，按取消收尾，不算失败。
+    #[error("llm request cancelled")]
+    Cancelled,
 }
 
 fn map_provider_error(err: crate::providers::LlmProviderError) -> CompleteError {
@@ -54,6 +64,7 @@ fn map_provider_error(err: crate::providers::LlmProviderError) -> CompleteError 
         E::AbnormalFinish(_) | E::ContinuationExceeded(_) | E::ContinuationRoundsExceeded(_) => {
             CompleteError::Incomplete(err.to_string())
         }
+        E::Cancelled => CompleteError::Cancelled,
         E::RequestSerialize(_)
         | E::Network(_)
         | E::HttpStatus { .. }
@@ -64,16 +75,33 @@ fn map_provider_error(err: crate::providers::LlmProviderError) -> CompleteError 
     }
 }
 
+/// [LlmClient] 叠加流水线固定请求参数（temperature 等）后的视图；流水线内部只认 &dyn Completer。
+pub(crate) struct ParamCompleter {
+    client: Arc<LlmClient>,
+    overlay: serde_json::Value,
+}
+
+impl ParamCompleter {
+    pub(crate) fn new(client: Arc<LlmClient>, overlay: serde_json::Value) -> Self {
+        Self { client, overlay }
+    }
+}
+
 #[async_trait]
-impl Completer for LlmClient {
-    async fn complete_text(&self, system: &str, user: &str) -> Result<String, CompleteError> {
+impl Completer for ParamCompleter {    async fn complete_text(
+        &self,
+        system: &str,
+        user: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, CompleteError> {
         let mut history = vec![LlmMessage::user(user)];
-        self.complete(LlmRequest {
+        self.client.complete(LlmRequest {
             history: &mut history,
             system,
             fallback_system: None,
             schema: None,
-            extra_param_overlay: None,
+            extra_param_overlay: Some(&self.overlay),
+            cancel: Some(cancel),
         })
         .await
         .map_err(map_provider_error)
@@ -85,14 +113,16 @@ impl Completer for LlmClient {
         user: &str,
         fallback_system: &str,
         schema: &serde_json::Value,
+        cancel: &CancellationToken,
     ) -> Result<String, CompleteError> {
         let mut history = vec![LlmMessage::user(user)];
-        self.complete(LlmRequest {
+        self.client.complete(LlmRequest {
             history: &mut history,
             system,
             fallback_system: Some(fallback_system),
             schema: Some(schema),
-            extra_param_overlay: None,
+            extra_param_overlay: Some(&self.overlay),
+            cancel: Some(cancel),
         })
         .await
         .map_err(map_provider_error)
@@ -158,9 +188,12 @@ pub async fn execute_chunk(
     chapter: &ChapterRun,
     glossary: &CompiledGlossary,
     chunk: &Chunk,
+    cancel: &CancellationToken,
 ) -> Result<ChunkResult, CompleteError> {
     let user = templates.user_message(chapter, chunk, glossary);
-    let response = completer.complete_text(&templates.system, &user).await?;
+    let response = completer
+        .complete_text(&templates.system, &user, cancel)
+        .await?;
     let (_, body) = strip_leading_analysis(&response);
     let decoded = decode_jsonl(&body);
     Ok(ChunkResult {
@@ -247,14 +280,18 @@ pub async fn run_waves<S: WaveSink>(
                     }
                     let outcome = match chapter {
                         Some(chapter) => {
-                            execute_chunk(completer, templates, chapter, glossary, &chunk).await
+                            execute_chunk(completer, templates, chapter, glossary, &chunk, cancel)
+                                .await
                         }
                         None => Err(CompleteError::Transport(format!(
                             "chunk references unknown chapter {}",
                             chunk.chapter_index
                         ))),
                     };
-                    if matches!(outcome, Err(CompleteError::Transport(_))) {
+                    if matches!(
+                        outcome,
+                        Err(CompleteError::Transport(_)) | Err(CompleteError::Cancelled)
+                    ) {
                         abort.store(true, Ordering::Relaxed);
                     }
                     Some(WaveItem { chunk, outcome })
@@ -294,6 +331,8 @@ pub async fn run_waves<S: WaveSink>(
                     stats.requests += 1;
                     transport_error.get_or_insert(message);
                 }
+                // 任务已取消：波次结束后由下方的取消检查收尾
+                Err(CompleteError::Cancelled) => {}
             }
         }
 
@@ -406,7 +445,12 @@ pub(crate) mod test_support {
 
     #[async_trait]
     impl Completer for FakeCompleter {
-        async fn complete_text(&self, system: &str, user: &str) -> Result<String, CompleteError> {
+        async fn complete_text(
+            &self,
+            system: &str,
+            user: &str,
+            _cancel: &CancellationToken,
+        ) -> Result<String, CompleteError> {
             let call = self.call_count();
             self.calls
                 .lock()
@@ -425,8 +469,9 @@ pub(crate) mod test_support {
             user: &str,
             _fallback_system: &str,
             _schema: &serde_json::Value,
+            cancel: &CancellationToken,
         ) -> Result<String, CompleteError> {
-            self.complete_text(system, user).await
+            self.complete_text(system, user, cancel).await
         }
     }
 
@@ -547,9 +592,16 @@ mod tests {
         };
         let completer = FakeCompleter::echo();
 
-        let result = execute_chunk(&completer, &templates, &run, &glossary, &chunk)
-            .await
-            .expect("execute");
+        let result = execute_chunk(
+            &completer,
+            &templates,
+            &run,
+            &glossary,
+            &chunk,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("execute");
 
         assert_eq!(result.translations, vec![Some("译｜セラは笑った".into())]);
         let calls = completer.calls.lock().expect("calls");
@@ -746,6 +798,39 @@ mod tests {
         assert_eq!(chapters[0].items[1].st, ItemStatus::Translated);
         assert_eq!(chapters[0].items[1].dst, "译｜よい");
         assert!(!chapters[0].is_complete());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_stops_sending_and_reports_a_cancelled_run() {
+        let mut chapters = runs(&[&["あ", "い", "う"]]);
+        let queue = plan_queue(&chapters, 1);
+        let token = CancellationToken::new();
+        let trigger = token.clone();
+        // 第一个请求进行中时任务被取消：LlmClient 丢弃请求并返回 Cancelled
+        let completer = FakeCompleter::with(move |_, _, _| {
+            trigger.cancel();
+            Err(CompleteError::Cancelled)
+        });
+        let params = JsonlWindowParams {
+            concurrency: 1,
+            ..JsonlWindowParams::default()
+        };
+
+        let outcome = run_waves(
+            &mut chapters,
+            queue,
+            &completer,
+            &templates(&params),
+            &CompiledGlossary::compile(&[]),
+            &token,
+            &mut RecordingSink::default(),
+        )
+        .await
+        .expect("a cancelled run is not an error");
+
+        assert!(outcome.cancelled);
+        assert_eq!(completer.call_count(), 1, "取消后不再发出请求");
+        assert_eq!(outcome.stats.requests, 0);
     }
 
     #[tokio::test]

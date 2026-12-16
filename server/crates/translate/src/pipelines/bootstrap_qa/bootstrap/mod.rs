@@ -35,6 +35,7 @@ pub struct BootStrapNode {
     config: Arc<Config>,
     /// 预分析一次调用的参考文本大小（scalar 数），由流水线参数 `BootstrapQaParams` 给出
     bootstrap_segment_size: usize,
+    temperature: f32,
 }
 
 impl BootStrapNode {
@@ -43,12 +44,14 @@ impl BootStrapNode {
         llm_client: Arc<LlmClient>,
         config: Arc<Config>,
         bootstrap_segment_size: usize,
+        temperature: f32,
     ) -> Self {
         Self {
             db,
             llm_client,
             config,
             bootstrap_segment_size,
+            temperature,
         }
     }
 
@@ -175,7 +178,12 @@ impl BootStrapNode {
             return Ok(());
         }
 
-        let mut agent = BootStrapAgent::new(Arc::clone(&self.llm_client), Arc::clone(&self.config));
+        let mut agent = BootStrapAgent::new(
+            Arc::clone(&self.llm_client),
+            Arc::clone(&self.config),
+            Some(cancel.clone()),
+            self.temperature,
+        );
 
         let chapter_ids: Vec<String> = self.sampled_chapter_ids(novel_id, 15).await?.collect();
         tracing::debug!(

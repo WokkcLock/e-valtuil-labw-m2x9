@@ -101,7 +101,6 @@
             :placeholder="editing ? '留空保持不变' : ''" />
         </label>
         <label>默认模型<input v-model.trim="form.default_model" required placeholder="doubao-seed-2-0-pro" /></label>
-        <label>默认温度<input v-model.number="form.default_temperature" type="number" step="0.1" min="0" max="2" /></label>
         <details class="advanced">
           <summary>高级</summary>
           <label>额外模型（每行一个，用默认参数）<textarea v-model="extraModels" rows="3" placeholder="model-a&#10;model-b" /></label>
@@ -217,7 +216,7 @@ function emptyBody(): LlmProviderBody {
   return {
     name: '', kind: 'openai_chat', base_url: '', api_key: '',
     chat_path: '/chat/completions', headers: {}, timeout_seconds: 20, stream: false,
-    default_model: '', default_temperature: 0.3, models: {},
+    default_model: '', models: {},
     rate_limit_per_min: null, max_concurrency: null,
   }
 }
@@ -232,7 +231,6 @@ function openEditor(p: LlmProvider | null) {
       headers: p.headers ?? {},
       timeout_seconds: p.timeout_seconds ?? 20,
       stream: p.stream ?? false,
-      default_temperature: p.default_temperature ?? 0.3,
       models: p.models ?? {},
       rate_limit_per_min: p.rate_limit_per_min ?? null,
       max_concurrency: p.max_concurrency ?? null,

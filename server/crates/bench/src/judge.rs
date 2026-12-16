@@ -472,6 +472,7 @@ impl JudgeEngine {
                     fallback_system: Some(system),
                     schema: Some(schema),
                     extra_param_overlay: Some(overlay),
+                    cancel: None,
                 })
                 .await?;
 

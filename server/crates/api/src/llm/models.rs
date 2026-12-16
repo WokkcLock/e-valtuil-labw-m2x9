@@ -33,9 +33,6 @@ pub struct ProviderBody {
     #[serde(default)]
     pub stream: Option<bool>,
     pub default_model: String,
-    /// 默认 0.3
-    #[serde(default)]
-    pub default_temperature: Option<f32>,
     /// model 级覆盖（原始 JSON，结构见类型注释）
     #[serde(default)]
     pub models: HashMap<String, serde_json::Value>,
@@ -71,7 +68,6 @@ pub struct ProviderItem {
     pub timeout_seconds: u64,
     pub stream: bool,
     pub default_model: String,
-    pub default_temperature: f32,
     /// model 级覆盖（原始 JSON）
     pub models: HashMap<String, serde_json::Value>,
     pub rate_limit_per_min: Option<u32>,

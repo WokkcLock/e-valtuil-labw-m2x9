@@ -17,12 +17,16 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_BOOTSTRAP_SEGMENT_SIZE: usize = 20_000;
 /// 翻译 segment 目标大小（scalar 数），与翻译输出规模相关。
 pub const DEFAULT_TRANSLATION_SEGMENT_SIZE: usize = 10_000;
+/// 发给模型的采样温度：预分析与翻译共用。流水线策略，不属于 provider 配置。
+pub const DEFAULT_TEMPERATURE: f32 = 0.3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BootstrapQaParams {
     pub bootstrap_segment_size: usize,
     pub translation_segment_size: usize,
+    /// 采样温度。
+    pub temperature: f32,
 }
 
 impl Default for BootstrapQaParams {
@@ -30,11 +34,17 @@ impl Default for BootstrapQaParams {
         Self {
             bootstrap_segment_size: DEFAULT_BOOTSTRAP_SEGMENT_SIZE,
             translation_segment_size: DEFAULT_TRANSLATION_SEGMENT_SIZE,
+            temperature: DEFAULT_TEMPERATURE,
         }
     }
 }
 
 impl BootstrapQaParams {
+    /// 流水线固定叠加到每次 LLM 请求上的参数。
+    pub fn extra_param_overlay(&self) -> serde_json::Value {
+        serde_json::json!({ "temperature": self.temperature })
+    }
+
     /// 从任务参数解析；`null` 取默认。
     pub fn from_value(value: &serde_json::Value) -> AppResult<Self> {
         if value.is_null() {

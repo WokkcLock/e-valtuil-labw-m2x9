@@ -155,8 +155,6 @@ pub struct LlmProviderConfig {
     pub stream: bool,
     #[serde(default)]
     pub default_model: String,
-    #[serde(default = "default_temperature")]
-    pub default_temperature: f32,
     #[serde(default)]
     pub models: HashMap<String, LlmModelConfig>,
     /// 每分钟允许的 LLM 请求总数，None 则不限流
@@ -450,7 +448,6 @@ fn parse_providers(
                 timeout_seconds: p.timeout_seconds,
                 stream: p.stream,
                 default_model: p.default_model,
-                default_temperature: p.default_temperature,
                 rate_limit_per_min: p.rate_limit_per_min,
                 max_concurrency: p.max_concurrency,
                 models,
@@ -570,8 +567,6 @@ struct RawProviderConfig {
     #[serde(default = "default_true")]
     stream: bool,
     default_model: String,
-    #[serde(default = "default_temperature")]
-    default_temperature: f32,
     /// 每分钟允许的 LLM 请求总数，不配置则不限流
     rate_limit_per_min: Option<u32>,
     /// 同时进行的最大 LLM 请求数
@@ -665,9 +660,6 @@ fn default_openai_timeout_seconds() -> u64 {
 }
 fn default_chat_path() -> String {
     "/chat/completions".into()
-}
-fn default_temperature() -> f32 {
-    0.3
 }
 fn default_true() -> bool {
     true

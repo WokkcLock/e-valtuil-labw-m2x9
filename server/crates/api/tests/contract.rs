@@ -1331,7 +1331,6 @@ async fn api_types_switch_gates_provider_kinds() {
         timeout_seconds: Set(20),
         stream: Set(false),
         default_model: Set("claude-x".into()),
-        default_temperature: Set(0.3),
         models_json: Set("{}".into()),
         rate_limit_per_min: Set(None),
         max_concurrency: Set(None),

@@ -58,7 +58,7 @@ use crate::pipelines::jsonl_window::glossary::{
 };
 use crate::pipelines::jsonl_window::params::JsonlWindowParams;
 use crate::pipelines::jsonl_window::planner::{Chunk, ItemMetric, measure_chapter, plan};
-use crate::pipelines::jsonl_window::runner::{Completer, PromptTemplates, WaveSink, run_waves};
+use crate::pipelines::jsonl_window::runner::{Completer, ParamCompleter, PromptTemplates, WaveSink, run_waves};
 use crate::pipelines::jsonl_window::state::{
     ChapterRun, ItemKey, PIPELINE_NAME, STATE_KEY_GLOSSARY, clear_chapter_states,
     delete_chapter_items, load_chapter_items, load_glossary_state, prune_stale_chapter_states,
@@ -104,12 +104,13 @@ impl TranslationPipeline for JsonlWindowPipeline {
             task_id = %ctx.job_id,
             pipeline = self.name()
         );
-        let translate_client = ctx.llm.client(&LlmSlot::TRANSLATE)?;
-        let glossary_client = ctx.llm.client(&LlmSlot::GLOSSARY)?;
+        let overlay = JsonlWindowParams::from_value(&ctx.options.params)?.extra_param_overlay();
+        let translate_client = ParamCompleter::new(ctx.llm.client(&LlmSlot::TRANSLATE)?, overlay.clone());
+        let glossary_client = ParamCompleter::new(ctx.llm.client(&LlmSlot::GLOSSARY)?, overlay);
         execute(
             ctx,
-            translate_client.as_ref(),
-            glossary_client.as_ref(),
+            &translate_client,
+            &glossary_client,
             true,
             true,
             false,
@@ -134,8 +135,9 @@ impl TranslationPipeline for JsonlWindowPipeline {
             "jsonl_window_glossary",
             pipeline = self.name()
         );
-        let glossary = ctx.llm.client(&LlmSlot::GLOSSARY)?;
-        execute(ctx, glossary.as_ref(), glossary.as_ref(), false, true, true)
+        let overlay = JsonlWindowParams::from_value(&ctx.options.params)?.extra_param_overlay();
+        let glossary = ParamCompleter::new(ctx.llm.client(&LlmSlot::GLOSSARY)?, overlay);
+        execute(ctx, &glossary, &glossary, false, true, true)
             .instrument(span)
             .await
     }

@@ -132,6 +132,7 @@ impl BootstrapQaPipeline {
                 ctx.llm.client(&LlmSlot::BOOTSTRAP)?,
                 Arc::clone(&ctx.config),
                 params.bootstrap_segment_size,
+                params.temperature,
             );
             let job = node.get_or_create_job(&ctx.novel_id).await?;
             // 已经被取消的任务不再改阶段
@@ -160,6 +161,8 @@ impl BootstrapQaPipeline {
                 ctx.llm.client(&LlmSlot::TRANSLATE)?,
                 Arc::clone(&ctx.config),
                 params.translation_segment_size,
+                params.temperature,
+                Some(ctx.cancel.clone()),
             );
             orch.resume_selected_chapters_with_job(
                 &ctx.novel_id,
