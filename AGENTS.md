@@ -25,7 +25,7 @@ cd web && npm test                          # vitest 单元测试
 cd web && npm run build                     # vue-tsc + vite 构建到 web/dist/
 
 # Deploy (Container)
-docker/build-local.sh                      # 本地构建三阶段镜像 (Rust → Node → Debian)，清华源；直接 podman build . 则用官方源。正式镜像由 GitHub Actions 构建并推到 GHCR
+podman build -t elab-rs/app:dev .        # 本地构建三阶段镜像 (Rust → Node → Debian)，默认清华源；GitHub Actions 构建时传官方源。正式镜像由 GitHub Actions 构建并推到 GHCR
 ```
 
 ## Architecture

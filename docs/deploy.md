@@ -161,7 +161,7 @@ scp -r server/runtime-data/* root@<VPS>:/opt/novel/app/runtime-data/
 镜像内容与 Actions 构建的完全一样（同一个 `Dockerfile`）。开发机上用 Podman 或 Docker 在仓库根目录构建，**tag 必须和单元文件里的镜像名一致**（默认 `ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest`），VPS 上就不用改单元文件：
 
 ```bash
-docker/build-local.sh ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest   # 脚本用 podman + 清华源；用 Docker 就把脚本里的 podman 换成 docker
+podman build -t ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest .   # Docker 把 podman 换成 docker 即可；Dockerfile 默认清华源
 podman save ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest | gzip > elab-app.tar.gz
 scp elab-app.tar.gz root@<VPS>:/tmp/
 ```

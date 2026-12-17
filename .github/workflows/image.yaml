@@ -20,7 +20,7 @@
 # ============================================================================================================
 
 # 工作流名字。显示在 Actions 页面的列表里；下面 concurrency 的分组名也用它。
-name: image
+name: build-deploy-image
 
 # 触发条件
 on:
@@ -105,6 +105,14 @@ jobs:
         with:
           context: .                            # 构建上下文 = 仓库根目录。发给构建器的文件范围，受 .dockerignore 过滤
           push: true                            # 构建完直接推到 GHCR（false 就只在虚拟机里构建，不推）
+          # 传给 Dockerfile 的构建参数：GitHub 的虚拟机在国外，用官方源最快。
+          # Dockerfile 的默认值是清华源（给国内本地构建用），所以这里要显式覆盖。
+          # CARGO_REGISTRY 传 crates.io 官方地址 = Dockerfile 里不写换源配置。
+          build-args: |
+            CARGO_REGISTRY=sparse+https://github.com/rust-lang/crates.io-index/
+            NPM_REGISTRY=https://registry.npmjs.org/
+            APT_MIRROR=deb.debian.org
+            SECURITY_MIRROR=security.debian.org
           tags: ${{ steps.vars.outputs.tags }}  # 用第 2 步算出的 tag 列表
           # 写进镜像的元数据（OCI 标准键）。source = 仓库地址，revision = 构建所用的提交哈希。
           # 效果：GHCR 的包页面会显示来源仓库，镜像和提交能对应上。
