@@ -1,0 +1,119 @@
+# ============================================================================================================
+# 镜像构建工作流：把仓库构建成 Docker 镜像，推送到 GitHub 自带的镜像仓库 GHCR（ghcr.io）。
+#
+# 这个文件就是构建机的脚本：GitHub 在触发条件满足时开一台干净的 Ubuntu 虚拟机，从上到下执行下面的 steps，
+# 跑完虚拟机就销毁。镜像里装什么由根目录 Dockerfile 决定；这里只负责：什么时候跑、在哪跑、打什么 tag、
+# 怎么登录、怎么推、怎么缓存。
+#
+# 触发：
+#   - 推送 v* tag → 镜像 tag 为 <去掉 v 的版本号> + latest（正式发布途径；tag 推送不检查 paths）
+#   - 推送 master 且改了构建相关文件（Dockerfile / .dockerignore / docker/ / 本文件）→ 镜像 tag 为 sha-<短哈希>，
+#     不碰 latest；只改 server/ web/ 代码不触发，想试构建用手动触发
+#   - 手动触发（Actions 页面 Run workflow）→ 镜像 tag 为 sha-<短哈希>，打 tag 前验证用
+# 镜像名：ghcr.io/<owner>/<repo>/app（必须全小写）。VPS 用 rootless podman 拉取运行，见 docs/deploy.md。
+#
+# YAML 语法备忘：
+#   - 用缩进表示层级，只能用空格，同一层级缩进必须一致。
+#   - `#` 到行尾是注释；写在值后面时前面要留一个空格（value # 注释）。注释里可以写任何字符。
+#   - `run: |` 下面的缩进块是原样交给 bash 的脚本，里面的 `#` 是 bash 注释。
+#   - 以 * 、& 、! 、% 、@ 、` 开头的值要加引号，否则会被 YAML 当成特殊语法（所以下面写 tags: ["v*"]）。
+# ============================================================================================================
+
+# 工作流名字。显示在 Actions 页面的列表里；下面 concurrency 的分组名也用它。
+name: image
+
+# 触发条件
+on:
+  push:                          # 推送事件
+    branches: [master]           #   推到 master 分支……
+    tags: ["v*"]                 #   ……或者推送 v 开头的 tag。两条是"或"的关系。
+    paths:                       #   只对分支推送生效：本次推送改动的文件至少命中一项才触发。tag 推送不检查，推了就跑。
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker/**"
+      - ".github/workflows/image.yaml"
+  workflow_dispatch:             # 允许在 Actions 页面手动点 "Run workflow"（分支选 master）
+
+# 本次运行用的 GITHUB_TOKEN 能做什么。默认 token 几乎没权限，推镜像必须显式给 packages: write。
+permissions:
+  contents: read                 # 读仓库内容（checkout 需要）
+  packages: write                # 写 GHCR（推镜像需要）
+
+# 并发控制：同名分组同一时间只跑一个；新的来了，cancel-in-progress: true 就把还在跑的旧的那个取消。
+# github.workflow = 上面的 name（image）；github.ref = 触发本次运行的 ref（refs/heads/master 或 refs/tags/v0.1.1）。
+# 合起来 = 每个分支 / 每个 tag 一条独立跑道：master 连推两次只跑最新那次；master 和 tag 互不取消。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# 要跑的任务。可以写多个（默认并行，用 needs 可以指定先后依赖）。这里只有一个：build。
+jobs:
+  build:
+    # 跑在 GitHub 托管的虚拟机上：Ubuntu 24.04，x86_64。每次运行都是全新实例，跑完销毁，不留任何东西。
+    runs-on: ubuntu-24.04
+
+    # 任务里按顺序执行的步骤。两种写法：
+    #   uses: 调用别人发布好的动作，格式 owner/repo@版本（@v7 = 用 7.x 的最新一版）
+    #   run:  自己写 shell 命令
+    steps:
+      # 第 1 步：把仓库克隆到虚拟机的工作目录，检出触发本次运行的那个提交（没触发的那次提交不会出现）。
+      - uses: actions/checkout@v7
+
+      # 第 2 步：算出镜像名和要打的 tag，存起来留给第 5 步用。
+      - name: Compute image name and tags
+        id: vars                    # 步骤的标识。后面用 steps.vars.outputs.<键名> 读这一步的输出
+        shell: bash                 # run 用 bash 执行（默认是 sh，下面的 ${变量,,} 这类写法是 bash 专有的）
+        run: |                      # "|" 表示下面整块缩进文字原样交给 bash 当脚本
+          # GITHUB_REPOSITORY 是 GitHub 自动注入的环境变量，值形如 owner/repo（例如 WokkcLock/e-valtuil-labw-m2x9）。
+          # ${变量,,} 是 bash 语法：把整个值转成小写。GHCR 要求镜像名全小写，而 owner 名可能含大写。
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/app"
+
+          # GITHUB_REF：触发本次运行的 ref。推 tag 时是 refs/tags/v0.1.1，推分支时是 refs/heads/master。
+          # [[ 字符串 == 模式 ]] 右侧可以写通配符：refs/tags/v* = 以 v 开头的 tag。
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            # GITHUB_REF_NAME 是 ref 的短名：v0.1.1。${变量#v} 是 bash 语法：去掉开头的 v → 0.1.1。
+            version="${GITHUB_REF_NAME#v}"
+            # 一次打两个 tag，逗号分隔：app:0.1.1 和 app:latest 指向同一个镜像。
+            tags="${image}:${version},${image}:latest"
+          else
+            # 不是 tag（master 推送或手动触发）：GITHUB_SHA 是完整提交哈希（40 位十六进制），
+            # ${变量::7} 取前 7 位 → sha-393dbe1。这种 tag 不覆盖 latest，所以是安全的试构建。
+            tags="${image}:sha-${GITHUB_SHA::7}"
+          fi
+
+          # GITHUB_OUTPUT 是 GitHub 提供的一个文件路径。往里写 key=value，这对键值就成为本步骤的输出，
+          # 后面的步骤用 steps.vars.outputs.image / steps.vars.outputs.tags 读到。
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+
+      # 第 3 步：安装并启用 docker buildx（新版构建器，支持 BuildKit 和第 5 步用的 GitHub 缓存后端）。
+      - uses: docker/setup-buildx-action@v4
+
+      # 第 4 步：登录 GHCR。不需要任何真实密码：
+      #   github.actor = 触发本次运行的用户名
+      #   secrets.GITHUB_TOKEN = GitHub 为本次运行临时签发的令牌，有效期到本次运行结束，权限就是上面 permissions 给的
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 第 5 步：构建并推送。相当于在仓库根目录执行 docker build . 再 docker push，只是多了缓存和元数据。
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .                            # 构建上下文 = 仓库根目录。发给构建器的文件范围，受 .dockerignore 过滤
+          push: true                            # 构建完直接推到 GHCR（false 就只在虚拟机里构建，不推）
+          tags: ${{ steps.vars.outputs.tags }}  # 用第 2 步算出的 tag 列表
+          # 写进镜像的元数据（OCI 标准键）。source = 仓库地址，revision = 构建所用的提交哈希。
+          # 效果：GHCR 的包页面会显示来源仓库，镜像和提交能对应上。
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          # 层缓存。type=gha = 用 GitHub Actions 的缓存服务存 docker 的构建层：
+          #   cache-from：构建前先从缓存取已有的层
+          #   cache-to：构建后把这次的层存回去。mode=max = 连中间阶段的层也存（比如 cargo 编译依赖那一层）
+          # 效果：Cargo.lock 没变时第二次构建直接复用编译层，几十分钟变几分钟。免费额度够不够用主要靠它。
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

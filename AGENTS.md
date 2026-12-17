@@ -25,7 +25,7 @@ cd web && npm test                          # vitest 单元测试
 cd web && npm run build                     # vue-tsc + vite 构建到 web/dist/
 
 # Deploy (Container)
-podman build -t elab-rs/app:dev .          # 本地构建三阶段镜像 (Rust → Node → Debian)；正式镜像由 GitHub Actions 构建并推到 GHCR
+docker/build-local.sh                      # 本地构建三阶段镜像 (Rust → Node → Debian)，清华源；直接 podman build . 则用官方源。正式镜像由 GitHub Actions 构建并推到 GHCR
 ```
 
 ## Architecture
@@ -164,4 +164,4 @@ styles/          → Tailwind CSS + CSS variables
 
 ### Deploy
 
-Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。镜像由 GitHub Actions（`.github/workflows/image.yml`）构建并推到 GHCR（`ghcr.io/<owner>/<repo>/app`：`v*` tag → 版本号 + `latest`，master 推送 → `sha-<短哈希>`）。VPS 以普通用户用 rootless Podman 运行容器（`deploy/podman/elab-app.service`，只监听 127.0.0.1:8080），宿主机 nginx + certbot 终止 HTTPS（`deploy/nginx/elab.conf`），`deploy/podman/update.sh` 负责拉取 / 备份 / 重启；开发机有 Podman 时也可以本地构建后 `podman save` 导出直接部署，不经过 GitHub（见 `docs/deploy.md` 附录）。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个**管理员**账户（`admin user create --admin`），之后在网页里建其他账户；步骤见 `docs/deploy.md`。数据持久化通过 `runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`，VPS 上是 `/opt/novel/app/runtime-data`）。
+Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。镜像由 GitHub Actions（`.github/workflows/image.yaml`）构建并推到 GHCR（`ghcr.io/<owner>/<repo>/app`：`v*` tag → 版本号 + `latest`；推 master 但只有改了 Dockerfile / .dockerignore / docker/ 时 → `sha-<短哈希>`，改 server/ web/ 代码不触发；Actions 页面手动触发 → `sha-<短哈希>`）。VPS 以普通用户用 rootless Podman 运行容器（`deploy/podman/elab-app.service`，只监听 127.0.0.1:8080），宿主机 nginx + certbot 终止 HTTPS（`deploy/nginx/elab.conf`），`deploy/podman/update.sh` 负责拉取 / 备份 / 重启；开发机有 Podman 时也可以本地构建后 `podman save` 导出直接部署，不经过 GitHub（见 `docs/deploy.md` 附录）。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个**管理员**账户（`admin user create --admin`），之后在网页里建其他账户；步骤见 `docs/deploy.md`。数据持久化通过 `runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`，VPS 上是 `/opt/novel/app/runtime-data`）。

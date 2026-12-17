@@ -125,7 +125,7 @@ git tag v0.1.1 && git push origin v0.1.1       # Actions 构建并推送 :0.1.1 
 ssh root@<VPS> /opt/novel/app/update.sh         # 拉镜像 → 停服 → 备份 app.db（保留 5 份）→ 启动 → 健康检查 → 清理旧镜像
 ```
 
-- 推送到 `master` 且改了 `Dockerfile` / `server/` / `web/` / `docker/` 时也会构建 `sha-<短哈希>` 版本，用来在打 tag 前验证；`latest` 只跟 `v*` tag。也可在 Actions 页面手动 Run workflow。
+- 推 `master` 时只有改了 `Dockerfile` / `.dockerignore` / `docker/` 才构建 `sha-<短哈希>` 版本（不碰 `latest`）；只改 `server/` `web/` 代码不触发。打 tag 前想试一次构建，在 Actions 页面手动 Run workflow，同样出 `sha-<短哈希>` 版本。
 - 镜像只替换程序，数据目录是挂载进去的，升级不动数据；数据库迁移在启动时自动执行。`20261216000003`（译文按流水线分表）不回填旧译文，从该版本之前升级的章节需要重译。
 - 要固定某个版本：把单元文件里的 `:latest` 改成 `:0.1.1`，`daemon-reload` 后重启。
 
@@ -161,7 +161,7 @@ scp -r server/runtime-data/* root@<VPS>:/opt/novel/app/runtime-data/
 镜像内容与 Actions 构建的完全一样（同一个 `Dockerfile`）。开发机上用 Podman 或 Docker 在仓库根目录构建，**tag 必须和单元文件里的镜像名一致**（默认 `ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest`），VPS 上就不用改单元文件：
 
 ```bash
-podman build -t ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest .      # Docker 把 podman 换成 docker 即可
+docker/build-local.sh ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest   # 脚本用 podman + 清华源；用 Docker 就把脚本里的 podman 换成 docker
 podman save ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest | gzip > elab-app.tar.gz
 scp elab-app.tar.gz root@<VPS>:/tmp/
 ```
