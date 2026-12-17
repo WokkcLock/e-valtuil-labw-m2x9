@@ -1,7 +1,13 @@
-# elab-app.service — 以普通用户 novel 通过 rootless Podman 运行 elabw-rs 镜像（podman 4.x 没有 Quadlet 的写法）。
+# elab-app.service — 以普通用户 novel 通过 rootless Podman 运行 elabw-rs 镜像（podman 4.3 没有 Quadlet，手写单元）。
 # 安装：install -m 644 deploy/podman/elab-app.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now elab-app
-# 版本：改 ExecStart 末尾的镜像 tag 后 daemon-reload + restart。
-# /run/user/999 按本机 novel 的 uid 修改（id -u novel）。
+# 换版本：改 ExecStart 末尾的镜像 tag 后 daemon-reload + restart。/run/user/999 按本机 novel 的 uid 修改（id -u novel）。
+#
+# 运行方式：podman 在前台跑（不加 -d），它就是这个单元的主进程；conmon 发 READY 通知 systemd（Type=notify）。
+# 容器挂了 podman 跟着退出 → systemd 跑 ExecStopPost 同步删掉旧容器 → Restart=always 拉起新的。
+# stop：systemd 给 podman 发 SIGTERM，podman 按 --stop-signal 给容器发 SIGINT——app 只处理 ctrl_c（SIGINT）做优雅退出；
+# 容器里 app 是 PID 1，没注册处理器的 SIGTERM 会被内核直接忽略，所以不能靠默认的 SIGTERM 停容器（会等到超时再 SIGKILL，exit 137）。
+# 不要改回 "-d + Type=notify"：podman run -d 启动完就退出，systemd 认为主进程没了 → 执行 ExecStop 停容器 → 无限重启。
+# 不要加 --rm：podman 收到 SIGTERM 后先退出、容器在后台慢慢删，紧接着 start 会撞上 "name already in use"（exit 125）。
 [Unit]
 Description=elabw-rs app (rootless podman, user novel)
 Wants=network-online.target
@@ -16,18 +22,20 @@ Group=novel
 Environment=XDG_RUNTIME_DIR=/run/user/999
 Environment=PODMAN_SYSTEMD_UNIT=%n
 Restart=always
-TimeoutStopSec=70
+RestartSec=3
+# systemd 停单元时给 podman 发的信号：用 SIGINT（而不是默认的 SIGTERM），podman 会原样转发给容器里的 app，
+# 命中它的 ctrl_c 优雅退出（实测 2 秒内完成；用 SIGTERM 要等到 TimeoutStopSec 再 SIGKILL）。
+KillSignal=SIGINT
+TimeoutStopSec=40
 ExecStartPre=-/usr/bin/podman rm -f elab-app
-ExecStart=/usr/bin/podman run --name elab-app --cidfile=/run/user/999/elab-app.cid \
-  --cgroups=no-conmon --rm --sdnotify=conmon -d \
+ExecStart=/usr/bin/podman run --name elab-app --cgroups=no-conmon --sdnotify=conmon --stop-signal=SIGINT --stop-timeout=20 \
   --env-file=/opt/novel/app/elab-app.env \
   -p 127.0.0.1:8080:8080 \
   --memory=320m \
   -v /opt/novel/app/backend-config.toml:/app/backend-config.toml:ro \
   -v /opt/novel/app/runtime-data:/app/runtime-data \
   ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest
-ExecStop=/usr/bin/podman stop --ignore --cidfile=/run/user/999/elab-app.cid -t 20
-ExecStopPost=-/usr/bin/podman rm --ignore --cidfile=/run/user/999/elab-app.cid
+ExecStopPost=-/usr/bin/podman rm -f elab-app
 
 [Install]
 WantedBy=multi-user.target

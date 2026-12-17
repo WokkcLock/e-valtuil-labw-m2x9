@@ -99,7 +99,7 @@ journalctl -u elab-app -n 50 --no-pager       # 容器日志走 journal
 curl -s http://127.0.0.1:8080/api/v1/health
 ```
 
-`elab-app.service` 用 `Type=notify` + `--sdnotify=conmon`：conmon 启动后才通知 systemd，`systemctl start` 返回时容器已在运行。镜像名写在单元文件末尾，默认 `ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest`，换成别的版本改这一行再 `daemon-reload`。
+`elab-app.service` 里 `podman run` **在前台跑**（不加 `-d`，也不加 `--rm`），它就是单元的主进程：`Type=notify` + `--sdnotify=conmon` 让 conmon 启动后通知 systemd，`systemctl start` 返回时容器已在运行；容器挂了 podman 跟着退出，`Restart=always` 拉起新的，`ExecStopPost` 负责删旧容器。停单元走 `KillSignal=SIGINT`：podman 原样转发给容器里的 app（它只处理 ctrl_c 做优雅退出；app 是容器 PID 1，默认的 SIGTERM 会被内核忽略），实测 2 秒内停下。镜像名写在单元文件末尾，默认 `ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest`，换成别的版本改这一行再 `daemon-reload`。
 
 ```bash
 # 3. 站点与证书（把 <域名> 换成自己的）
@@ -177,7 +177,8 @@ systemctl restart elab-app && curl -s http://127.0.0.1:8080/api/v1/health
 
 ## 常见问题
 
-- **`systemctl start elab-app` 卡 90 秒后报 `Failed with result 'timeout'`**：conmon 不支持 sdnotify。把单元改成 `Type=simple`，`ExecStart` 去掉 `-d --sdnotify=conmon`（`--rm`、`--cidfile` 保留），再 `daemon-reload`。
+- **`systemctl stop elab-app` 要等 40 秒才停、状态变 failed**：说明 stop 没走到 SIGINT。检查单元里是否还有 `KillSignal=SIGINT`，以及 `podman run` 是否带 `--stop-signal=SIGINT`。不要改回 `-d + --cidfile` 的写法：`podman run -d` 启动完就退出，systemd 会认为主进程没了而无限重启，残留的 cid 文件还会让下一次启动报 `container id file exists`。
+- **`systemctl start` 立刻失败，exit 125，journal 里没有原因**：podman 的报错不一定进 journal。临时在单元 `[Service]` 下加 `StandardOutput=append:/tmp/elab-debug.log` 和 `StandardError=append:/tmp/elab-debug.log`，再 start 一次看文件。
 - **permission denied 写 runtime-data**：目录及文件必须属于 `novel`（`chown -R novel:novel /opt/novel/app/runtime-data`）。rootless 下容器内 root 就是宿主机的 novel，不会映射成别的 UID。
 - **`--memory=320m` 不生效**：日志提示 `memory controller is not delegated` 时，容器照常启动但不受此限制，可忽略。
 - **拉镜像 401 / 403**：私有仓库 token 缺 `read:packages`，或 token 的 repo access 不含该仓库；重新 `podman login ghcr.io`。
