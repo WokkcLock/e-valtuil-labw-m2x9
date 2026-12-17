@@ -99,7 +99,7 @@ journalctl -u elab-app -n 50 --no-pager       # 容器日志走 journal
 curl -s http://127.0.0.1:8080/api/v1/health
 ```
 
-`elab-app.service` 用 `Type=notify` + `--sdnotify=conmon`：conmon 启动后才通知 systemd，`systemctl start` 返回时容器已在运行。镜像名写在单元文件末尾，默认 `ghcr.io/wokkclock/elab-rs/app:latest`，换成别的版本改这一行再 `daemon-reload`。
+`elab-app.service` 用 `Type=notify` + `--sdnotify=conmon`：conmon 启动后才通知 systemd，`systemctl start` 返回时容器已在运行。镜像名写在单元文件末尾，默认 `ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest`，换成别的版本改这一行再 `daemon-reload`。
 
 ```bash
 # 3. 站点与证书（把 <域名> 换成自己的）
@@ -158,11 +158,11 @@ scp -r server/runtime-data/* root@<VPS>:/opt/novel/app/runtime-data/
 
 ## 附录：本地构建镜像直接部署（不经过 GitHub Actions）
 
-镜像内容与 Actions 构建的完全一样（同一个 `Dockerfile`）。开发机上用 Podman 或 Docker 在仓库根目录构建，**tag 必须和单元文件里的镜像名一致**（默认 `ghcr.io/wokkclock/elab-rs/app:latest`），VPS 上就不用改单元文件：
+镜像内容与 Actions 构建的完全一样（同一个 `Dockerfile`）。开发机上用 Podman 或 Docker 在仓库根目录构建，**tag 必须和单元文件里的镜像名一致**（默认 `ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest`），VPS 上就不用改单元文件：
 
 ```bash
-podman build -t ghcr.io/wokkclock/elab-rs/app:latest .      # Docker 把 podman 换成 docker 即可
-podman save ghcr.io/wokkclock/elab-rs/app:latest | gzip > elab-app.tar.gz
+podman build -t ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest .      # Docker 把 podman 换成 docker 即可
+podman save ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest | gzip > elab-app.tar.gz
 scp elab-app.tar.gz root@<VPS>:/tmp/
 ```
 

@@ -25,7 +25,7 @@ ExecStart=/usr/bin/podman run --name elab-app --cidfile=/run/user/999/elab-app.c
   --memory=320m \
   -v /opt/novel/app/backend-config.toml:/app/backend-config.toml:ro \
   -v /opt/novel/app/runtime-data:/app/runtime-data \
-  ghcr.io/wokkclock/elab-rs/app:latest
+  ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest
 ExecStop=/usr/bin/podman stop --ignore --cidfile=/run/user/999/elab-app.cid -t 20
 ExecStopPost=-/usr/bin/podman rm --ignore --cidfile=/run/user/999/elab-app.cid
 

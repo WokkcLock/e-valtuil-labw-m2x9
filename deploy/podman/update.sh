@@ -1,10 +1,10 @@
 #!/bin/sh
 # 更新 elab-app 到最新镜像：拉取 → 停服 → 备份 app.db → 启动 → 健康检查 → 清理旧镜像。以 root 运行。
 # 用法：/opt/novel/app/update.sh            （拉 :latest）
-#       IMAGE=ghcr.io/wokkclock/elab-rs/app:0.1.1 /opt/novel/app/update.sh
+#       IMAGE=ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:0.1.1 /opt/novel/app/update.sh
 set -eu
 
-IMAGE="${IMAGE:-ghcr.io/wokkclock/elab-rs/app:latest}"
+IMAGE="${IMAGE:-ghcr.io/wokkclock/e-valtuil-labw-m2x9/app:latest}"
 APP_DIR=/opt/novel/app
 DATA_DIR="$APP_DIR/runtime-data"
 HEALTH=http://127.0.0.1:8080/api/v1/health
