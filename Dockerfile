@@ -1,5 +1,5 @@
 # ---- Stage 1: Build backend ----
-ARG RUST_IMAGE=docker.io/library/rust:1.88-bookworm
+ARG RUST_IMAGE=docker.io/library/rust:1.100-bookworm
 ARG NODE_IMAGE=docker.io/library/node:22-alpine
 ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-slim
 
