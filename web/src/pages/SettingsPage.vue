@@ -7,7 +7,14 @@
       </div>
     </header>
 
-    <section class="block">
+    <div class="settings-layout">
+    <nav class="settings-menu">
+      <router-link to="/settings/providers" active-class="on">LLM provider</router-link>
+      <router-link to="/settings/pipelines" active-class="on">流水线装载</router-link>
+      <router-link v-if="auth.isAdmin" to="/settings/accounts" active-class="on" data-test="tab-accounts">账户管理</router-link>
+    </nav>
+
+    <section v-if="tab === 'providers'" class="block" data-test="panel-providers">
       <div class="block-head">
         <div>
           <h2>LLM provider</h2>
@@ -47,7 +54,7 @@
       </div>
     </section>
 
-    <section class="block">
+    <section v-if="tab === 'pipelines'" class="block" data-test="panel-pipelines">
       <div class="block-head">
         <div>
           <h2>流水线装载</h2>
@@ -85,7 +92,7 @@
       </div>
     </section>
 
-    <section v-if="auth.isAdmin" class="block" data-test="accounts">
+    <section v-if="tab === 'accounts'" class="block" data-test="accounts">
       <div class="block-head">
         <div>
           <h2>账户管理</h2>
@@ -107,6 +114,7 @@
         </tbody>
       </table>
     </section>
+    </div>
 
     <ModalDialog :open="userEditorOpen" title="新建账户" width="480px" @close="userEditorOpen = false">
       <form id="user-form" class="form" @submit.prevent="onCreateUser">
@@ -168,8 +176,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useLlmStore } from '../stores/llm'
 import { usePipelinesStore } from '../stores/pipelines'
@@ -183,7 +191,13 @@ const llm = useLlmStore()
 const pipelines = usePipelinesStore()
 const toast = useToastStore()
 const auth = useAuthStore()
+const route = useRoute()
 const router = useRouter()
+// 当前页签来自路由 /settings/:tab；账户管理只有管理员能进，其他人直接跳回 provider 页
+const tab = computed(() => String(route.params.tab ?? 'providers'))
+watch([tab, () => auth.isAdmin], ([t, admin]) => {
+  if (t === 'accounts' && !admin) router.replace('/settings/providers')
+}, { immediate: true })
 const KIND_LABELS: Record<LlmProviderKind, string> = {
   openai_chat: 'OpenAI Chat Completions', openai_responses: 'OpenAI Responses', anthropic: 'Anthropic Messages',
 }
@@ -417,6 +431,12 @@ onMounted(async () => {
 .page-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
 .page-top h1 { font-size: 22px; color: var(--ink); margin-bottom: 4px; }
 .back { font-size: 13px; }
+/* 左侧页签菜单 + 右侧内容；手机上菜单折成横向一排（见底部媒体查询） */
+.settings-layout { display: grid; grid-template-columns: 160px 1fr; gap: 24px; align-items: start; }
+.settings-menu { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 24px; }
+.settings-menu a { display: block; padding: 8px 12px; border-radius: 8px; font-size: 14px; color: var(--ink-soft); text-decoration: none; white-space: nowrap; }
+.settings-menu a:hover { background: var(--paper-card); color: var(--ink); }
+.settings-menu a.on { background: var(--paper-card); color: var(--ink); font-weight: 600; }
 .block { margin-bottom: 36px; }
 .block-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
 .block-head h2 { font-size: 16px; color: var(--ink); margin-bottom: 4px; }
@@ -457,10 +477,14 @@ onMounted(async () => {
 .accounts .row-actions { text-align: right; }
 .accounts .btn-ghost.sm { font-size: 12px; padding: 5px 10px; }
 
-/* 手机：单列，装载表单的三个下拉竖着排 */
+/* 手机：单列，菜单折成标题下的横向标签，装载表单的三个下拉竖着排 */
 @media (max-width: 768px) {
   .settings-page { padding: 16px 16px 40px; }
   .page-top { flex-wrap: wrap; gap: 8px; }
+  .settings-layout { grid-template-columns: 1fr; gap: 16px; }
+  .settings-menu { position: static; flex-direction: row; gap: 2px; overflow-x: auto; border-bottom: 1px solid var(--border); margin: 0 -16px; padding: 0 16px; }
+  .settings-menu a { padding: 8px 10px; border-radius: 0; border-bottom: 2px solid transparent; }
+  .settings-menu a.on { background: none; border-bottom-color: var(--ink); }
   .cards { grid-template-columns: 1fr; }
   .slot { grid-template-columns: 1fr; gap: 4px; }
   .slot select { width: 100%; }

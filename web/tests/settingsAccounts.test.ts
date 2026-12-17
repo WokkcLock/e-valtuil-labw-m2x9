@@ -22,10 +22,15 @@ afterEach(() => {
 
 const router = () => createRouter({
   history: createMemoryHistory(),
-  routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+  // 和正式路由一致：设置页带 :tab 参数（providers / pipelines / accounts），其余路径兜底
+  routes: [
+    { path: '/settings/:tab(providers|pipelines|accounts)', component: { template: '<div />' } },
+    { path: '/:pathMatch(.*)*', component: { template: '<div />' } },
+  ],
 })
 
-async function mountSettings(user: { id: string; email: string; is_admin?: boolean }) {
+// path：进入设置页的页签路径，默认 provider 页；账户管理的用例传 '/settings/accounts'
+async function mountSettings(user: { id: string; email: string; is_admin?: boolean }, path = '/') {
   setActivePinia(createPinia())
   useAuthStore().setUser(user)
   const mock = new MockAdapter(apiClient)
@@ -38,9 +43,11 @@ async function mountSettings(user: { id: string; email: string; is_admin?: boole
     accountRequests.push('list')
     return envelope({ items: [adminItem, bobItem] })
   })
-  wrapper = mount(SettingsPage, { global: { plugins: [router()] } })
+  const r = router()
+  await r.push(path)
+  wrapper = mount(SettingsPage, { global: { plugins: [r] } })
   await flushPromises()
-  return { mock, accountRequests }
+  return { mock, accountRequests, router: r }
 }
 
 // 弹窗里的输入框在 body 下，不能走 wrapper.find；改值后要手动派发 input 事件才会进 v-model
@@ -58,14 +65,33 @@ function rows() {
 }
 
 describe('SettingsPage 账户管理', () => {
-  it('非管理员不显示账户管理，也不请求 /admin/users', async () => {
+  it('默认在 provider 页签：有菜单、没有账户管理，也不请求 /admin/users', async () => {
     const { accountRequests } = await mountSettings(bobItem)
+    expect(wrapper!.find('[data-test=panel-providers]').exists()).toBe(true)
     expect(wrapper!.find('[data-test=accounts]').exists()).toBe(false)
+    expect(wrapper!.find('[data-test=tab-accounts]').exists()).toBe(false)
     expect(accountRequests).toEqual([])
   })
 
+  it('非管理员直接打开 /settings/accounts：跳回 provider 页签，菜单里没有账户管理', async () => {
+    const { accountRequests, router: r } = await mountSettings(bobItem, '/settings/accounts')
+    await flushPromises()
+    expect(r.currentRoute.value.path).toBe('/settings/providers')
+    expect(wrapper!.find('[data-test=accounts]').exists()).toBe(false)
+    expect(wrapper!.find('[data-test=tab-accounts]').exists()).toBe(false)
+    expect(accountRequests).toEqual([])
+  })
+
+  it('流水线页签只显示装载表单', async () => {
+    await mountSettings(bobItem, '/settings/pipelines')
+    expect(wrapper!.find('[data-test=panel-pipelines]').exists()).toBe(true)
+    expect(wrapper!.find('[data-test=panel-providers]').exists()).toBe(false)
+    expect(wrapper!.findAll('.settings-menu a').map(a => a.text())).toEqual(['LLM provider', '流水线装载'])
+  })
+
   it('管理员看到账户列表，能新建账户、重置密码', async () => {
-    const { mock, accountRequests } = await mountSettings(adminItem)
+    const { mock, accountRequests } = await mountSettings(adminItem, '/settings/accounts')
+    expect(wrapper!.find('[data-test=tab-accounts]').exists()).toBe(true)
     expect(accountRequests).toEqual(['list'])
     expect(rows()).toHaveLength(2)
     expect(rows()[0]!.text()).toContain('admin@example.com（我）')
@@ -103,7 +129,7 @@ describe('SettingsPage 账户管理', () => {
   })
 
   it('后端的错误标识在表单里显示成中文原因，弹窗不关', async () => {
-    const { mock } = await mountSettings(adminItem)
+    const { mock } = await mountSettings(adminItem, '/settings/accounts')
     mock.onPost('/admin/users').reply(() => [409, { code: 40900, message: 'email_already_registered', data: null }])
     await wrapper!.findAll('button').find(b => b.text() === '新建账户')!.trigger('click')
     await flushPromises()
