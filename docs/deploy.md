@@ -2,7 +2,7 @@
 
 > 路线：代码推到 GitHub，Actions 按根目录 `Dockerfile` 构建镜像并推到 GHCR；VPS 以普通用户 `novel` 用 rootless Podman 拉取运行，只监听 `127.0.0.1:8080`；宿主机 nginx + certbot 负责 HTTPS。开发机只需要 git，不需要 Docker / Podman / WSL。
 >
-> 备选路线：`deploy/compose.yml` + `deploy/Caddyfile`（Docker Compose + Caddy 容器编排）见文末附录；根目录 `docker-compose.yml` 只用于本地构建与运行。
+> 开发机有 Podman / Docker 时，也可以本地构建镜像、导出成 tar 直接传到 VPS 载入，不经过 GitHub，见文末附录。
 
 ## 架构概览
 
@@ -156,17 +156,24 @@ scp -r server/runtime-data/* root@<VPS>:/opt/novel/app/runtime-data/
 - Actions：每月 2000 分钟（无缓存的一次完整构建通常几十分钟，命中层缓存时几分钟）。公开仓库不限。
 - GHCR：500 MB 存储。每个镜像版本解压后约 100–200 MB，版本多了会超出；定期在 GitHub 仓库 Packages 页面删除旧版本，VPS 端 `update.sh` 末尾的 `podman image prune -f` 只清本机不再引用的层。
 
-## 附录：Docker Compose + Caddy（备选）
+## 附录：本地构建镜像直接部署（不经过 GitHub Actions）
 
-需要 Docker 的机器用 `deploy/compose.yml`：`caddy`（80/443，自动 HTTPS）反代 `app:8080`，变量在 `deploy/.env.example`（`DOMAIN`、`BOOTSTRAP_*`、`LOCAL_UID/GID`）。本机构建后导出：
+镜像内容与 Actions 构建的完全一样（同一个 `Dockerfile`）。开发机上用 Podman 或 Docker 在仓库根目录构建，**tag 必须和单元文件里的镜像名一致**（默认 `ghcr.io/wokkclock/elab-rs/app:latest`），VPS 上就不用改单元文件：
 
 ```bash
-docker compose build                                   # 根目录 docker-compose.yml，产出 elab-rs/app:latest
-docker save elab-rs/app:latest | gzip > elab-app.tar.gz
-scp elab-app.tar.gz root@<VPS>:/opt/elab/ && ssh root@<VPS> docker load -i /opt/elab/elab-app.tar.gz
+podman build -t ghcr.io/wokkclock/elab-rs/app:latest .      # Docker 把 podman 换成 docker 即可
+podman save ghcr.io/wokkclock/elab-rs/app:latest | gzip > elab-app.tar.gz
+scp elab-app.tar.gz root@<VPS>:/tmp/
 ```
 
-VPS 目录 `/opt/elab/`：`compose.yml`、`Caddyfile`、`backend-config.toml`、`.env`、`runtime-data/`；`docker compose up -d` 启动，备份用 `docker compose stop app` → 打包 `runtime-data` → `docker compose start app`。容器以 `${LOCAL_UID}:${LOCAL_GID}` 运行，`runtime-data/` 须属于该用户。
+VPS 上以 `novel` 身份载入后重启（不要用 `update.sh`，它会去 GHCR 拉取）：
+
+```bash
+cd /opt/novel && runuser -u novel -- env XDG_RUNTIME_DIR=/run/user/999 podman load -i /tmp/elab-app.tar.gz
+systemctl restart elab-app && curl -s http://127.0.0.1:8080/api/v1/health
+```
+
+首次部署按上文「首次部署」的 1、2、3 步做，只是把「拉取镜像」换成这里的 `podman load`。每次要上线新代码就重复 build → save → scp → load → restart；配好 GitHub 后再切回 `update.sh` 路线，单元文件不用动。
 
 ## 常见问题
 

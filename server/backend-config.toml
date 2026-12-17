@@ -1,6 +1,6 @@
 # SINGLE SOURCE OF TRUTH:
 # This file is the backend runtime config.
-# .env is only for orchestration helpers (compose UID/port/bootstrap), not backend settings.
+# There is no .env: the container's bootstrap-admin env lives in deploy/podman/elab-app.env on the VPS.
 
 log_level = "debug"
 

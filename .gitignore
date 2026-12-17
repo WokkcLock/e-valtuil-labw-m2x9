@@ -22,3 +22,7 @@ server/crates/bench/llm.toml
 
 # 技术塔视觉伴侣的设计稿会话
 .tech-tower/
+
+# agent 工具的本地状态（会话记录、缓存）不进仓库
+.claude/
+.serena/

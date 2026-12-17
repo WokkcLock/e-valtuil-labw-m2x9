@@ -1,7 +1,7 @@
-# elab 生产运行配置（VPS：/opt/elab/backend-config.toml，只读挂载到容器 /app/backend-config.toml）
+# elab 生产运行配置（VPS：/opt/novel/app/backend-config.toml，只读挂载到容器 /app/backend-config.toml）
 #
 # 容器内进程 cwd 为 /app，下面所有相对路径都相对 /app：
-#   ./runtime-data/ → /app/runtime-data（compose 挂载的宿主机 ./runtime-data/，唯一需要备份的目录）
+#   ./runtime-data/ → /app/runtime-data（单元文件挂载的宿主机 /opt/novel/app/runtime-data/，唯一需要备份的目录）
 #   ./runtime-data/logs/ → 按天滚动的日志文件。镜像里 /app 属主是 root、容器以普通用户运行，
 #                     log_file 不能指向 /app/logs（建不了目录会直接启动失败）
 # 完整键说明见 docs/design.md 第 10 节；部署步骤见 docs/deploy.md。
@@ -11,7 +11,7 @@
 # 日志等级：debug / info / warn / error；排障时可临时改 debug（环境变量 LOG_LEVEL 可覆盖）
 log_level = "info"
 
-# 容器内监听地址与端口，与 compose 的 expose、Caddyfile 的 app:8080 对应，保持不变
+# 容器内监听地址与端口，发布到宿主机 127.0.0.1:8080 供 nginx 反代，保持不变
 app_host = "0.0.0.0"
 app_port = 8080
 
@@ -56,7 +56,7 @@ cache_l1_ttl_seconds = 86400
 # 分段目标长度（scalar 数）
 section_split_target_scalar_count = 1000
 
-# 上传大小上限（MB）；Caddyfile 的 request_body max_size 须不小于此值
+# 上传大小上限（MB）；nginx 的 client_max_body_size 须不小于此值
 upload_max_mb = 50
 rate_limit_login_per_min = 10
 rate_limit_upload_per_min = 20

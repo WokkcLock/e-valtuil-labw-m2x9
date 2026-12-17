@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+本文件给任何 AI agent 提供本仓库的工作指南（Claude Code / Codex / Cursor / Gemini CLI 等都直接读 AGENTS.md）。
 
 ## Project Overview
 
@@ -25,20 +25,18 @@ cd web && npm test                          # vitest 单元测试
 cd web && npm run build                     # vue-tsc + vite 构建到 web/dist/
 
 # Deploy (Container)
-docker compose build                        # 三阶段构建 (Rust → Node → Debian)
-docker compose up -d                        # 后台启动
-docker compose logs -f app                  # 查看日志
+podman build -t elab-rs/app:dev .          # 本地构建三阶段镜像 (Rust → Node → Debian)；正式镜像由 GitHub Actions 构建并推到 GHCR
 ```
 
 ## Architecture
 
 ### Config: TOML, not .env
 
-**后端运行时配置从 `server/backend-config.toml` 读取**（TOML 格式），不再使用 `.env`。`.env` 仅用于 docker compose 编排变量（端口、UID、镜像源、bootstrap 用户）。搜索顺序：`BACKEND_CONFIG_PATH` 环境变量 → `./backend-config.toml` → `./server/backend-config.toml`。**配置里的相对路径（数据库、上传目录、封面目录）相对于进程 cwd**，所以本地要在 `server/` 下启动，`./runtime-data/` 才会落在 `server/runtime-data/`（容器内 cwd 是 `/app`，对应挂载的 `/app/runtime-data`）。
+**后端运行时配置从 `server/backend-config.toml` 读取**（TOML 格式），不再使用 `.env`。仓库里没有 `.env`：容器环境变量只有 VPS 单元文件读的 `deploy/podman/elab-app.env`（bootstrap 管理员账户）。搜索顺序：`BACKEND_CONFIG_PATH` 环境变量 → `./backend-config.toml` → `./server/backend-config.toml`。**配置里的相对路径（数据库、上传目录、封面目录）相对于进程 cwd**，所以本地要在 `server/` 下启动，`./runtime-data/` 才会落在 `server/runtime-data/`（容器内 cwd 是 `/app`，对应挂载的 `/app/runtime-data`）。
 
 ### Logging: 本地时区
 
-`main()` 是同步函数，tracing 在 tokio runtime 创建前初始化（`ChronoLocal` 时间格式化需要单线程环境获取本地 UTC 偏移量）。日志时间戳显示为本地时间。
+`main()` 是同步函数，tracing 在 tokio runtime 创建前初始化（`ChronoLocal` 时间格式化需要单线程环境获取本地 UTC 偏移量）。日志时间戳显示为本地时间。日志是 JSONL，分析用 `.agents/skills/jsonl-log-analysis/`（`SKILL.md` + jq 脚本，流式过滤，不整读大文件）：任何 agent 直接读 SKILL.md 照做。
 
 ### Backend (`server/crates/`，Cargo workspace)
 
@@ -166,4 +164,4 @@ styles/          → Tailwind CSS + CSS variables
 
 ### Deploy
 
-Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。镜像由 GitHub Actions（`.github/workflows/image.yml`）构建并推到 GHCR（`ghcr.io/<owner>/<repo>/app`：`v*` tag → 版本号 + `latest`，master 推送 → `sha-<短哈希>`）。VPS 以普通用户用 rootless Podman 运行容器（`deploy/podman/elab-app.service`，只监听 127.0.0.1:8080），宿主机 nginx + certbot 终止 HTTPS（`deploy/nginx/elab.conf`），`deploy/podman/update.sh` 负责拉取 / 备份 / 重启；`deploy/compose.yml` + Caddy 是需要 Docker 的备选路线。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个**管理员**账户（`admin user create --admin`），之后在网页里建其他账户；步骤见 `docs/deploy.md`。数据持久化通过 `runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`，VPS 上是 `/opt/novel/app/runtime-data`）。
+Docker 三阶段构建：Rust 编译 → Node 前端构建 → Debian slim 运行时。镜像由 GitHub Actions（`.github/workflows/image.yml`）构建并推到 GHCR（`ghcr.io/<owner>/<repo>/app`：`v*` tag → 版本号 + `latest`，master 推送 → `sha-<短哈希>`）。VPS 以普通用户用 rootless Podman 运行容器（`deploy/podman/elab-app.service`，只监听 127.0.0.1:8080），宿主机 nginx + certbot 终止 HTTPS（`deploy/nginx/elab.conf`），`deploy/podman/update.sh` 负责拉取 / 备份 / 重启；开发机有 Podman 时也可以本地构建后 `podman save` 导出直接部署，不经过 GitHub（见 `docs/deploy.md` 附录）。`entrypoint.sh` 支持通过 `BOOTSTRAP_DEFAULT_EMAIL/PASSWORD` 自动创建首个**管理员**账户（`admin user create --admin`），之后在网页里建其他账户；步骤见 `docs/deploy.md`。数据持久化通过 `runtime-data/` 卷挂载到 `/app/runtime-data`（配置里的 `./runtime-data/` 路径相对进程 cwd：本地是 `server/`，容器内是 `/app`，VPS 上是 `/opt/novel/app/runtime-data`）。

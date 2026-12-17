@@ -55,15 +55,15 @@ description: 分析本项目 tracing 输出的 JSONL 日志（*.log）。在排�
 LOG=server/tmp-dir/logs/premium-example-20260624-175444.log
 
 # 概览
-.claude/skills/jsonl-log-analysis/scripts/overview.sh "$LOG"
+.agents/skills/jsonl-log-analysis/scripts/overview.sh "$LOG"
 
 # 所有错误 + 2 行上下文
-.claude/skills/jsonl-log-analysis/scripts/errors.sh "$LOG" --context 2
+.agents/skills/jsonl-log-analysis/scripts/errors.sh "$LOG" --context 2
 
 # 第 0 章的完整翻译流程
-.claude/skills/jsonl-log-analysis/scripts/trace-flow.sh "$LOG" --chapter-idx 0
+.agents/skills/jsonl-log-analysis/scripts/trace-flow.sh "$LOG" --chapter-idx 0
 
 # 看第一条请求 body 的模型与消息数（不灌全文）
-.claude/skills/jsonl-log-analysis/scripts/body-drill.sh "$LOG" \
+.agents/skills/jsonl-log-analysis/scripts/body-drill.sh "$LOG" \
   --message 'LLM chat request body' --path model,messages_count,roles
 ```
